@@ -61,12 +61,12 @@ filters each chunk's referenced sample span and retains the samples' own
 timestamps, after Prometheus's `matrixSelector`. It does not evaluate a step grid
 or pass through `SeriesEval`; `series::coalesce` joins its evaluated result rows.
 
-Evaluation can prune raw label fields, but always needs samples, both block edges and ID.
-The evaluator emits the requested subset of `labels, samples, block_start, block_end`
+Evaluation can prune raw label fields, but always needs floats, both block edges and ID.
+The evaluator emits the requested subset of `labels, floats, block_start, block_end`
 in canonical order; `ProjectionExec` handles computations, aliases and reordering.
 Predicates and limits stay above evaluation: a raw chunk is not a result row.
 
-A scalar UDF over `samples` cannot implement range evaluation here. It sees
+A scalar UDF over `floats` cannot implement range evaluation here. It sees
 only one chunk, not all chunks needed by a window. Concatenating a whole series
 in the store to satisfy that signature merely moves the unbounded copy down
 one layer. The typed evaluator folds chunks directly, retaining numerical

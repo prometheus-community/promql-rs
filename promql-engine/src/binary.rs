@@ -1,6 +1,6 @@
 //! The binary operators between two vectors, and the matching that
 //! decides which series pair, as an aggregate function:
-//! `promql_binary(samples, __rhs, labels, '+', 'on(job) group_left()', start, end, step)`.
+//! `promql_binary(floats, __rhs, labels, '+', 'on(job) group_left()', start, end, step)`.
 //!
 //! [`Op`] is the arithmetic itself, upstream's `vectorElemBinop`
 //! (`promql/engine.go:3257` at 83962c35) restricted to the float/float
@@ -551,12 +551,12 @@ pub fn is_matching_error(message: &str) -> bool {
 /// The result label set and the samples under it, the shape [`udaf`]
 /// answers with.
 pub const PAIR_LABELS: &str = "labels";
-pub const PAIR_SAMPLES: &str = "samples";
+pub const PAIR_FLOATS: &str = "floats";
 
 fn pair_fields(names: &[String]) -> Fields {
     Fields::from(vec![
         Field::new(PAIR_LABELS, series::labels_type(names), false),
-        Field::new(PAIR_SAMPLES, series::samples_type(), false),
+        Field::new(PAIR_FLOATS, series::floats_type(), false),
     ])
 }
 
@@ -2790,7 +2790,7 @@ pub fn udaf() -> AggregateUDF {
     AggregateUDF::new_from_impl(Binary::default())
 }
 
-/// `promql_binary(samples, <side>, labels, '<op>', '<matching>', …grid)`.
+/// `promql_binary(floats, <side>, labels, '<op>', '<matching>', …grid)`.
 ///
 /// The grid is an argument for the same reason [`crate::aggregate`]
 /// takes one: it turns a timestamp into a lane index. `labels` is the
@@ -2898,10 +2898,10 @@ impl AggregateUDFImpl for Binary {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.first() != Some(&series::samples_type()) {
+        if arg_types.first() != Some(&series::floats_type()) {
             return plan_err!(
                 "{NAME}: first argument must be {}, got {:?}",
-                series::samples_type(),
+                series::floats_type(),
                 arg_types.first()
             );
         }
@@ -3047,7 +3047,7 @@ mod tests {
         let pairs = list.value(0);
         let pairs = pairs.as_struct();
         let labels = pairs.column_by_name(PAIR_LABELS).unwrap().as_struct();
-        let samples = pairs.column_by_name(PAIR_SAMPLES).unwrap().as_list::<i32>();
+        let samples = pairs.column_by_name(PAIR_FLOATS).unwrap().as_list::<i32>();
         (0..pairs.len())
             .map(|row| {
                 let entries = samples.value(row);
@@ -4082,7 +4082,7 @@ mod tests {
             .unwrap();
             let sides = BooleanArray::from(rows.iter().map(|r| r.3).collect::<Vec<_>>());
             [
-                Arc::clone(batch.column_by_name(series::SAMPLES).unwrap()),
+                Arc::clone(batch.column_by_name(series::FLOATS).unwrap()),
                 Arc::new(sides),
                 Arc::clone(batch.column_by_name(series::LABELS).unwrap()),
             ]
@@ -4279,7 +4279,7 @@ mod tests {
         )
         .unwrap();
         let cols: [ArrayRef; 3] = [
-            Arc::clone(batch.column_by_name(series::SAMPLES).unwrap()),
+            Arc::clone(batch.column_by_name(series::FLOATS).unwrap()),
             Arc::new(BooleanArray::from(vec![false, true, false, true])),
             Arc::clone(batch.column_by_name(series::LABELS).unwrap()),
         ];
@@ -4595,7 +4595,7 @@ mod tests {
         .unwrap();
         let sides = BooleanArray::from(rows.iter().map(|r| r.3).collect::<Vec<_>>());
         [
-            Arc::clone(batch.column_by_name(series::SAMPLES).unwrap()),
+            Arc::clone(batch.column_by_name(series::FLOATS).unwrap()),
             Arc::new(sides),
             Arc::clone(batch.column_by_name(series::LABELS).unwrap()),
         ]
@@ -4859,7 +4859,7 @@ mod tests {
 
         let table_schema = Arc::new(Schema::new(vec![
             Field::new("pod", DataType::Utf8, false),
-            Field::new(series::SAMPLES, series::samples_type(), false),
+            Field::new(series::FLOATS, series::floats_type(), false),
             Field::new(SIDE, DataType::Boolean, false),
             Field::new(series::LABELS, series::labels_type(&label_names), false),
         ]));
@@ -4896,7 +4896,7 @@ mod tests {
                     .unwrap();
                 let frame = ctx
                     .sql(&format!(
-                        "SELECT pod, {NAME}(samples, {SIDE}, labels, '{op_lit}', '{match_lit}', 0, 30000, 10000) AS out FROM t GROUP BY pod"
+                        "SELECT pod, {NAME}(floats, {SIDE}, labels, '{op_lit}', '{match_lit}', 0, 30000, 10000) AS out FROM t GROUP BY pod"
                     ))
                     .await
                     .unwrap();
@@ -4966,7 +4966,7 @@ mod tests {
         let label_names = names(&SCHEMA);
         let schema = Arc::new(Schema::new(vec![
             Field::new("pod", DataType::Utf8, false),
-            Field::new(series::SAMPLES, series::samples_type(), true),
+            Field::new(series::FLOATS, series::floats_type(), true),
             Field::new(SIDE, DataType::Boolean, false),
             Field::new(series::LABELS, series::labels_type(&label_names), false),
             Field::new("keep", DataType::Boolean, true),
@@ -5025,7 +5025,7 @@ mod tests {
             )
             .unwrap();
             let raw_samples = encoded
-                .column_by_name(series::SAMPLES)
+                .column_by_name(series::FLOATS)
                 .unwrap()
                 .as_list::<i32>();
             let samples: ArrayRef = Arc::new(ListArray::new(
@@ -5086,7 +5086,7 @@ mod tests {
                 let expr = AggregateExprBuilder::new(
                     ctx.udaf(NAME).unwrap(),
                     vec![
-                        col(series::SAMPLES, &schema).unwrap(),
+                        col(series::FLOATS, &schema).unwrap(),
                         col(SIDE, &schema).unwrap(),
                         col(series::LABELS, &schema).unwrap(),
                         phys_lit(op_lit.as_str()),
@@ -5754,13 +5754,13 @@ mod tests {
         // `Binary` rejects `is_distinct = true`.
         let udaf = udaf();
         let arrow_schema = Schema::new(vec![
-            Field::new(series::SAMPLES, series::samples_type(), false),
+            Field::new(series::FLOATS, series::floats_type(), false),
             Field::new(SIDE, DataType::Boolean, false),
             Field::new(series::LABELS, series::labels_type(&names(&SCHEMA)), false),
         ]);
         let exprs: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> = vec![
             Arc::new(datafusion::physical_expr::expressions::Column::new(
-                series::SAMPLES,
+                series::FLOATS,
                 0,
             )),
             Arc::new(datafusion::physical_expr::expressions::Column::new(SIDE, 1)),
