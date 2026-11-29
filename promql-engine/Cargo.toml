@@ -19,6 +19,7 @@ futures = { workspace = true }
 promql-common = { path = "../promql-common" }
 promql-parser = { path = "../promql-parser" }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 # Only for the memory bench's heap profiles; the library never uses them.
