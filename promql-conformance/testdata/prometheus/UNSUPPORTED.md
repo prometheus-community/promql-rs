@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 754 of 1056 evals pass (71.4%).**
+**Core: 779 of 1056 evals pass (73.8%).**
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 8 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
-All but the flag-gated: **756 of 2011 evals pass** (37.6%).
+All but the flag-gated: **781 of 2011 evals pass** (38.8%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 754 |
-| not passing | 302 |
+| passing | 779 |
+| not passing | 277 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -37,8 +37,8 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 | failing evals | reason |
 |---:|---|
 | 146 | missing features |
-| 156 | unattributed |
-| 302 | **total** |
+| 131 | unattributed |
+| 277 | **total** |
 
 ## Missing features
 
@@ -211,34 +211,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `kubelet_volume_stats_capacity_bytes - kubelet_volume_stats_available_bytes @ 0`
 - `(kubelet_volume_stats_capacity_bytes - kubelet_volume_stats_available_bytes) / kubelet_volume_stats_capacity_bytes * 100 @ 0`
 
-### unquoted_utf8_names (25)
-
-- `http.server.requests{service.name="api"} @ 120000`
-- `{"http.server.requests", "service.name"="api"} @ 120000`
-- `http.server.requests{resource.k8s.namespace="system", service.name=~"w.*"} @ 120000`
-- `{"http.server.requests", "resource.k8s.namespace"="system", "service.name"=~"w.*"} @ 120000`
-- `http.server.requests{service.name="web"} @ 120000`
-- `温度{場所="東京"} @ 120000`
-- `{"温度", "場所"="東京"} @ 120000`
-- `Björn @ 120000`
-- `sum by (service.name) (http.server.requests) @ 120000`
-- `sum by ("service.name") ({"http.server.requests"}) @ 120000`
-- `sum without (service.name) (http.server.requests) @ 120000`
-- `sum without ("service.name") ({"http.server.requests"}) @ 120000`
-- `max_over_time(http.server.requests{service.name="api"}[2m]) @ 120000`
-- `http.server.requests * on (service.name) group_left (équipe) service_info @ 120000`
-- `{"http.server.requests"} * on ("service.name") group_left ("équipe") service_info @ 120000`
-- `service_info * on (service.name) group_right (équipe) http.server.requests @ 120000`
-- `http.server.requests * ignoring (resource.k8s.namespace, équipe) service_info @ 120000`
-- `histogram.count @ 0`
-- `target.info @ 0`
-- `foo..bar. @ 0`
-- `Inf.total + Inf @ 0`
-- `bool.total @ 0`
-- `rate.total @ 0`
-- `а @ 0`
-- `ö @ 0`
-
 ## By file
 
 | file | evals | native histograms | subquery | flag-gated | passing | passing core | |
@@ -246,6 +218,7 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | operators | 214 | 72 | 0 | 0 | 144 (67%) | 142 of 142 (100%) | core green |
 | extended_vectors | 35 | 4 | 0 | 139 | 31 (89%) | 31 of 31 (100%) | core green |
 | selectors | 31 | 0 | 0 | 0 | 31 (100%) | 31 of 31 (100%) | core green |
+| unquoted_utf8_names | 27 | 0 | 0 | 0 | 27 (100%) | 27 of 27 (100%) | core green |
 | literals | 25 | 0 | 0 | 0 | 25 (100%) | 25 of 25 (100%) | core green |
 | staleness | 17 | 0 | 0 | 0 | 17 (100%) | 17 of 17 (100%) | core green |
 | range_queries | 16 | 2 | 0 | 2 | 14 (88%) | 14 of 14 (100%) | core green |
@@ -260,7 +233,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | type_and_unit | 65 | 0 | 0 | 0 | 42 (65%) | 42 of 65 (65%) |  |
 | name_label_dropping | 30 | 0 | 1 | 0 | 18 (60%) | 18 of 29 (62%) |  |
 | histograms | 176 | 87 | 0 | 19 | 8 (5%) | 8 of 89 (9%) |  |
-| unquoted_utf8_names | 27 | 0 | 0 | 0 | 2 (7%) | 2 of 27 (7%) |  |
 | bitwise | 87 | 18 | 0 | 0 | 0 (0%) | 0 of 69 (0%) |  |
 | start_timestamps | 24 | 8 | 2 | 16 | 0 (0%) | 0 of 14 (0%) |  |
 | native_histograms | 550 | 541 | 0 | 7 | 0 (0%) | 0 of 9 (0%) |  |

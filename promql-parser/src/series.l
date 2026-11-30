@@ -3,12 +3,12 @@
 %%
 
 [ \t\n\r]+ ;
-[a-zA-Z_][a-zA-Z_0-9]*:[a-zA-Z_0-9:]* <SERIES>"METRIC_IDENTIFIER"
-[a-zA-Z_][a-zA-Z_0-9:]* <SERIES>"IDENT"
+[_\p{L}][_\p{L}0-9.]*:[_\p{L}0-9.:]* <SERIES>"METRIC_IDENTIFIER"
+[_\p{L}][_\p{L}0-9.:]* <SERIES>"IDENT"
 \{ <BRACES>"LBRACE"
 
 <BRACES>[ \t\n\r]+ ;
-<BRACES>[a-zA-Z_][a-zA-Z_0-9]* "IDENT_LABEL"
+<BRACES>[_\p{L}][_\p{L}0-9.]* "IDENT_LABEL"
 <BRACES>("([^"\\\n]|\\.)*"|'([^'\\\n]|\\.)*'|`[^`]*`) "STRING"
 <BRACES>= "EQ"
 <BRACES>, "COMMA"
