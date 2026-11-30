@@ -27,6 +27,7 @@ use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{self, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
+use promql_parser::ast::Expr;
 use promql_parser::{Parser, ParserOptions};
 
 use crate::error::EngineError;
@@ -247,8 +248,19 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<LogicalPlan, EngineError> {
-        let expr = self.parse(query)?;
-        crate::plan::plan(&self.ctx.state(), source, &expr, range).await
+        self.plan_expr_async(source, &self.parse(query)?, range)
+            .await
+    }
+
+    /// [`Self::plan_async`] over an expression [`Self::parse`] returned,
+    /// which the caller may have changed in between.
+    pub async fn plan_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<LogicalPlan, EngineError> {
+        crate::plan::plan(&self.ctx.state(), source, expr, range).await
     }
 
     /// Plan an instant query without running it, for inspection. Like
@@ -259,11 +271,25 @@ impl Engine {
         query: &str,
         at_ms: i64,
     ) -> Result<LogicalPlan, EngineError> {
-        let expr = self.parse(query)?;
-        crate::plan::plan_instant(&self.ctx.state(), source, &expr, at_ms).await
+        self.plan_instant_expr_async(source, &self.parse(query)?, at_ms)
+            .await
     }
 
-    fn parse(&self, query: &str) -> Result<promql_parser::ast::Expr, EngineError> {
+    /// [`Self::plan_instant_async`] over a parsed expression, see
+    /// [`Self::plan_expr_async`].
+    pub async fn plan_instant_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<LogicalPlan, EngineError> {
+        crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms).await
+    }
+
+    /// Parse a query with this engine's parser options, as every method
+    /// taking a query string does. The `*_expr_async` methods take the
+    /// result, for a caller that rewrites the expression before planning it.
+    pub fn parse(&self, query: &str) -> Result<Expr, EngineError> {
         Parser::new(self.options.parser)
             .parse_expr(query)
             .map_err(EngineError::Parse)
@@ -281,7 +307,19 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<PreparedQuery, EngineError> {
-        let plan = self.plan_async(source, query, range).await?;
+        self.prepare_expr_async(source, &self.parse(query)?, range)
+            .await
+    }
+
+    /// [`Self::prepare_async`] over a parsed expression, see
+    /// [`Self::plan_expr_async`].
+    pub async fn prepare_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<PreparedQuery, EngineError> {
+        let plan = self.plan_expr_async(source, expr, range).await?;
         self.prepare_plan(plan).await
     }
 
@@ -326,7 +364,19 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        let prepared = self.prepare_async(source, query, range).await?;
+        self.range_query_expr_async(source, &self.parse(query)?, range)
+            .await
+    }
+
+    /// [`Self::range_query_async`] over a parsed expression, see
+    /// [`Self::plan_expr_async`].
+    pub async fn range_query_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        let prepared = self.prepare_expr_async(source, expr, range).await?;
         self.execute_async(&prepared).await
     }
 
@@ -347,14 +397,25 @@ impl Engine {
         query: &str,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
-        let expr = self.parse(query)?;
-        if let Some(s) = crate::plan::string_literal(&expr) {
+        self.instant_query_expr_async(source, &self.parse(query)?, at_ms)
+            .await
+    }
+
+    /// [`Self::instant_query_async`] over a parsed expression, see
+    /// [`Self::plan_expr_async`].
+    pub async fn instant_query_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<InstantResult, EngineError> {
+        if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }
-        let plan = crate::plan::plan_instant(&self.ctx.state(), source, &expr, at_ms).await?;
+        let plan = crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms).await?;
         let prepared = self.prepare_plan(plan).await?;
         let batches = self.execute_async(&prepared).await?;
-        match value_type(&expr) {
+        match value_type(expr) {
             ValueType::Vector => Ok(InstantResult::Vector(batches)),
             ValueType::Matrix => Ok(InstantResult::Matrix(batches)),
             // `Scalar{V: mat[0].Floats[0].F}`: a scalar is planned as one
@@ -486,6 +547,7 @@ mod tests {
     use async_trait::async_trait;
     use datafusion::catalog::Session;
     use promql_parser::ast::LabelMatcher;
+    use promql_parser::token::ItemType;
 
     use super::*;
     use crate::{series, MemorySeriesSource, SelectHints, Series};
@@ -518,6 +580,48 @@ mod tests {
             self.selections.fetch_add(1, Ordering::Relaxed);
             self.inner.select(state, matchers, hints).await
         }
+    }
+
+    /// The `*_expr_async` methods plan the expression they are given, so a
+    /// caller can change it between [`Engine::parse`] and planning.
+    #[tokio::test]
+    async fn an_expression_changed_after_parsing_is_the_one_that_runs() {
+        let source = MemorySeriesSource::try_new(
+            [("a", 1.0), ("b", 2.0)]
+                .into_iter()
+                .map(|(pod, value)| {
+                    Series::new(&[("__name__", "x"), ("pod", pod)], vec![0], vec![value]).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap();
+        let engine = Engine::new();
+        let mut expr = engine.parse("min(x)").unwrap();
+        let Expr::Aggregate(agg) = &mut expr else {
+            panic!("min(x) parses as an aggregation");
+        };
+        agg.op = ItemType::Max;
+
+        let value = |batches: &[RecordBatch]| series::decode(batches).unwrap()[0].values()[0];
+        let range = RangeQuery::new(0, 0, 1);
+        let ranged = engine
+            .range_query_expr_async(&source, &expr, &range)
+            .await
+            .unwrap();
+        assert_eq!(value(&ranged), 2.0);
+        let prepared = engine
+            .prepare_expr_async(&source, &expr, &range)
+            .await
+            .unwrap();
+        assert_eq!(value(&engine.execute_async(&prepared).await.unwrap()), 2.0);
+        let InstantResult::Vector(instant) = engine
+            .instant_query_expr_async(&source, &expr, 0)
+            .await
+            .unwrap()
+        else {
+            panic!("max(x) answers with an instant vector");
+        };
+        assert_eq!(value(&instant), 2.0);
     }
 
     #[tokio::test]
