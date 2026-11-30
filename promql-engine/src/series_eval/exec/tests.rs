@@ -1168,13 +1168,19 @@ async fn arbitrary_projection_expressions_remain_native() {
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
     let ctx = SessionContext::new();
-    for expr in [
-        Arc::new(Literal::new(ScalarValue::Int64(Some(1)))) as Arc<dyn PhysicalExpr>,
-        Arc::new(BinaryExpr::new(
-            Arc::new(Column::new(BLOCK_START, 2)),
-            Operator::Eq,
-            Arc::new(Column::new(BLOCK_END, 3)),
-        )),
+    for (expr, retained) in [
+        (
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))) as Arc<dyn PhysicalExpr>,
+            vec![],
+        ),
+        (
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new(BLOCK_START, 2)),
+                Operator::Eq,
+                Arc::new(Column::new(BLOCK_END, 3)),
+            )) as Arc<dyn PhysicalExpr>,
+            vec![2, 3],
+        ),
     ] {
         let projection = Arc::new(
             ProjectionExec::try_new(vec![(expr, "expression".into())], base.clone()).unwrap(),
@@ -1182,7 +1188,7 @@ async fn arbitrary_projection_expressions_remain_native() {
         assert!(base
             .try_swapping_with_projection(&projection)
             .unwrap()
-            .is_none());
+            .is_some());
         let optimized = ProjectionPushdown::new()
             .optimize(
                 projection.clone(),
@@ -1190,11 +1196,67 @@ async fn arbitrary_projection_expressions_remain_native() {
             )
             .unwrap();
         assert!(optimized.is::<ProjectionExec>());
-        assert_eq!(lower(&optimized).projection, vec![0, 1, 2, 3]);
+        assert_eq!(lower(&optimized).projection, retained);
         assert_eq!(
             collect(optimized, ctx.task_ctx()).await.unwrap(),
             collect(projection, ctx.task_ctx()).await.unwrap()
         );
+    }
+}
+
+#[test]
+fn raw_projection_keeps_selected_field_metadata() {
+    use datafusion::physical_expr::projection::ProjectionExprs;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    let pod = Field::new("pod", series::label_type(), false).with_metadata(
+        std::collections::HashMap::from([("source".into(), "kept".into())]),
+    );
+    let mut fields = batch(&[], false).schema().fields().to_vec();
+    fields[0] = Arc::new(
+        Field::new(
+            LABELS,
+            DataType::Struct(
+                vec![pod.clone(), Field::new("zone", series::label_type(), false)].into(),
+            ),
+            false,
+        )
+        .with_metadata(std::collections::HashMap::from([(
+            "parent".into(),
+            "kept".into(),
+        )])),
+    );
+    let schema = Arc::new(Schema::new(fields));
+    let identity = ProjectionExprs::from_indices(&[0, 1, 2, 3, 4], &schema);
+    let input = ProjectionExec::try_new(
+        identity.iter().cloned(),
+        Arc::new(EmptyExec::new(schema.clone())),
+    )
+    .unwrap();
+    let field = ScalarFunctionExpr::try_new(
+        get_field(),
+        vec![
+            Arc::new(Column::new(LABELS, 0)),
+            Arc::new(Literal::new(ScalarValue::from("pod"))),
+        ],
+        &schema,
+        Arc::default(),
+    )
+    .unwrap();
+    let request = ProjectionExpr {
+        expr: Arc::new(field),
+        alias: "key".into(),
+    };
+    let input: Arc<dyn ExecutionPlan> = Arc::new(input);
+    for (requests, children) in [(vec![request], vec![pod]), (vec![], vec![])] {
+        let narrowed = project_raw_input(input.clone(), &requests, &schema)
+            .unwrap()
+            .unwrap();
+        let expected = schema
+            .field(0)
+            .clone()
+            .with_data_type(DataType::Struct(children.into()));
+        assert_eq!(narrowed.schema().field(0), &expected);
     }
 }
 

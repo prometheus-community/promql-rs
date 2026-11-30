@@ -36,6 +36,7 @@
 //! physical source leaf. The source is trusted, not audited. The returned
 //! plan is execution-ready and remains source-owned: outer optimization must
 //! not remove exchanges that establish its co-location or chunk ordering.
+//! A source may accept a label projection without exposing its plan to the optimizer.
 //!
 //! [`SelectorTable`] then makes a `select` result look like an ordinary
 //! table to DataFusion, so a selector is a `TableScan` leaf and everything
@@ -47,6 +48,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -313,6 +315,11 @@ impl TableProvider for SelectorTable {
         let Some(cols) = projection else {
             return Ok(plan);
         };
+        // An identity projection would intercept the evaluator's source request
+        // before the physical optimizer removes it.
+        if cols.iter().copied().eq(0..self.schema.fields().len()) {
+            return Ok(plan);
+        }
         let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = cols
             .iter()
             .map(|&i| {
@@ -372,6 +379,38 @@ impl SeriesSetExec {
     pub(crate) fn with_selection(mut self, selection: String) -> Self {
         self.selection = selection;
         self
+    }
+
+    fn try_wrap_projection(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let expected = projection.schema();
+        let actual = input.schema();
+        if actual != expected {
+            return plan_err!(
+                "SeriesSetExec: source accepted projection but returned a different schema: \
+                 expected {expected:?}, got {actual:?}"
+            );
+        }
+        // Projection pushdown may run after parent partitioning is fixed. Decline
+        // a width change, retaining the original source and the outer projection.
+        if input.properties().partitioning.partition_count()
+            != self.properties.partitioning.partition_count()
+        {
+            return Ok(None);
+        }
+        // Only the protected boundary's projected ordering is public, not the
+        // replacement's private ordering or partitioning claims.
+        let properties = PlanProperties::clone(&self.properties)
+            .with_eq_properties(projection.properties().eq_properties.clone())
+            .into();
+        Ok(Some(Arc::new(Self {
+            input,
+            properties,
+            selection: self.selection.clone(),
+        })))
     }
 
     /// The source-owned plan, for explain and native metric inspection.
@@ -444,9 +483,26 @@ impl ExecutionPlan for SeriesSetExec {
         // Ordinary reset traversal stops at this leaf too. Stateful source
         // operators still need fresh execution state when the plan is reused.
         let input = reset_plan_states(Arc::clone(&self.input))?;
-        Ok(Arc::new(
-            Self::new(input).with_selection(self.selection.clone()),
-        ))
+        Ok(Arc::new(Self {
+            input,
+            properties: self.properties.clone(),
+            selection: self.selection.clone(),
+        }))
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let private = ProjectionExec::try_new_with_schema_metadata(
+            projection.expr().to_vec(),
+            self.input.clone(),
+            &projection.schema(),
+        )?;
+        let Some(input) = self.input.try_swapping_with_projection(&private)? else {
+            return Ok(None);
+        };
+        self.try_wrap_projection(input, projection)
     }
 
     fn execute(
@@ -482,7 +538,9 @@ mod tests {
     };
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::projection::ProjectionExprs;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::prelude::SessionContext;
 
     use crate::series::{sample_fields, sample_item, schema, Block};
@@ -738,6 +796,48 @@ mod tests {
                 "SeriesSetExec: x 0..1 window=0s, partitioning=UnknownPartitioning(1)"
             );
         }
+    }
+
+    #[test]
+    fn accepted_projection_must_preserve_schema_and_width() {
+        let leaf = Arc::new(SeriesSetExec::new(Arc::new(EmptyExec::new(schema(&[])))));
+        // Both block edges have the same type: type-only checks miss a swap.
+        let columns = ProjectionExprs::from_indices(&[2, 3], &leaf.schema());
+        let projection = ProjectionExec::try_new(columns.iter().cloned(), leaf.clone()).unwrap();
+        let expected = projection.schema();
+        let swapped = Arc::new(EmptyExec::new(Arc::new(expected.project(&[1, 0]).unwrap())));
+        assert!(matches!(
+            leaf.try_wrap_projection(swapped, &projection),
+            Err(DataFusionError::Plan(_))
+        ));
+
+        let wider = Arc::new(EmptyExec::new(expected).with_partitions(2));
+        assert!(leaf
+            .try_wrap_projection(wider, &projection)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn projected_leaf_resets_without_the_block_order_column() {
+        let leaf = series_set(vec![vec![batch(&["pod"], &[(A, &[1])])], vec![]]);
+        let columns = ProjectionExprs::from_indices(&[1], &leaf.schema());
+        let projection = ProjectionExec::try_new(columns.iter().cloned(), leaf.clone()).unwrap();
+        let projected = leaf
+            .try_swapping_with_projection(&projection)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.schema(), projection.schema());
+        assert!(projected.children().is_empty());
+        assert!(projected.properties().output_ordering().is_none());
+        assert!(matches!(
+            projected.properties().partitioning,
+            Partitioning::UnknownPartitioning(2)
+        ));
+        assert_eq!(
+            reset_plan_states(projected).unwrap().schema(),
+            projection.schema()
+        );
     }
 
     fn series_set(partitions: Vec<Vec<RecordBatch>>) -> Arc<SeriesSetExec> {

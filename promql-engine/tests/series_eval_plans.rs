@@ -322,9 +322,12 @@ async fn ordinary_column_projection_preserves_aliases_schema_and_optimizer_fixpo
             eval.clone(),
         )
         .unwrap();
-        assert!(eval
+        let rewritten = eval
             .try_swapping_with_projection(&projection)
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert!(rewritten.is::<ProjectionExec>());
+        assert_eq!(rewritten.schema(), projection.schema());
+        assert!(series_eval(&rewritten).schema().fields().is_empty());
     }
 }
