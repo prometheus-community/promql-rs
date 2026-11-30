@@ -338,13 +338,13 @@ fn high_card_source() -> &'static MemorySeriesSource {
 fn blocking_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        Engine::blocking_with_options(EngineOptions {
-            parser: ParserOptions {
-                enable_extended_range_selectors: true,
-                enable_experimental_functions: true,
-                ..Default::default()
-            },
-        })
+        Engine::blocking_with_options(
+            EngineOptions::new().with_parser_options(
+                ParserOptions::new()
+                    .with_extended_range_selectors(true)
+                    .with_experimental_functions(true),
+            ),
+        )
         .unwrap()
     })
 }
@@ -352,13 +352,13 @@ fn blocking_engine() -> &'static Engine {
 fn async_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        Engine::with_options(EngineOptions {
-            parser: ParserOptions {
-                enable_extended_range_selectors: true,
-                enable_experimental_functions: true,
-                ..Default::default()
-            },
-        })
+        Engine::with_options(
+            EngineOptions::new().with_parser_options(
+                ParserOptions::new()
+                    .with_extended_range_selectors(true)
+                    .with_experimental_functions(true),
+            ),
+        )
     })
 }
 

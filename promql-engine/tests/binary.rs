@@ -19,12 +19,10 @@ use promql_parser::{ParserOptions, SeriesDescription};
 /// engine refuses them while parsing, so the tests that evaluate one switch
 /// on the gate that admits it.
 fn engine() -> Engine {
-    Engine::blocking_with_options(EngineOptions {
-        parser: ParserOptions {
-            enable_binop_fill_modifiers: true,
-            ..Default::default()
-        },
-    })
+    Engine::blocking_with_options(
+        EngineOptions::new()
+            .with_parser_options(ParserOptions::new().with_binop_fill_modifiers(true)),
+    )
     .unwrap()
 }
 

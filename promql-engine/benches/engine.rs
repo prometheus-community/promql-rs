@@ -126,9 +126,9 @@ fn shared_source(index: usize) -> &'static Arc<dyn SeriesSource> {
 fn blocking_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        Engine::blocking_with_options(EngineOptions {
-            parser: ParserOptions::all(),
-        })
+        Engine::blocking_with_options(
+            EngineOptions::new().with_parser_options(ParserOptions::all()),
+        )
         .unwrap()
     })
 }
@@ -136,9 +136,7 @@ fn blocking_engine() -> &'static Engine {
 fn async_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
-        Engine::with_options(EngineOptions {
-            parser: ParserOptions::all(),
-        })
+        Engine::with_options(EngineOptions::new().with_parser_options(ParserOptions::all()))
     })
 }
 

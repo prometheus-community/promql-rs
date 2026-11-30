@@ -16,6 +16,7 @@
 //! through borrowed samples and ordinary results organized by label set.
 //! Explicit root instant sorts retain their result order.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
@@ -42,13 +43,58 @@ use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_sca
 /// `Default` is a stock Prometheus: every experimental option off. A new
 /// option goes here with its upstream default, so `Engine::new` keeps
 /// behaving as it did and a caller opts in by name:
-/// `EngineOptions { parser: ParserOptions::all(), ..Default::default() }`.
+/// `EngineOptions::new().with_parser_options(ParserOptions::all())`.
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct EngineOptions {
     /// What the engine's parser accepts. Every query path parses with
     /// these, so an experimental construct is refused with upstream's
     /// message unless its gate is on here.
     pub parser: ParserOptions,
+    /// DataFusion tuning, separate from Prometheus options.
+    pub execution: ExecutionOptions,
+}
+
+impl EngineOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_parser_options(mut self, parser: ParserOptions) -> Self {
+        self.parser = parser;
+        self
+    }
+
+    pub fn with_execution_options(mut self, execution: ExecutionOptions) -> Self {
+        self.execution = execution;
+        self
+    }
+}
+
+/// Per-query execution settings. Unset fields retain their DataFusion defaults.
+#[derive(Debug, Clone, Default)]
+#[must_use]
+pub struct ExecutionOptions {
+    /// Target number of partitions for query execution.
+    pub target_partitions: Option<NonZeroUsize>,
+    /// Target rows per DataFusion record batch.
+    pub target_batch_size: Option<NonZeroUsize>,
+}
+
+impl ExecutionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_target_partitions(mut self, partitions: NonZeroUsize) -> Self {
+        self.target_partitions = Some(partitions);
+        self
+    }
+
+    pub fn with_batch_size(mut self, batch_size: NonZeroUsize) -> Self {
+        self.target_batch_size = Some(batch_size);
+        self
+    }
 }
 
 /// What an instant query answers with: the type its expression has, as
@@ -141,6 +187,12 @@ impl Engine {
         // Do not rehash an already satisfied upper-aggregation distribution
         // merely to reach the session's target partition count.
         config.options_mut().optimizer.subset_repartition_threshold = 1;
+        if let Some(partitions) = options.execution.target_partitions {
+            config = config.with_target_partitions(partitions.get());
+        }
+        if let Some(batch_size) = options.execution.target_batch_size {
+            config = config.with_batch_size(batch_size.get());
+        }
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
@@ -428,7 +480,6 @@ mod lifecycle;
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
@@ -437,6 +488,17 @@ mod tests {
 
     use super::*;
     use crate::{series, MemorySeriesSource, SelectHints, Series};
+
+    #[test]
+    fn execution_options_configure_the_session() {
+        let execution = ExecutionOptions::new()
+            .with_target_partitions(NonZeroUsize::new(3).unwrap())
+            .with_batch_size(NonZeroUsize::new(17).unwrap());
+        let engine = Engine::with_options(EngineOptions::new().with_execution_options(execution));
+        let config = engine.ctx.copied_config();
+        assert_eq!(config.target_partitions(), 3);
+        assert_eq!(config.batch_size(), 17);
+    }
 
     #[derive(Debug)]
     struct CountedSource {
@@ -470,9 +532,8 @@ mod tests {
         .unwrap()
         .partitions(NonZeroUsize::new(3).unwrap())
         .rows_per_batch(NonZeroUsize::new(1).unwrap());
-        let engine = Engine::with_options(EngineOptions {
-            parser: ParserOptions::all(),
-        });
+        let engine =
+            Engine::with_options(EngineOptions::new().with_parser_options(ParserOptions::all()));
         for (query, instant_pods, root_sort) in [
             ("x", ["cpu100", "cpu20", "cpu3"], false),
             ("sum by (pod) (x)", ["cpu100", "cpu20", "cpu3"], false),
@@ -554,9 +615,8 @@ mod tests {
             .rows_per_batch(NonZeroUsize::new(1).unwrap()),
             selections: AtomicUsize::new(0),
         };
-        let engine = Engine::with_options(EngineOptions {
-            parser: ParserOptions::all(),
-        });
+        let engine =
+            Engine::with_options(EngineOptions::new().with_parser_options(ParserOptions::all()));
         for range in [RangeQuery::new(0, 0, 1), RangeQuery::new(0, 2, 1)] {
             for query in [
                 "x",

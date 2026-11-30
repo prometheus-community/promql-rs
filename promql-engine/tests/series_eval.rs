@@ -104,12 +104,9 @@ fn literal_answers(metric: Option<&str>, rows: &[(&str, &[(i64, f64)])]) -> Vec<
 
 #[tokio::test]
 async fn id_encodings_match_whole_chunks_across_blocks_partitions_and_batches() {
-    let engine = Engine::with_options(promql_engine::EngineOptions {
-        parser: promql_parser::ParserOptions {
-            enable_experimental_functions: true,
-            ..Default::default()
-        },
-    });
+    let engine = Engine::with_options(promql_engine::EngineOptions::new().with_parser_options(
+        promql_parser::ParserOptions::new().with_experimental_functions(true),
+    ));
     let range = RangeQuery::new(150_000, 600_000, 30_000);
     let plain = MemorySeriesSource::try_new(data()).unwrap();
     for query in [

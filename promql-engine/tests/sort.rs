@@ -17,12 +17,10 @@ const INSTANT: RangeQuery = RangeQuery {
 
 /// `sort_by_label` and `sort_by_label_desc` are experimental functions.
 fn engine() -> Engine {
-    Engine::blocking_with_options(EngineOptions {
-        parser: ParserOptions {
-            enable_experimental_functions: true,
-            ..Default::default()
-        },
-    })
+    Engine::blocking_with_options(
+        EngineOptions::new()
+            .with_parser_options(ParserOptions::new().with_experimental_functions(true)),
+    )
     .unwrap()
 }
 

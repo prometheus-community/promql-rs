@@ -13,10 +13,7 @@ fn must_parse(q: &str) -> Expr {
 /// [`parse_expr`] as in stock Prometheus; the tests that exercise them
 /// switch on the one gate that guards them.
 fn extended_range_selectors() -> Parser {
-    Parser::new(ParserOptions {
-        enable_extended_range_selectors: true,
-        ..Default::default()
-    })
+    Parser::new(ParserOptions::new().with_extended_range_selectors(true))
 }
 
 fn must_parse_extended(q: &str) -> Expr {

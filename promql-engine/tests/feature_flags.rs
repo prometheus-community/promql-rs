@@ -9,12 +9,7 @@ use promql_engine::{
 };
 use promql_parser::ParserOptions;
 
-const FUNCTIONS: ParserOptions = ParserOptions {
-    enable_experimental_functions: true,
-    experimental_duration_expr: false,
-    enable_extended_range_selectors: false,
-    enable_binop_fill_modifiers: false,
-};
+const FUNCTIONS: ParserOptions = ParserOptions::new().with_experimental_functions(true);
 
 fn source() -> MemorySeriesSource {
     let descriptions: Vec<_> = ["x 1 2 3", "y 4 5 6"]
@@ -84,7 +79,7 @@ fn a_stock_engine_refuses_experimental_syntax_on_every_path() {
 /// parser's.
 #[test]
 fn an_engine_built_with_the_flag_parses_it_on_every_path() {
-    let options = EngineOptions { parser: FUNCTIONS };
+    let options = EngineOptions::new().with_parser_options(FUNCTIONS);
     let blocking = Engine::blocking_with_options(options.clone()).unwrap();
     let err = blocking
         .range_query(&source(), QUERY, &range())
@@ -135,7 +130,7 @@ fn an_engine_built_with_the_flag_parses_it_on_every_path() {
 /// and the typed instant path, not just get past parsing to an unsupported node.
 #[tokio::test]
 async fn enabled_sort_executes_through_prepared_and_typed_instant_paths() {
-    let engine = Engine::with_options(EngineOptions { parser: FUNCTIONS });
+    let engine = Engine::with_options(EngineOptions::new().with_parser_options(FUNCTIONS));
     let source = source();
     let query = r#"sort_by_label_desc({__name__=~"x|y"}, "__name__")"#;
     let prepared = engine
@@ -161,7 +156,7 @@ async fn enabled_sort_executes_through_prepared_and_typed_instant_paths() {
 /// functions and still refuses fill.
 #[test]
 fn each_flag_opens_only_its_own_gate() {
-    let engine = Engine::with_options(EngineOptions { parser: FUNCTIONS });
+    let engine = Engine::with_options(EngineOptions::new().with_parser_options(FUNCTIONS));
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

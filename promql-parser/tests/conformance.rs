@@ -95,11 +95,11 @@ fn run() -> Stats {
     let mut seen_inputs: HashSet<String> = HashSet::new();
     // Upstream's `TestParseExpressions` parses `testExpr` with exactly these
     // two gates on and the other two off; the corpus is that table.
-    let parser = promql_parser::Parser::new(promql_parser::ParserOptions {
-        enable_experimental_functions: true,
-        experimental_duration_expr: true,
-        ..Default::default()
-    });
+    let parser = promql_parser::Parser::new(
+        promql_parser::ParserOptions::new()
+            .with_experimental_functions(true)
+            .with_experimental_duration_expr(true),
+    );
     for case in corpus.cases {
         if !seen_inputs.insert(case.input.clone()) {
             // Dedup exact-duplicate cases (upstream has a few).

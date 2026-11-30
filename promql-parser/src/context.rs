@@ -107,10 +107,7 @@ mod tests {
         assert_eq!(got[0].range, e.position_range());
         assert_eq!(got[0].gate, Some("promql-duration-expr"));
 
-        let on = ParserCtx::new(ParserOptions {
-            experimental_duration_expr: true,
-            ..Default::default()
-        });
+        let on = ParserCtx::new(ParserOptions::new().with_experimental_duration_expr(true));
         on.experimental_duration_expr(&e);
         assert!(!on.has_errors());
     }

@@ -125,9 +125,7 @@ impl DataFusionEngine {
 /// uses `mad_over_time`, `fill`, `anchored` and the rest, which stock
 /// Prometheus refuses; which flag each needs is in `UNSUPPORTED.md`.
 fn engine_options() -> promql_engine::EngineOptions {
-    promql_engine::EngineOptions {
-        parser: promql_parser::ParserOptions::all(),
-    }
+    promql_engine::EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all())
 }
 
 /// Flatten several `load` blocks into the rows one store holds.

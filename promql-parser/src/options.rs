@@ -12,7 +12,8 @@
 //! guard.
 
 /// Upstream `parser.Options`, field for field.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub struct ParserOptions {
     /// `EnableExperimentalFunctions`, `--enable-feature=promql-experimental-functions`.
     /// Experimental functions (`Experimental: true` in `functions.go`) and
@@ -29,7 +30,23 @@ pub struct ParserOptions {
     pub enable_binop_fill_modifiers: bool,
 }
 
+impl Default for ParserOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ParserOptions {
+    /// Stock Prometheus defaults: every experimental gate off.
+    pub const fn new() -> Self {
+        Self {
+            enable_experimental_functions: false,
+            experimental_duration_expr: false,
+            enable_extended_range_selectors: false,
+            enable_binop_fill_modifiers: false,
+        }
+    }
+
     /// Every gate on: upstream's `TestParserOpts` in
     /// `promql/promqltest/test.go`.
     pub const fn all() -> Self {
@@ -40,9 +57,31 @@ impl ParserOptions {
             enable_binop_fill_modifiers: true,
         }
     }
-}
 
-impl ParserOptions {
+    /// Enable or disable experimental functions and the `limitk` / `limit_ratio` aggregators.
+    pub const fn with_experimental_functions(mut self, on: bool) -> Self {
+        self.enable_experimental_functions = on;
+        self
+    }
+
+    /// Enable or disable expressions inside durations.
+    pub const fn with_experimental_duration_expr(mut self, on: bool) -> Self {
+        self.experimental_duration_expr = on;
+        self
+    }
+
+    /// Enable or disable the `anchored` and `smoothed` selector modifiers.
+    pub const fn with_extended_range_selectors(mut self, on: bool) -> Self {
+        self.enable_extended_range_selectors = on;
+        self
+    }
+
+    /// Enable or disable `fill`, `fill_left` and `fill_right` on binary operators.
+    pub const fn with_binop_fill_modifiers(mut self, on: bool) -> Self {
+        self.enable_binop_fill_modifiers = on;
+        self
+    }
+
     /// These options with the gate behind `flag` (an `--enable-feature`
     /// value from [`FEATURE_FLAGS`]) set to `on`, or `None` for a name that
     /// is not one.
@@ -109,6 +148,8 @@ mod tests {
 
     #[test]
     fn every_gate_defaults_off_and_all_turns_every_gate_on() {
+        const NEW: ParserOptions = ParserOptions::new();
+        assert_eq!(NEW, ParserOptions::default());
         assert_eq!(
             ParserOptions::default(),
             ParserOptions {
@@ -159,11 +200,19 @@ mod tests {
             .filter(|on| **on)
             .count()
         };
-        for f in FEATURE_FLAGS {
+        let setters: [fn(ParserOptions, bool) -> ParserOptions; 4] = [
+            ParserOptions::with_experimental_functions,
+            ParserOptions::with_experimental_duration_expr,
+            ParserOptions::with_extended_range_selectors,
+            ParserOptions::with_binop_fill_modifiers,
+        ];
+        for (f, set) in FEATURE_FLAGS.into_iter().zip(setters) {
             let one = ParserOptions::default().with_flag(f.flag, true).unwrap();
+            assert_eq!(set(ParserOptions::new(), true), one, "{}", f.flag);
             assert_eq!(count(one), 1, "{}", f.flag);
             assert_eq!(one.with_flag(f.flag, false), Some(ParserOptions::default()));
             let all_but = ParserOptions::all().with_flag(f.flag, false).unwrap();
+            assert_eq!(set(ParserOptions::all(), false), all_but, "{}", f.flag);
             assert_eq!(count(all_but), 3, "{}", f.flag);
             assert_ne!(one, all_but);
         }
