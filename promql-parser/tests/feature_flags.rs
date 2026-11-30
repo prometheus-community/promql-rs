@@ -9,28 +9,10 @@
 use promql_parser::posrange::PositionRange;
 use promql_parser::{parse_expr, ParseErrors, Parser, ParserOptions, FEATURE_FLAGS};
 
-const FUNCTIONS: ParserOptions = ParserOptions {
-    enable_experimental_functions: true,
-    ..OFF
-};
-const DURATION: ParserOptions = ParserOptions {
-    experimental_duration_expr: true,
-    ..OFF
-};
-const SELECTORS: ParserOptions = ParserOptions {
-    enable_extended_range_selectors: true,
-    ..OFF
-};
-const FILL: ParserOptions = ParserOptions {
-    enable_binop_fill_modifiers: true,
-    ..OFF
-};
-const OFF: ParserOptions = ParserOptions {
-    enable_experimental_functions: false,
-    experimental_duration_expr: false,
-    enable_extended_range_selectors: false,
-    enable_binop_fill_modifiers: false,
-};
+const FUNCTIONS: ParserOptions = ParserOptions::new().with_experimental_functions(true);
+const DURATION: ParserOptions = ParserOptions::new().with_experimental_duration_expr(true);
+const SELECTORS: ParserOptions = ParserOptions::new().with_extended_range_selectors(true);
+const FILL: ParserOptions = ParserOptions::new().with_binop_fill_modifiers(true);
 
 fn errors(result: Result<impl std::fmt::Debug, ParseErrors>) -> Vec<(String, PositionRange)> {
     result
@@ -53,7 +35,7 @@ fn gates(result: Result<impl std::fmt::Debug, ParseErrors>) -> Vec<Option<&'stat
 fn flag_of(enabling: ParserOptions) -> &'static str {
     FEATURE_FLAGS
         .iter()
-        .find(|f| OFF.with_flag(f.flag, true) == Some(enabling))
+        .find(|f| ParserOptions::new().with_flag(f.flag, true) == Some(enabling))
         .expect("one flag")
         .flag
 }

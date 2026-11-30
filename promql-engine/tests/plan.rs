@@ -250,9 +250,9 @@ impl Case {
 /// Not `Engine::blocking`: an engine that owns a runtime cannot be
 /// dropped from inside one, and the cases drive [`runtime`]'s.
 fn engine() -> Engine {
-    Engine::with_options(EngineOptions {
-        parser: promql_parser::ParserOptions::all(),
-    })
+    Engine::with_options(
+        EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all()),
+    )
 }
 
 fn runtime() -> tokio::runtime::Runtime {

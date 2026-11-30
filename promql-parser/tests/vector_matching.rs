@@ -6,11 +6,7 @@ use promql_parser::{parse_expr, Expr, Parser, ParserOptions};
 /// `fill`, `fill_left` and `fill_right` are experimental syntax, off in
 /// [`parse_expr`] as in stock Prometheus.
 fn parse_expr_with_fill(input: &str) -> Result<Expr, promql_parser::ParseErrors> {
-    Parser::new(ParserOptions {
-        enable_binop_fill_modifiers: true,
-        ..Default::default()
-    })
-    .parse_expr(input)
+    Parser::new(ParserOptions::new().with_binop_fill_modifiers(true)).parse_expr(input)
 }
 
 #[test]

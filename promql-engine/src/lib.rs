@@ -56,7 +56,9 @@ pub mod source;
 pub(crate) mod to_scalar;
 pub mod value_type;
 
-pub use engine::{Engine, EngineOptions, InstantResult, PreparedQuery, RangeQuery};
+pub use engine::{
+    Engine, EngineOptions, ExecutionOptions, InstantResult, PreparedQuery, RangeQuery,
+};
 pub use error::{EngineError, SeriesError};
 pub use explain::{render as explain_plan, render_physical as explain_physical_plan};
 pub use matcher::{CompiledMatcher, METRIC_NAME};

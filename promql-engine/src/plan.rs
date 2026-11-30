@@ -1840,10 +1840,9 @@ mod tests {
         let source = MemorySeriesSource::default();
         // `limitk` and `limit_ratio` are experimental aggregators, and the
         // guards below are about planning them, not about whether they parse.
-        let expr: Expr = promql_parser::Parser::new(promql_parser::ParserOptions {
-            enable_experimental_functions: true,
-            ..Default::default()
-        })
+        let expr: Expr = promql_parser::Parser::new(
+            promql_parser::ParserOptions::new().with_experimental_functions(true),
+        )
         .parse_expr(query)
         .expect("query parses");
         plan(&ctx.state(), &source, &expr, &range).await

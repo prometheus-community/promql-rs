@@ -64,7 +64,7 @@ and its evals count again.
 - `promql_parser::parse_expr` and the other free functions parse with every gate
   off, like upstream's package-level `ParseExpr`.
 - `promql_parser::Parser::new(options)` is upstream's `NewParser(opts)`.
-- `promql_engine::EngineOptions { parser, .. }` carries the `ParserOptions`;
+- `promql_engine::EngineOptions::new().with_parser_options(parser)` carries the `ParserOptions`;
   `Engine::with_options` and `Engine::blocking_with_options` build an engine
   under it, and every query path parses with it. `Engine::new` and
   `Engine::blocking` use `EngineOptions::default()`, a stock Prometheus.
