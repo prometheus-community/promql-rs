@@ -284,3 +284,18 @@ fn label_join_over_a_selector() {
     let query = r#"label_join(temperature, "id", "/", "city", "nowhere")"#;
     assert_snapshot!("label_join_over_a_selector", case.plan(query), query);
 }
+
+/// quantile_over_time folds its scalar quantile during planning and passes it
+/// on the SeriesEval kernel, dropping `__name__` above the evaluation.
+#[test]
+fn quantile_over_time() {
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"http_requests_total{job="api", pod="api-1"} 0"#,
+            r#"http_requests_total{job="web", pod="web-1"} 0"#,
+        ],
+    );
+    let query = "quantile_over_time(0.95, http_requests_total[5m])";
+    assert_snapshot!("quantile_over_time", case.plan(query), query);
+}
