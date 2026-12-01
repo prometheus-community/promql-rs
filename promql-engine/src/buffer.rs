@@ -25,7 +25,7 @@
 //! behind, so the reach-back a block repeats is folded afresh.
 
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, RangeOp, Sweep};
+use crate::range::{advance_predict_linear, advance_range, PureWindowOp, RangeOp, Sweep};
 use crate::selector::{advance_selector, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
@@ -293,7 +293,8 @@ impl WindowBuffer {
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
-            Kernel::Range(RangeOp::PredictLinear(_)) | Kernel::Selector(_) => None,
+            Kernel::Range(RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_))
+            | Kernel::Selector(_) => None,
         };
         Self {
             sweep,
@@ -476,12 +477,27 @@ impl WindowBuffer {
     ) {
         match context.kernel() {
             Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
-            Kernel::Range(RangeOp::Func(func)) => {
-                advance_range(self, context, ts, vs, func, budget, emit)
-            }
+            Kernel::Range(RangeOp::Func(func)) => advance_range(
+                self,
+                context,
+                ts,
+                vs,
+                PureWindowOp::Func(func),
+                budget,
+                emit,
+            ),
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
             }
+            Kernel::Range(RangeOp::QuantileOverTime(phi)) => advance_range(
+                self,
+                context,
+                ts,
+                vs,
+                PureWindowOp::QuantileOverTime(phi),
+                budget,
+                emit,
+            ),
         }
     }
 
@@ -1002,6 +1018,27 @@ mod tests {
                             step,
                         )
                     }
+                    Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+                        let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
+                            .iter()
+                            .copied()
+                            .zip(vs[a..b].iter().copied())
+                            .filter(|(_, v)| !is_stale(*v))
+                            .unzip();
+                        let mut scratch = Vec::new();
+
+                        crate::range::quantile_over_time(
+                            &crate::range::Window {
+                                ts: &ts,
+                                vs: &vs,
+                                range_start: end - p.window_ms,
+                                range_end: end,
+                                range_ms: p.window_ms,
+                            },
+                            f64::from_bits(phi),
+                            &mut scratch,
+                        )
+                    }
                 };
                 value.map(|v| (step, v))
             })
@@ -1053,7 +1090,10 @@ mod tests {
             for kernel in kernels()
                 .map(kernel)
                 .chain([Kernel::Selector(Pick::Timestamp)])
-                .chain([Kernel::Range(RangeOp::predict_linear(3600.0))])
+                .chain([
+                    Kernel::Range(RangeOp::predict_linear(3600.0)),
+                    Kernel::Range(RangeOp::quantile_over_time(0.5)),
+                ])
             {
                 let expected = fresh(kernel, p, &ts, &vs);
                 for units in [1, 2, 7, 31, 255, 256, 257, 8192] {
@@ -1152,7 +1192,10 @@ mod tests {
         let kernels = FUNCS
             .map(|func| Kernel::Range(RangeOp::Func(func)))
             .into_iter()
-            .chain([Kernel::Range(RangeOp::predict_linear(3600.0))]);
+            .chain([
+                Kernel::Range(RangeOp::predict_linear(3600.0)),
+                Kernel::Range(RangeOp::quantile_over_time(0.5)),
+            ]);
         for kernel in kernels {
             let expected = fresh(kernel, p, &ts, &vs);
             for units in [1, 2, 3, 257] {
