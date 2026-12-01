@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>promql-rs docs</title>
+<style>
+:root{
+  --bg:#f2f4f5;
+  --surface:#ffffff;
+  --text:#1a2129;
+  --text-dim:#57626c;
+  --text-faint:#7c8790;
+  --border:#d6dce0;
+  --accent:#a6531f;
+  --accent-dim:#c98551;
+  --code-bg:#eef1f2;
+  --shadow:0 1px 2px rgba(20,30,38,0.06);
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#12171c;
+    --surface:#1a2129;
+    --text:#e4e9ec;
+    --text-dim:#a7b2ba;
+    --text-faint:#7c8790;
+    --border:#2d3740;
+    --accent:#dd9057;
+    --accent-dim:#b97440;
+    --code-bg:#0f1418;
+    --shadow:0 1px 3px rgba(0,0,0,0.4);
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#12171c;
+  --surface:#1a2129;
+  --text:#e4e9ec;
+  --text-dim:#a7b2ba;
+  --text-faint:#7c8790;
+  --border:#2d3740;
+  --accent:#dd9057;
+  --accent-dim:#b97440;
+  --code-bg:#0f1418;
+  --shadow:0 1px 3px rgba(0,0,0,0.4);
+}
+
+*{box-sizing:border-box;}
+html,body{background:var(--bg);}
+body{
+  margin:0;
+  padding-inline:max(16px, calc((100vw - 760px)/2));
+  padding-block:2.2rem 4rem;
+  font-family:"IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  color:var(--text);
+  font-size:16px;
+  line-height:1.55;
+}
+main{max-width:760px; margin:0 auto;}
+h1,h2{
+  font-family:"Newsreader", ui-serif, Georgia, serif;
+  font-weight:600;
+  line-height:1.15;
+  text-wrap:balance;
+}
+h1{font-size:2.05rem; margin:0 0 .3rem;}
+h2{font-size:1.25rem; margin:2rem 0 .7rem;}
+p.lede{color:var(--text-dim); font-size:1.05rem; max-width:68ch; margin:.9rem 0 0;}
+a{color:var(--accent);}
+code{
+  font-family:"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size:.88em;
+  background:var(--code-bg);
+  padding:.05em .3em;
+  border-radius:4px;
+}
+ul.docs{list-style:none; margin:0; padding:0; display:grid; gap:.7rem;}
+ul.docs li{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:8px;
+  box-shadow:var(--shadow);
+  padding:.85rem 1rem;
+}
+ul.docs li:hover{border-color:var(--accent-dim);}
+ul.docs a.title{font-weight:600; text-decoration:none;}
+ul.docs a.title:hover{text-decoration:underline;}
+ul.docs p{margin:.25rem 0 0; color:var(--text-dim); font-size:.93rem;}
+ul.docs .also{color:var(--text-faint); font-size:.85rem;}
+footer{margin-top:2.5rem; color:var(--text-faint); font-size:.85rem;}
+</style>
+</head>
+<body>
+<main>
+<h1>promql-rs docs</h1>
+<p class="lede">Design notes for <a href="https://github.com/prometheus-community/promql-rs">promql-rs</a>, a PromQL query engine and parser in Rust. The engine compiles PromQL into DataFusion plans over a store that implements <code>SeriesSource</code>.</p>
+
+<h2>Engine</h2>
+<ul class="docs">
+  <li>
+    <a class="title" href="series-source.html">The <code>SeriesSource</code> trait</a>
+    <p>The contract a store implements: which series it returns for a selector, cut into which chunks, in which order.</p>
+  </li>
+  <li>
+    <a class="title" href="engine.html">The engine</a>
+    <p>How the engine evaluates a series chunk by chunk: blocks, kernel state, memory ownership, and the execution APIs.</p>
+  </li>
+  <li>
+    <a class="title" href="engine-blocks.html">How <code>rate</code> walks a block and crosses its edge</a>
+    <p>An illustrated walkthrough of <code>rate(x[5m])</code> across two blocks, with a step-through of the block edge and an Arrow buffer inspector.</p>
+    <p class="also">Also as <a href="https://github.com/prometheus-community/promql-rs/blob/main/docs/engine-blocks.md">plain text</a>.</p>
+  </li>
+  <li>
+    <a class="title" href="query-api.html">Migrating to prepared queries</a>
+    <p>The breaking change to the query-planning API: which calls change, and how to inspect a prepared query before executing it.</p>
+  </li>
+</ul>
+
+<h2>Parser</h2>
+<ul class="docs">
+  <li>
+    <a class="title" href="parser-sync.html">Parser and upstream sync</a>
+    <p>How the parser stays in step with upstream Prometheus: the parser generator, <code>promql-sync</code>, and the conformance corpus.</p>
+  </li>
+  <li>
+    <a class="title" href="feature-flags.html">Feature flags</a>
+    <p>The experimental PromQL syntax Prometheus gates behind <code>--enable-feature</code>, and the matching parser options.</p>
+  </li>
+</ul>
+
+<footer>The sources live in <a href="https://github.com/prometheus-community/promql-rs/tree/main/docs"><code>docs/</code></a> on <code>main</code>.</footer>
+</main>
+</body>
+</html>
