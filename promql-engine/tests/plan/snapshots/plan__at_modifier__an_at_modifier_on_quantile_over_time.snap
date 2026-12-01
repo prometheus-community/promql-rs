@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/at_modifier.rs
+expression: "quantile_over_time(0.95, http_requests_total[5m] @ 900)"
+---
+Projection: labels{job, pod}
+  SeriesEval: quantile_over_time(0.95, samples[5m] @ 900000, 600000..1200000 step 30s) per series per block
+    TableScan: http_requests_total
