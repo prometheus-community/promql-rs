@@ -123,6 +123,7 @@ pub enum RangeOp {
     /// A bare anchored or smoothed range selector as an instant query's
     /// result: `extendFloats`. Emits points under their own timestamps.
     Extend(Boundary),
+    QuantileOverTime(u64),
 }
 
 /// The modifier on an anchored or smoothed range selector.
@@ -146,11 +147,16 @@ impl RangeOp {
         Self::PredictLinear(seconds.to_bits())
     }
 
+    pub fn quantile_over_time(phi: f64) -> Self {
+        Self::QuantileOverTime(phi.to_bits())
+    }
+
     pub fn drops_metric_name(&self) -> bool {
         match self {
             RangeOp::Func(func) | RangeOp::Bounded(func, _) => func.drops_metric_name(),
             RangeOp::PredictLinear(_) => true,
             RangeOp::Smooth | RangeOp::Extend(_) => false,
+            RangeOp::QuantileOverTime(_) => true,
         }
     }
 }
@@ -164,6 +170,30 @@ impl fmt::Debug for RangeOp {
             RangeOp::Bounded(func, boundary) => write!(f, "{func:?}({boundary:?})"),
             RangeOp::Smooth => write!(f, "Smooth"),
             RangeOp::Extend(boundary) => write!(f, "Extend({boundary:?})"),
+            RangeOp::QuantileOverTime(phi) => write!(f, "QuantileOverTime({phi})"),
+        }
+    }
+}
+
+/// Range operations whose output depends only on the samples in the window,
+/// without needing the evaluation step timestamp (unlike [`RangeOp::PredictLinear`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+pub enum PureWindowOp {
+    Func(Func),
+    QuantileOverTime(u64),
+}
+
+impl PureWindowOp {
+    fn value_work(self, samples: usize) -> usize {
+        match self {
+            Self::Func(func) => func.value_work(samples),
+            Self::QuantileOverTime(_) => samples,
+        }
+    }
+    fn evaluate(self, w: &Window, scratch: &mut Vec<f64>) -> Option<f64> {
+        match self {
+            Self::Func(func) => evaluate(func, w),
+            Self::QuantileOverTime(phi) => quantile_over_time(w, f64::from_bits(phi), scratch),
         }
     }
 }
@@ -273,6 +303,19 @@ pub(crate) fn linear_regression(ts: &[i64], vs: &[f64], intercept_ms: i64) -> Op
 pub fn predict_linear(w: &Window, seconds: f64, intercept_ms: i64) -> Option<f64> {
     let (slope, intercept) = linear_regression(w.ts, w.vs, intercept_ms)?;
     Some(slope * seconds + intercept)
+}
+
+/// `funcQuantileOverTime` in Prometheus (`promql/functions.go`): the
+/// `phi`-quantile of the samples in `w`, copying `w.vs` into `scratch`
+/// so [`math::quantile`] can partition in place without allocating per step.
+pub fn quantile_over_time(w: &Window, phi: f64, scratch: &mut Vec<f64>) -> Option<f64> {
+    if w.vs.is_empty() {
+        return None;
+    }
+
+    scratch.clear();
+    scratch.extend_from_slice(w.vs);
+    Some(math::quantile(phi, scratch))
 }
 
 /// `result` in `extrapolatedRate`: the span of the window plus, for a
@@ -552,7 +595,7 @@ pub(crate) fn advance_range(
     context: &EvalContext,
     ts: &[i64],
     vs: &[f64],
-    func: Func,
+    func: PureWindowOp,
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
@@ -569,6 +612,8 @@ pub(crate) fn advance_range(
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
     let steps = context.steps();
+    let mut scratch = Vec::new();
+
     if p.window_ms <= 0 || *next_step >= steps {
         return;
     }
@@ -599,7 +644,7 @@ pub(crate) fn advance_range(
         let value = *pinned_value.get_or_insert_with(|| {
             let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
             let h = ts.partition_point(|t| *t <= range_end);
-            let value = evaluate(func, &window(l, h, range_end));
+            let value = func.evaluate(&window(l, h, range_end), &mut scratch);
             budget.account_kernel(func.value_work(h - l));
             value
         });
@@ -645,7 +690,7 @@ pub(crate) fn advance_range(
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = evaluate(func, &window(l, h, range_end)) {
+                if let Some(v) = func.evaluate(&window(l, h, range_end), &mut scratch) {
                     emit(step, v);
                 }
                 budget.account_kernel(func.value_work(h - l));
@@ -1381,7 +1426,7 @@ mod tests {
                 &context,
                 &bts,
                 &bvs,
-                func,
+                PureWindowOp::Func(func),
                 &mut WorkBudget::new(usize::MAX),
                 |t, v| out.push((t, v)),
             );
@@ -1397,7 +1442,7 @@ mod tests {
             &context,
             &bts,
             &bvs,
-            func,
+            PureWindowOp::Func(func),
             &mut WorkBudget::new(usize::MAX),
             |t, v| out.push((t, v)),
         );
