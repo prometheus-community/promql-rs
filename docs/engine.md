@@ -61,14 +61,10 @@ filters each chunk's referenced sample span and retains the samples' own
 timestamps, after Prometheus's `matrixSelector`. It does not evaluate a step grid
 or pass through `SeriesEval`; `series::coalesce` joins its evaluated result rows.
 
-Evaluation retains raw labels, samples, both block edges and ID even when a
-consumer projects labels away. It binds fields by name and emits canonical
-`labels, samples, block_start, block_end`, retaining metadata without raw IDs
-or uniqueness constraints. Predicates and limits remain above evaluation: a
-raw chunk is not a result row. Direct column projections can prune unused
-evaluation outputs, including labels for samples-only output. The evaluator
-retains a canonical-order subset; native `ProjectionExec` owns aliases,
-reordering and repeated columns. Arbitrary expressions remain native projections.
+Evaluation can prune raw label fields, but always needs samples, both block edges and ID.
+The evaluator emits the requested subset of `labels, samples, block_start, block_end`
+in canonical order; `ProjectionExec` handles computations, aliases and reordering.
+Predicates and limits stay above evaluation: a raw chunk is not a result row.
 
 A scalar UDF over `samples` cannot implement range evaluation here. It sees
 only one chunk, not all chunks needed by a window. Concatenating a whole series
@@ -204,13 +200,9 @@ this is not a guarantee of exactly one block of upper state. Result collection
 still holds the full answer. These are state bounds, not a claim that arbitrary
 source batches, block grids or final answers have a universal byte limit.
 
-Labels are copied once when an identity opens and an output consumer needs
-them, in schema order. Later chunks use the owned values. Schema metadata and
-field names stay shared; consumed input label arrays are not retained by the
-fold. Output builds ordinary Arrow string arrays. Samples-only output skips
-label capture. This avoids pinning unrelated labels but costs string
-allocations/copies; it is not a label-demand API for the store, which retains
-full raw identity.
+When output needs labels, the fold copies their values once per identity in
+schema order. It shares field names and metadata without retaining input arrays.
+Samples-only output skips that copy.
 
 A DataFusion reservation charges owned ID/label capacities, numerical state,
 compact results and output construction. Raw input and canonical output use

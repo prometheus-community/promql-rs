@@ -14,6 +14,7 @@
 //! charge the pending raw batch and canonical output independently; these
 //! estimates are not RSS or bounds on opaque allocation owners.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,11 +28,14 @@ use datafusion::arrow::datatypes::{
     DataType, FieldRef, Fields, Schema, SchemaRef, TimestampMillisecondType,
 };
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{internal_err, plan_err, Result};
+use datafusion::common::{internal_err, plan_err, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::functions::core::{get_field, getfield::GetFieldFunc, named_struct};
 use datafusion::physical_expr::equivalence::ProjectionMapping;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
 };
@@ -214,42 +218,48 @@ impl ExecutionPlan for SeriesEvalExec {
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let schema = self.schema();
-        let mut indices = Vec::with_capacity(projection.expr().len());
-        for expr in projection.expr() {
-            let Some(column) = expr.expr.downcast_ref::<Column>() else {
-                return Ok(None);
-            };
-            if schema
-                .fields()
-                .get(column.index())
-                .is_none_or(|f| f.name() != column.name())
-            {
-                return Ok(None);
+        let mut indices = BTreeSet::new();
+        for expression in projection.expr() {
+            for column in collect_columns(&expression.expr) {
+                // Rebinding by name must not silently repair a stale column index.
+                if schema
+                    .fields()
+                    .get(column.index())
+                    .is_none_or(|f| f.name() != column.name())
+                {
+                    return Ok(None);
+                }
+                indices.insert(column.index());
             }
-            indices.push(column.index());
         }
-        indices.sort_unstable();
-        indices.dedup();
-        // No pruning means no rewrite, even for aliases/reordering/duplicates.
-        // This also makes residual native projections an optimizer fixpoint.
-        if indices.len() == self.projection.len() {
+        let indices: Vec<_> = indices.into_iter().collect();
+        let input = project_raw_input(self.input.clone(), projection.expr(), &schema)?;
+        // Output pruning still applies when the source declines input pruning.
+        if input.is_none() && indices.len() == self.projection.len() {
             return Ok(None);
         }
-        let pruned = Self::try_new(self.input.clone(), self.kernel, self.grid)?
-            .with_projection(indices.iter().map(|&i| self.projection[i]).collect())?;
-        let expressions = projection.expr().iter().map(|expr| {
-            let column = expr.expr.downcast_ref::<Column>().expect("direct column");
-            ProjectionExpr {
-                expr: Arc::new(Column::new(
-                    column.name(),
-                    indices
-                        .binary_search(&column.index())
-                        .expect("retained column"),
-                )),
-                alias: expr.alias.clone(),
-            }
-        });
-        let residual = ProjectionExec::try_new(expressions, Arc::new(pruned))?;
+        let pruned = Self::try_new(
+            input.unwrap_or_else(|| self.input.clone()),
+            self.kernel,
+            self.grid,
+        )?
+        .with_projection(indices.iter().map(|&i| self.projection[i]).collect())?;
+        let pruned_schema = pruned.schema();
+        let expressions = projection
+            .expr()
+            .iter()
+            .map(|expression| {
+                Ok(ProjectionExpr {
+                    expr: reassign_expr_columns(expression.expr.clone(), &pruned_schema)?,
+                    alias: expression.alias.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let residual = ProjectionExec::try_new_with_schema_metadata(
+            expressions,
+            Arc::new(pruned),
+            &projection.schema(),
+        )?;
         Ok(Some(
             remove_unnecessary_projections(Arc::new(residual))?.data,
         ))
@@ -296,6 +306,148 @@ impl ExecutionPlan for SeriesEvalExec {
             peak_memory: MetricBuilder::new(&self.metrics).gauge("peak_mem_used", partition),
         })))
     }
+}
+
+// None requires the whole struct; an empty set requires no labels.
+fn required_labels(expressions: &[ProjectionExpr], schema: &Schema) -> Option<BTreeSet<String>> {
+    fn static_field(expr: &Arc<dyn PhysicalExpr>, labels: usize) -> Option<&str> {
+        let function = expr.downcast_ref::<ScalarFunctionExpr>()?;
+        if !function.fun().inner().is::<GetFieldFunc>() {
+            return None;
+        }
+        let [base, field] = function.args() else {
+            return None;
+        };
+        if base.downcast_ref::<Column>()?.index() != labels {
+            return None;
+        }
+        field
+            .downcast_ref::<Literal>()?
+            .value()
+            .try_as_str()
+            .flatten()
+    }
+    fn collect_fields(
+        expr: &Arc<dyn PhysicalExpr>,
+        labels: usize,
+        names: &mut BTreeSet<String>,
+    ) -> Option<()> {
+        if let Some(name) = static_field(expr, labels) {
+            names.insert(name.to_owned());
+        } else if expr
+            .downcast_ref::<Column>()
+            .is_some_and(|c| c.index() == labels)
+        {
+            return None;
+        } else {
+            for child in expr.children() {
+                collect_fields(child, labels, names)?;
+            }
+        }
+        Some(())
+    }
+    let mut names = BTreeSet::new();
+    if let Ok(index) = schema.index_of(LABELS) {
+        for expression in expressions {
+            collect_fields(&expression.expr, index, &mut names)?;
+        }
+    }
+    Some(names)
+}
+
+fn project_raw_input(
+    input: Arc<dyn ExecutionPlan>,
+    expressions: &[ProjectionExpr],
+    output_schema: &Schema,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let schema = input.schema();
+    let labels = schema.field_with_name(LABELS)?;
+    let DataType::Struct(fields) = labels.data_type() else {
+        return Ok(None);
+    };
+    // Rebuilding a nullable struct from its children would lose parent validity.
+    if labels.is_nullable()
+        || fields.iter().any(|f| {
+            f.is_nullable() || f.data_type() != &series::label_type() || f.name().is_empty()
+        })
+        || fields
+            .windows(2)
+            .any(|pair| pair[0].name() >= pair[1].name())
+    {
+        return Ok(None);
+    }
+    let retained = match required_labels(expressions, output_schema) {
+        None => fields.clone(),
+        Some(names) => {
+            let retained: Fields = fields
+                .iter()
+                .filter(|f| names.contains(f.name()))
+                .cloned()
+                .collect();
+            if retained.len() != names.len() {
+                return Ok(None);
+            }
+            retained
+        }
+    };
+    let required = [LABELS, SAMPLES, BLOCK_START, BLOCK_END, SERIES_ID];
+    if retained.len() == fields.len() && schema.fields().len() == required.len() {
+        return Ok(None);
+    }
+    let mut raw = Vec::with_capacity(required.len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        if !required.contains(&field.name().as_str()) {
+            continue;
+        }
+        let expr: Arc<dyn PhysicalExpr> = if field.name() == LABELS
+            && retained.len() != fields.len()
+        {
+            if retained.is_empty() {
+                Arc::new(Literal::new_with_metadata(
+                    ScalarValue::Struct(Arc::new(StructArray::new_empty_fields(1, None))),
+                    Some(field.metadata().into()),
+                ))
+            } else {
+                let labels: Arc<dyn PhysicalExpr> = Arc::new(Column::new(LABELS, index));
+                let config = Arc::default();
+                let get_field = get_field();
+                let mut args: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(2 * retained.len());
+                for child in &retained {
+                    let name: Arc<dyn PhysicalExpr> =
+                        Arc::new(Literal::new(ScalarValue::Utf8(Some(child.name().clone()))));
+                    args.push(name.clone());
+                    args.push(Arc::new(ScalarFunctionExpr::new(
+                        "get_field",
+                        get_field.clone(),
+                        vec![labels.clone(), name],
+                        child.clone(),
+                        Arc::clone(&config),
+                    )));
+                }
+                // SQL named_struct inference would make the children nullable and drop their metadata.
+                Arc::new(ScalarFunctionExpr::new(
+                    "named_struct",
+                    named_struct(),
+                    args,
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(retained.clone())),
+                    ),
+                    config,
+                ))
+            }
+        } else {
+            Arc::new(Column::new(field.name(), index))
+        };
+        raw.push(ProjectionExpr {
+            expr,
+            alias: field.name().clone(),
+        });
+    }
+    let projection = ProjectionExec::try_new(raw, input.clone())?;
+    input.try_swapping_with_projection(&projection)
 }
 
 // Only the open identity is owned. Binary IDs are opaque, including zero bytes.

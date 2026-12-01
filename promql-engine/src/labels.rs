@@ -21,13 +21,18 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::boolean::is_not_null;
 use datafusion::arrow::compute::kernels::zip::zip;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
-use datafusion::common::{plan_err, Column, ScalarValue};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{plan_err, Column, DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::core::expr_fn::get_field;
+use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
-    col, lit, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, TypeSignature, Volatility,
+    col, lit, ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
+use datafusion::optimizer::optimizer::ApplyOrder;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::matcher::METRIC_NAME;
 use crate::series::{self, LABELS};
@@ -174,6 +179,105 @@ impl ScalarUDFImpl for Labels {
     }
 }
 
+/// DataFusion simplifies `get_field` over its own struct constructors, but not over `promql_labels`.
+#[derive(Debug)]
+pub(crate) struct SimplifyLabelFields;
+
+impl OptimizerRule for SimplifyLabelFields {
+    fn name(&self) -> &str {
+        "simplify_promql_label_fields"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let schema = match &plan {
+            LogicalPlan::Projection(p) => Arc::clone(p.input.schema()),
+            LogicalPlan::Aggregate(a) => Arc::clone(a.input.schema()),
+            _ => return Ok(Transformed::no(plan)),
+        };
+        let names = NamePreserver::new(&plan);
+        plan.map_expressions(|expr| {
+            let name = names.save(&expr);
+            let simplified = expr.transform_up(|expr| simplify_label_field(expr, &schema))?;
+            Ok(Transformed::new_transformed(
+                name.restore(simplified.data),
+                simplified.transformed,
+            ))
+        })
+    }
+}
+
+fn simplify_label_field(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    Ok(match reconstructed_label(&expr, schema) {
+        Some(value) => Transformed::yes(value.clone()),
+        None => Transformed::no(expr),
+    })
+}
+
+fn static_field(expr: &Expr) -> Option<(&Expr, &str)> {
+    let Expr::ScalarFunction(f) = expr else {
+        return None;
+    };
+    let [base, Expr::Literal(ScalarValue::Utf8(Some(name)), _)] = f.args.as_slice() else {
+        return None;
+    };
+    f.func.inner().is::<GetFieldFunc>().then_some((base, name))
+}
+
+/// Only discard sibling field reads: dropping an arbitrary expression could hide an error.
+fn reconstructed_label<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<&'a Expr> {
+    let (Expr::ScalarFunction(labels), selected) = static_field(expr)? else {
+        return None;
+    };
+    if !labels.func.inner().is::<Labels>() || !labels.args.len().is_multiple_of(2) {
+        return None;
+    }
+    let (base @ Expr::Column(column), _) = static_field(labels.args.get(1)?)? else {
+        return None;
+    };
+    let (_, parent) = schema.qualified_field_from_column(column).ok()?;
+    let DataType::Struct(fields) = parent.data_type() else {
+        return None;
+    };
+    if column.name != LABELS
+        || parent.is_nullable()
+        || fields.windows(2).any(|w| w[0].name() >= w[1].name())
+    {
+        return None;
+    }
+    // One forward scan also rules out repeated or out-of-order constructor names.
+    let mut fields = fields.iter();
+    let mut value = None;
+    for pair in labels.args.chunks_exact(2) {
+        let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = &pair[0] else {
+            return None;
+        };
+        let (input, key) = static_field(&pair[1])?;
+        if name.is_empty() || input != base || key != name {
+            return None;
+        }
+        let field = fields.find(|field| field.name() == name)?;
+        // Bypassing the constructor must not bypass null normalization or leak field metadata.
+        if field.data_type() != &series::label_type()
+            || field.is_nullable()
+            || !field.metadata().is_empty()
+        {
+            return None;
+        }
+        if name == selected {
+            value = Some(&pair[1]);
+        }
+    }
+    value
+}
+
 /// Which labels an aggregation groups by, given the input's label names.
 ///
 /// `by (l…)` keeps the listed labels that exist in the input — including
@@ -295,6 +399,44 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn field_rewrite_preserves_validity_type_and_leaf_metadata() {
+        use datafusion::arrow::datatypes::Schema;
+        let job = Field::new("job", series::label_type(), false);
+        let metadata = std::collections::HashMap::from([("source".into(), "test".into())]);
+        let read = get_field(col(LABELS), "job");
+        let expr = get_field(call(vec![("job".into(), read.clone())]), "job");
+        for (field, nullable_parent, safe) in [
+            (job.clone(), false, true),
+            (job.clone(), true, false),
+            (job.clone().with_nullable(true), false, false),
+            (Field::new("job", DataType::Utf8, false), false, false),
+            (job.with_metadata(metadata.clone()), false, false),
+        ] {
+            let parent = Field::new(
+                LABELS,
+                DataType::Struct(vec![field].into()),
+                nullable_parent,
+            )
+            .with_metadata(metadata.clone());
+            let schema = DFSchema::try_from(Schema::new(vec![parent])).unwrap();
+            assert_eq!(reconstructed_label(&expr, &schema), safe.then_some(&read));
+        }
+    }
+
+    #[test]
+    fn field_rewrite_does_not_elide_a_fallible_sibling() {
+        use datafusion::logical_expr::expr_fn::cast;
+        let schema =
+            DFSchema::try_from(series::schema(&s(&["job", "pod"])).as_ref().clone()).unwrap();
+        let pod = cast(get_field(col(LABELS), "pod"), DataType::Int64);
+        let labels = call(vec![
+            ("job".into(), get_field(col(LABELS), "job")),
+            ("pod".into(), cast(pod, series::label_type())),
+        ]);
+        assert!(reconstructed_label(&get_field(labels, "job"), &schema).is_none());
     }
 
     /// Plans `sum by (keys) (…)` over a series with these label names and

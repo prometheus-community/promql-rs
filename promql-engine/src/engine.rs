@@ -197,6 +197,7 @@ impl Engine {
             .with_default_features()
             .with_config(config)
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(labels::udf());

@@ -530,6 +530,38 @@ fn points(batches: &[datafusion::arrow::array::RecordBatch]) -> usize {
 fn register_focused<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     use generated::{ChunkProbe, Generated, Shape as GenShape};
 
+    let mut source_opt = None;
+    suite = suite.bench(
+        "EngineFocusedPrepare/case=grouped_wide/series=4096",
+        move |b| {
+            let engine = async_engine();
+            let rt = current_thread_rt();
+            let source = source_opt.get_or_insert_with(|| focused::wide_source(4096, true, false));
+            let query = "sum by(label_00)(sum_over_time(http_requests_total[5m]))";
+            let range = focused::instant();
+            {
+                let prepared = rt
+                    .block_on(engine.prepare_async(source.as_ref(), query, &range))
+                    .unwrap();
+                let out = rt.block_on(engine.execute_async(&prepared)).unwrap();
+                let rows = promql_engine::series::decode(&out).unwrap();
+                assert_eq!(rows.len(), 128);
+                assert_eq!(points(&out), 128);
+                // Label-sorted groups sum 32 IDs: g, g + 128, ..., g + 31 * 128.
+                for (group, row) in rows.iter().enumerate() {
+                    assert_eq!(row.values(), &[(32 * group + 63_488) as f64]);
+                }
+            }
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(
+                    rt.block_on(engine.prepare_async(source.as_ref(), black_box(query), &range))
+                        .unwrap(),
+                );
+            }
+        },
+    );
+
     for count in [1024usize, 16384] {
         for shuffled in [false, true] {
             let name = if shuffled {

@@ -69,9 +69,7 @@ The remaining hints are advisory and may be ignored without changing results:
   `sum by (pod) (abs(rate(x[5m])))` supplies `func=rate`, `by=(pod)`. A nested
   aggregation starts its own grouping. `without`, label rewrites, `absent`,
   sorts and binary operators stop it. An ungrouped aggregation has empty `by`.
-  This is metadata about readers, not permission to merge identities or omit
-  the source's full raw label set. Merging counters before `rate` breaks reset
-  detection, and merging below `count` changes the answer.
+  Grouping hints alone do not authorize label pruning or merging series.
 - `shard` selects one part of the full series space by identity.
 
 Prometheus's `Limit` and `DisableTrimming` are omitted: they serve its label
@@ -171,9 +169,15 @@ optimizer children: ordinary rewriting must not remove exchanges or merges
 that establish co-location and chronology. Resetting execution state also
 resets the private source plan, including stateful exchanges.
 
-The adapter reports `UnknownPartitioning(n)` at the store's original width and
-only `block_start ASC`. Co-location says nothing about DataFusion's hash
-function or compatibility with another selection's partition assignment.
+`SeriesSetExec` forwards `try_swapping_with_projection` to the store. A source
+may narrow `labels` without changing `series_id`, or return `Ok(None)`.
+An accepted plan must match the projected schema exactly and keep the original
+partition count: parent operators may already depend on that width.
+
+The adapter reports `UnknownPartitioning(n)` at the original source plan's
+width and only the surviving `block_start` ordering. Co-location says nothing
+about DataFusion's hash function or compatibility with another selection's
+partition assignment.
 `SeriesEvalExec` requires that block prefix, unspecified distribution and no
 extra input partitioning. Upper aggregation/vector matching establishes its
 own distribution over evaluated rows, never raw chunks.
