@@ -451,6 +451,12 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
             p.start_ms,
             p.end_ms,
         ),
+        Kernel::Range(RangeOp::QuantileOverTime(phi)) => format!(
+            "quantile_over_time({}, {samples}, {}..{} step {step})",
+            f64::from_bits(phi),
+            p.start_ms,
+            p.end_ms,
+        ),
     };
     Some(format!("SeriesEval: {call} per series per block"))
 }
