@@ -278,8 +278,11 @@ impl Func {
             Func::Asinh => f64::asinh,
             Func::Acosh => f64::acosh,
             Func::Atanh => f64::atanh,
-            Func::Deg => |v| v * 180.0 / std::f64::consts::PI,
-            Func::Rad => |v| v * std::f64::consts::PI / 180.0,
+            // Parentheses prevent intermediate overflow (Prometheus 025b78f5e):
+            // `v * PI / 180` multiplies first and overflows for large v, but
+            // `v * (PI / 180)` computes the constant and stays in range.
+            Func::Deg => |v| v * (180.0 / std::f64::consts::PI),
+            Func::Rad => |v| v * (std::f64::consts::PI / 180.0),
             Func::DayOfMonth => |v| civil(v, |t| t.day()),
             // Sunday is 0, as `time.Weekday` counts.
             Func::DayOfWeek => |v| civil(v, |t| t.weekday().num_days_from_sunday()),
@@ -323,8 +326,11 @@ impl Func {
 /// the fallback's arithmetic in the same body the compiler stopped
 /// fusing chrono's field read with `from_timestamp`, and every extractor
 /// paid a tenth more per sample for a branch it never takes.
+///
+/// Floors first, as `funcDateWrapper` does since Prometheus 598708f6e,
+/// so `year(-0.5)` is 1969 (1969-12-31 23:59:59 UTC), not 1970.
 fn civil<T: Into<f64>>(v: f64, read: impl FnOnce(DateTime<Utc>) -> T) -> f64 {
-    let secs = v as i64;
+    let secs = v.floor() as i64;
     match DateTime::from_timestamp(secs, 0) {
         Some(t) => read(t).into(),
         None => read(beyond_chrono(secs).0).into(),
@@ -333,8 +339,11 @@ fn civil<T: Into<f64>>(v: f64, read: impl FnOnce(DateTime<Utc>) -> T) -> f64 {
 
 /// `funcYear`: the one field the 400-year shift in [`beyond_chrono`]
 /// moves, so it alone restores the shift.
+///
+/// Floors first, as `funcDateWrapper` does since Prometheus 598708f6e,
+/// so `year(-0.5)` is 1969, not 1970.
 fn year(v: f64) -> f64 {
-    let secs = v as i64;
+    let secs = v.floor() as i64;
     match DateTime::from_timestamp(secs, 0) {
         Some(t) => f64::from(t.year()),
         None => {
@@ -946,8 +955,8 @@ mod tests {
         assert_eq!(value("hour", -9.75), 23.0);
         assert_eq!(value("minute", -9.75), 59.0);
         assert_eq!(value("minute", 119.9), 1.0);
-        // Half a second before the epoch is still the epoch's second.
-        assert_eq!(value("year", -0.5), 1970.0);
+        // Floors first (Prometheus 598708f6e), so -0.5 reads second -1.
+        assert_eq!(value("year", -0.5), 1969.0);
         assert_eq!(value("year", -1.0), 1969.0);
     }
 
