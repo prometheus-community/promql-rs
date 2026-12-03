@@ -253,7 +253,9 @@ impl Case {
 /// dropped from inside one, and the cases drive [`runtime`]'s.
 fn engine() -> Engine {
     Engine::with_options(
-        EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all()),
+        EngineOptions::new()
+            .with_parser_options(promql_parser::ParserOptions::all())
+            .with_delayed_name_removal(true),
     )
 }
 

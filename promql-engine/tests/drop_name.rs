@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use promql_engine::{Engine, InstantResult, MemorySeriesSource, RangeQuery};
+use promql_engine::{Engine, EngineOptions, InstantResult, MemorySeriesSource, RangeQuery};
 
 const AT_MS: i64 = 600_000;
 
@@ -23,6 +23,13 @@ fn source() -> Arc<MemorySeriesSource> {
     Arc::new(MemorySeriesSource::from_descriptions(&descriptions, 60.0))
 }
 
+fn engine(delayed_name_removal: bool) -> Engine {
+    Engine::blocking_with_options(
+        EngineOptions::new().with_delayed_name_removal(delayed_name_removal),
+    )
+    .unwrap()
+}
+
 type Labels = Vec<(String, String)>;
 
 fn labels(pairs: &[(&str, &str)]) -> Labels {
@@ -33,8 +40,7 @@ fn labels(pairs: &[(&str, &str)]) -> Labels {
 }
 
 fn vector(query: &str) -> Vec<(Labels, f64)> {
-    let batches = Engine::blocking()
-        .unwrap()
+    let batches = engine(true)
         .range_query(
             source().as_ref(),
             query,
@@ -210,8 +216,7 @@ fn writing_the_name_keeps_it_where_the_regex_matched() {
 
 #[test]
 fn a_root_sort_still_orders_the_result() {
-    let result = Engine::blocking()
-        .unwrap()
+    let result = engine(true)
         .instant_query(
             source().as_ref(),
             r#"sort_desc(rate({__name__=~"x|y"}[5m]))"#,
@@ -254,8 +259,7 @@ fn a_label_added_under_a_nested_sort_is_readable_above_it() {
 /// collide; dropping them first would quietly sum both into one series.
 #[test]
 fn an_aggregation_by_name_keeps_a_group_per_name_until_the_result() {
-    let error = Engine::blocking()
-        .unwrap()
+    let error = engine(true)
         .instant_query(
             source().as_ref(),
             r#"sum by (__name__) (rate({__name__=~"x|z"}[5m]))"#,
@@ -284,8 +288,7 @@ fn arithmetic_keeps_the_mark_for_what_it_matches_on() {
 /// `z` stay two groups and collide once the result drops their metadata.
 #[test]
 fn an_aggregation_without_keeps_a_group_per_type_until_the_result() {
-    let error = Engine::blocking()
-        .unwrap()
+    let error = engine(true)
         .instant_query(
             source().as_ref(),
             r#"sum without (a) (rate({__name__=~"x|z"}[5m]))"#,
@@ -293,4 +296,38 @@ fn an_aggregation_without_keeps_a_group_per_type_until_the_result() {
         )
         .expect_err("two groups collide once their metadata goes");
     assert!(error.to_string().contains("same labelset"), "{error}");
+}
+
+/// Upstream's `EnableDelayedNameRemoval` is off by default: `abs` drops the
+/// name at once, so nothing is left to match on it.
+#[test]
+fn name_removal_is_delayed_only_when_the_option_is_on() {
+    let rows = |delayed| {
+        let batches = engine(delayed)
+            .range_query(
+                source().as_ref(),
+                r#"abs(x{a="1"}) and on (__name__) x{a="1"}"#,
+                &RangeQuery::new(AT_MS, AT_MS, 60_000),
+            )
+            .unwrap();
+        promql_engine::series::decode(&batches).unwrap().len()
+    };
+    assert_eq!(rows(false), 0);
+    assert_eq!(rows(true), 1);
+    assert_eq!(
+        Engine::blocking()
+            .unwrap()
+            .range_query(
+                source().as_ref(),
+                r#"x{a="1"} == bool x{a="1"}"#,
+                &RangeQuery::new(AT_MS, AT_MS, 60_000),
+            )
+            .map(
+                |batches| promql_engine::series::decode(&batches).unwrap()[0]
+                    .label("__type__")
+                    .to_string()
+            )
+            .unwrap(),
+        ""
+    );
 }

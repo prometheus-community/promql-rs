@@ -167,6 +167,7 @@ pub async fn plan(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
+    delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // Every query comes through here, so this covers a `RangeQuery` built
     // as a struct literal as well as through `new`.
@@ -183,7 +184,7 @@ pub async fn plan(
             typ.as_str()
         )));
     }
-    plan_grid(state, source, expr, query).await
+    plan_grid(state, source, expr, query, delayed_name_removal).await
 }
 
 /// Plan `expr` as `execEvalStmt` runs an instant query: a range of one
@@ -194,12 +195,13 @@ pub async fn plan_instant(
     source: &dyn SeriesSource,
     expr: &Expr,
     at_ms: i64,
+    delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // The step is nominal: `Grid::new` wants it positive, and with equal
     // bounds nothing reads it but the hint the store hears.
     let query = &validate(&RangeQuery::new(at_ms, at_ms, 1))?;
     check_expr(expr)?;
-    plan_grid(state, source, expr, query).await
+    plan_grid(state, source, expr, query, delayed_name_removal).await
 }
 
 async fn plan_grid(
@@ -207,6 +209,7 @@ async fn plan_grid(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
+    delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // `aggregate::Grid` checks the same constant; this half exists so
     // the user gets a query error naming the limit.
@@ -227,6 +230,7 @@ async fn plan_grid(
         root: unwrap_arg(expr),
         selectors: 0,
         stages: 0,
+        delayed_name_removal,
     };
     let planned = match range_selector(expr) {
         Some(ms) => planner.matrix(ms).await?,
@@ -485,6 +489,8 @@ struct Planner<'a> {
     /// Named nodes built so far — a folded table, an operator's alias.
     /// One counter for both, so no two names in one plan can collide.
     stages: usize,
+    /// [`crate::EngineOptions::delayed_name_removal`].
+    delayed_name_removal: bool,
 }
 
 type Planning<'f> = Pin<Box<dyn Future<Output = Result<Planned, EngineError>> + Send + 'f>>;
@@ -506,6 +512,15 @@ struct Above<'a> {
 }
 
 impl Planner<'_> {
+    /// What a marking call may keep: `reads`, or nothing at all where
+    /// removal is not delayed, so the call drops the metadata at once.
+    fn reads(&self, reads: Option<Reads>) -> Option<Reads> {
+        match self.delayed_name_removal {
+            true => reads,
+            false => Some(Reads::default()),
+        }
+    }
+
     fn is_root_call(&self, call: &Call) -> bool {
         matches!(self.root, Expr::Call(root) if std::ptr::eq(root, call))
     }
@@ -672,7 +687,7 @@ impl Planner<'_> {
             selector::Pick::Value => (col(LABELS), label_names, false),
             // `funcTimestamp` emits with `DropName`.
             selector::Pick::Timestamp => {
-                let (expr, names, marked) = drop_name::mark(&label_names, above.reads);
+                let (expr, names, marked) = drop_name::mark(&label_names, self.reads(above.reads));
                 (expr.alias(LABELS), names, marked)
             }
         };
@@ -902,7 +917,7 @@ impl Planner<'_> {
             func.drops_metric_name(),
             &input.label_names,
             input.marked,
-            above.reads,
+            self.reads(above.reads),
         );
         // A name of its own for what this function reads. Without it the
         // projection below can be merged into the one under it, and the
@@ -1097,7 +1112,8 @@ impl Planner<'_> {
     /// arguments, over an already planned vector.
     fn negate(&mut self, input: Planned, reads: Option<Reads>) -> Result<Planned, EngineError> {
         let func = elementwise::Func::Neg;
-        let (labels_expr, label_names, marked) = drop_name::mark(&input.label_names, reads);
+        let (labels_expr, label_names, marked) =
+            drop_name::mark(&input.label_names, self.reads(reads));
         // Named for the reason `elementwise` names its stage.
         let stage = self.stage(func.as_str());
         let plan = LogicalPlanBuilder::from(input.plan)
@@ -1181,7 +1197,7 @@ impl Planner<'_> {
             op.drops_metric_name(return_bool),
             &input.label_names,
             input.marked,
-            reads,
+            self.reads(reads),
         );
         // The scalar goes in the slot that says which side it was on;
         // see `elementwise::Func::bind`.
@@ -1272,7 +1288,10 @@ impl Planner<'_> {
         let (marked, per_row) = match op.is_set() {
             true if lhs.marked == rhs.marked && !drop_name::has_mark(&names) => (lhs.marked, false),
             true => (false, drop_name::has_metadata(&names)),
-            false => (return_bool && drop_name::has_metadata(&names), false),
+            false => (
+                self.delayed_name_removal && return_bool && drop_name::has_metadata(&names),
+                false,
+            ),
         };
         names.retain(|n| n != DROP_NAME);
         if per_row {
@@ -1308,6 +1327,7 @@ impl Planner<'_> {
                     self.query.start_ms,
                     self.query.end_ms,
                     self.query.step_ms,
+                    self.delayed_name_removal,
                 )
                 .alias(PAIRS)],
             )?
@@ -1552,7 +1572,8 @@ impl Planner<'_> {
                 marked: false,
             });
         }
-        let (labels_expr, label_names, marked) = drop_name::mark(&input_names, above.reads);
+        let (labels_expr, label_names, marked) =
+            drop_name::mark(&input_names, self.reads(above.reads));
         let plan = builder
             .project(canonical(labels_expr.alias(LABELS)))?
             .build()?;
@@ -1909,7 +1930,7 @@ mod tests {
         let ctx = SessionContext::new();
         let source = Recorder::default();
         let expr: Expr = promql_parser::parse_expr(query).expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range)
+        plan(&ctx.state(), &source, &expr, &range, true)
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
@@ -2039,7 +2060,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range).await
+        plan(&ctx.state(), &source, &expr, &range, true).await
     }
 
     #[tokio::test]

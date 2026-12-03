@@ -726,6 +726,9 @@ struct Bucket {
 struct BinaryConfig {
     op: Op,
     return_bool: bool,
+    /// [`crate::EngineOptions::delayed_name_removal`]: off, `bool` drops
+    /// the metadata here, before a `group_x` collision is looked for.
+    delayed_name_removal: bool,
     matching: Matching,
     grid: Grid,
     /// The label columns, in the order the input struct carries them,
@@ -780,12 +783,15 @@ impl BinaryConfig {
         if self.op.is_set() {
             return out;
         }
+        // `resultMetric`: `dropMetricName || changesMetricSchema(op)`.
+        let drops_metadata = self.op.changes_metric_schema()
+            || (!self.delayed_name_removal && self.op.drops_metric_name(self.return_bool));
         let m = &self.matching;
         for (index, name) in self.schema.iter().enumerate() {
             // `on` keeps only what it names and `ignoring` drops only
             // what it names, which is one test: the label goes where
             // being named is not what the modifier wanted.
-            let drop = (drop_name::is_metadata(name) && self.op.changes_metric_schema())
+            let drop = (drop_name::is_metadata(name) && drops_metadata)
                 || (m.card == Card::OneToOne && m.on != m.labels.iter().any(|l| l == name));
             if drop {
                 out[index].clear();
@@ -1527,6 +1533,7 @@ impl Pairing {
         Self::from_config(BinaryConfig {
             op,
             return_bool,
+            delayed_name_removal: true,
             matching,
             grid,
             schema,
@@ -2783,7 +2790,7 @@ impl Default for Binary {
         // Not `exact`: the label struct's type is the query's own label
         // set, so only the count of arguments is fixed.
         Self {
-            signature: Signature::any(8, Volatility::Immutable),
+            signature: Signature::any(9, Volatility::Immutable),
         }
     }
 }
@@ -2792,7 +2799,7 @@ pub fn udaf() -> AggregateUDF {
     AggregateUDF::new_from_impl(Binary::default())
 }
 
-/// `promql_binary(samples, <side>, labels, '<op>', '<matching>', …grid)`.
+/// `promql_binary(samples, <side>, labels, '<op>', '<matching>', …grid, <delayed>)`.
 ///
 /// The grid is an argument for the same reason [`crate::aggregate`]
 /// takes one: it turns a timestamp into a lane index. `labels` is the
@@ -2810,6 +2817,7 @@ pub fn call(
     start_ms: i64,
     end_ms: i64,
     step_ms: i64,
+    delayed_name_removal: bool,
 ) -> Expr {
     udaf().call(vec![
         samples,
@@ -2820,6 +2828,7 @@ pub fn call(
         lit(start_ms),
         lit(end_ms),
         lit(step_ms),
+        lit(delayed_name_removal),
     ])
 }
 
@@ -2870,6 +2879,14 @@ fn from_args(args: &AccumulatorArgs) -> Result<BinaryConfig> {
         number(6, "end")?,
         number(7, "step")?,
     )?;
+    let delayed_name_removal = match literal(8) {
+        Some(ScalarValue::Boolean(Some(delayed))) => *delayed,
+        _ => {
+            return Err(DataFusionError::Plan(format!(
+                "{NAME}: ninth argument must be delayed name removal as a Boolean literal"
+            )))
+        }
+    };
     let schema = args
         .exprs
         .get(2)
@@ -2884,6 +2901,7 @@ fn from_args(args: &AccumulatorArgs) -> Result<BinaryConfig> {
     Ok(BinaryConfig {
         op,
         return_bool,
+        delayed_name_removal,
         matching,
         grid,
         schema,
@@ -4910,7 +4928,7 @@ mod tests {
                     .unwrap();
                 let frame = ctx
                     .sql(&format!(
-                        "SELECT pod, {NAME}(samples, {SIDE}, labels, '{op_lit}', '{match_lit}', 0, 30000, 10000) AS out FROM t GROUP BY pod"
+                        "SELECT pod, {NAME}(samples, {SIDE}, labels, '{op_lit}', '{match_lit}', 0, 30000, 10000, true) AS out FROM t GROUP BY pod"
                     ))
                     .await
                     .unwrap();
@@ -5108,6 +5126,7 @@ mod tests {
                         phys_lit(0i64),
                         phys_lit(30_000i64),
                         phys_lit(10_000i64),
+                        phys_lit(true),
                     ],
                 )
                 .schema(Arc::clone(&schema))
@@ -5198,6 +5217,7 @@ mod tests {
             GroupedBinary::new(BinaryConfig {
                 op: Op::Add,
                 return_bool: false,
+                delayed_name_removal: true,
                 matching: Matching::default(),
                 grid: grid(),
                 schema: empty_schema.clone(),
@@ -5787,6 +5807,7 @@ mod tests {
             Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
             Arc::new(Literal::new(ScalarValue::Int64(Some(30_000)))),
             Arc::new(Literal::new(ScalarValue::Int64(Some(10_000)))),
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
         ];
         let expr_fields: Vec<FieldRef> = exprs
             .iter()

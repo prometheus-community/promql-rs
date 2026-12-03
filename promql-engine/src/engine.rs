@@ -54,6 +54,11 @@ pub struct EngineOptions {
     pub parser: ParserOptions,
     /// DataFusion tuning, separate from Prometheus options.
     pub execution: ExecutionOptions,
+    /// Upstream's `EnableDelayedNameRemoval`, off unless Prometheus runs
+    /// with `--enable-feature=promql-delayed-name-removal`. Off, an
+    /// operator that drops `__name__` drops it and `__type__` and
+    /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
+    pub delayed_name_removal: bool,
 }
 
 impl EngineOptions {
@@ -68,6 +73,11 @@ impl EngineOptions {
 
     pub fn with_execution_options(mut self, execution: ExecutionOptions) -> Self {
         self.execution = execution;
+        self
+    }
+
+    pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
+        self.delayed_name_removal = delayed_name_removal;
         self
     }
 }
@@ -260,7 +270,14 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<LogicalPlan, EngineError> {
-        crate::plan::plan(&self.ctx.state(), source, expr, range).await
+        crate::plan::plan(
+            &self.ctx.state(),
+            source,
+            expr,
+            range,
+            self.options.delayed_name_removal,
+        )
+        .await
     }
 
     /// Plan an instant query without running it, for inspection. Like
@@ -283,7 +300,14 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<LogicalPlan, EngineError> {
-        crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms).await
+        crate::plan::plan_instant(
+            &self.ctx.state(),
+            source,
+            expr,
+            at_ms,
+            self.options.delayed_name_removal,
+        )
+        .await
     }
 
     /// Parse a query with this engine's parser options, as every method
@@ -412,7 +436,14 @@ impl Engine {
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }
-        let plan = crate::plan::plan_instant(&self.ctx.state(), source, expr, at_ms).await?;
+        let plan = crate::plan::plan_instant(
+            &self.ctx.state(),
+            source,
+            expr,
+            at_ms,
+            self.options.delayed_name_removal,
+        )
+        .await?;
         let prepared = self.prepare_plan(plan).await?;
         let batches = self.execute_async(&prepared).await?;
         match value_type(expr) {

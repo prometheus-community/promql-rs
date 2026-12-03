@@ -247,7 +247,8 @@ count and `SelectHints.shard`, never `target_partitions`.
 Prometheus runs `promqltest` with `EnableDelayedNameRemoval`: an operator
 that drops `__name__` sets the series' `DropName` instead, and
 `cleanupMetricLabels` removes `__name__`, `__type__` and `__unit__` once, on
-the result. The planner carries `DropName` as a flag on each plan node when
+the result. `EngineOptions::delayed_name_removal` turns it on, off by default
+as upstream; off, every marking call below drops the metadata at once. The planner carries `DropName` as a flag on each plan node when
 all its rows agree, which costs nothing at run time. Where rows can differ,
 in `or` over sides that disagree or `label_replace` writing `__name__`, it
 becomes the reserved label `__promql_drop_name__` (`"1"` or `""`) in the
