@@ -3,9 +3,8 @@
 //! 813f9e101. A name starts with `_`, an ASCII letter or any other Unicode
 //! letter, and continues with those, ASCII digits and `.`.
 //!
-//! Two parts of upstream's test have no counterpart. `foo\xff` cannot be a
-//! Rust `&str`, so it never reaches the lexer. `Expr` has no printer, so the
-//! `String()` and round-trip assertions have nothing to check.
+//! `foo\xff` has no counterpart: it cannot be a Rust `&str`, so it never
+//! reaches the lexer. `TestUnquotedUTF8NamesPrinting` is in `printer.rs`.
 
 use promql_parser::ast::LabelMatcher;
 use promql_parser::{parse_expr, parse_metric, parse_metric_selector, parse_series_desc, Expr};
@@ -48,11 +47,22 @@ fn a_bare_name_selects_what_its_quoted_spelling_selects() {
             panic!("{name}: {expr:?}");
         };
         assert_eq!(vs.name, name);
+        let printed = expr.to_string();
+        assert_eq!(printed, name);
+        parse_expr(&printed).unwrap_or_else(|e| panic!("{printed}: {e}"));
 
         let bare = parse_metric_selector(name).unwrap();
         let quoted = parse_metric_selector(&format!(r#"{{"{name}"}}"#)).unwrap();
         assert_eq!(pairs(&bare), pairs(&quoted), "{name}");
     }
+}
+
+fn prints_a_query_that_prints_the_same(input: &str) {
+    let printed = parse_expr(input)
+        .unwrap_or_else(|e| panic!("{input}: {e}"))
+        .to_string();
+    let again = parse_expr(&printed).unwrap_or_else(|e| panic!("{printed}: {e}"));
+    assert_eq!(again.to_string(), printed, "{input}");
 }
 
 #[test]
@@ -73,7 +83,7 @@ fn unquoted_names_parse_wherever_a_name_goes() {
         "Inf.total + Inf",
         "NaN.total or foo",
     ] {
-        parse_expr(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+        prints_a_query_that_prints_the_same(input);
     }
 }
 
@@ -117,6 +127,7 @@ fn number_literals_stay_numbers() {
     ] {
         let expr = parse_expr(input).unwrap_or_else(|e| panic!("{input}: {e}"));
         assert!(matches!(expr, Expr::NumberLiteral(_)), "{input}: {expr:?}");
+        prints_a_query_that_prints_the_same(input);
     }
     for name in [".5", "5", "5foo", ".foo", "Inf", "inf", "NaN", "nan", "5m"] {
         assert!(parse_metric_selector(name).is_err(), "{name} parsed");

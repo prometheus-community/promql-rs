@@ -194,6 +194,16 @@ fn main() {
         });
     }
 
+    for (name, q) in QUERIES {
+        let expr = promql_parser::parse_expr(q).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        suite = suite.bench(format!("ExprDisplay/case={name}"), move |b| {
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(black_box(&expr).to_string());
+            }
+        });
+    }
+
     let mut matcher_opt = None;
     suite = suite.bench("AstDisplay/case=label_matcher_escaped", move |b| {
         let matcher = matcher_opt.get_or_insert_with(|| {
