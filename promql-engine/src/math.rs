@@ -426,10 +426,8 @@ pub fn max_add_each(cur: &mut [f64], values: &[f64]) {
 /// `lower * (1.0 - weight) + upper * weight` cannot round exact values
 /// (e.g. `1.1`, `±Inf`, `-0.0`, or subnormals) away from the sample bit pattern.
 pub fn quantile(q: f64, values: &mut [f64]) -> f64 {
-    match values {
-        [] => return f64::NAN,
-        [only] => return *only,
-        _ => {}
+    if values.is_empty() {
+        return f64::NAN;
     }
 
     match q {
@@ -1144,6 +1142,12 @@ mod tests {
         assert!(quantile(f64::NAN, &mut [0.0, 1.0]).is_nan());
         assert_eq!(quantile(-1.0, &mut [0.0, 1.0]), f64::NEG_INFINITY);
         assert_eq!(quantile(2.0, &mut [0.0, 1.0]), f64::INFINITY);
+
+        // Out-of-range and NaN quantiles still return ±Inf / NaN on a single-sample window.
+        assert_eq!(quantile(-1.0, &mut [7.0]), f64::NEG_INFINITY);
+        assert_eq!(quantile(2.0, &mut [7.0]), f64::INFINITY);
+        assert!(quantile(f64::NAN, &mut [7.0]).is_nan());
+        assert_eq!(quantile(0.5, &mut [7.0]), 7.0);
 
         // Exact-ranked infinities must not become NaN.
         assert_eq!(quantile(0.5, &mut [1.0, 2.0, f64::INFINITY]), 2.0);
