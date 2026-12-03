@@ -154,6 +154,8 @@ pub(crate) struct WindowBuffer {
     pub(crate) last_t: Option<i64>,
     /// `@` computes one value once, then emits it resumably over the grid.
     pub(crate) pinned_value: Option<Option<f64>>,
+    // Reusable buffer.
+    pub(crate) scratch: Vec<f64>,
 }
 
 impl BufferedSeriesIterator {
@@ -300,6 +302,7 @@ impl WindowBuffer {
             sweep,
             ts: Vec::new(),
             vs: Vec::new(),
+            scratch: Vec::new(),
             base: 0,
             lo: 0,
             hi: 0,
@@ -447,6 +450,7 @@ impl WindowBuffer {
         }
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = 0;
         self.lo = 0;
         self.hi = 0;
@@ -462,6 +466,7 @@ impl WindowBuffer {
     fn heap_size(&self) -> usize {
         self.ts.capacity() * std::mem::size_of::<i64>()
             + self.vs.capacity() * std::mem::size_of::<f64>()
+            + self.scratch.capacity() * std::mem::size_of::<f64>()
             + self.sweep.as_ref().map_or(0, Sweep::heap_size)
     }
 
@@ -547,6 +552,7 @@ impl WindowBuffer {
     fn retire_history(&mut self) {
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = self.hi.max(self.lo);
         self.lo = self.base;
         self.hi = self.base;
