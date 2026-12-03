@@ -3084,6 +3084,7 @@ dependencies = [
  "lrlex",
  "lrpar",
  "promql-common",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",

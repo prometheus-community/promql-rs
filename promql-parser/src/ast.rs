@@ -99,7 +99,7 @@ fn should_quote_name(name: &str) -> bool {
 /// Port of Go's `strconv.AppendQuote`, the quoting `%q` and
 /// `Matcher.String()` use: a `"`-delimited string, `appendEscapedRune`
 /// (`strconv/quote.go`) run over every rune.
-fn go_quote(s: &str) -> String {
+pub(crate) fn go_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
