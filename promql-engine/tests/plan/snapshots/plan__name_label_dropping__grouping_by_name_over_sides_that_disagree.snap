@@ -9,7 +9,7 @@ Projection: promql_drop_name(cleanup_2.labels, Boolean(false))
         Projection: __pairs__.labels, __pairs__.samples, TimestampMillisecond(-9223372036854775808, None), TimestampMillisecond(9223372036854775807, None)
           Unnest: lists[] structs[__pairs__]
             Unnest: lists[__pairs__|depth=1] structs[]
-              Aggregate: groupBy=[[labels.job AS __group__job]], aggr=[[promql_binary(samples, __rhs, labels, Utf8("or"), Utf8(""), Int64(600000), Int64(1200000), Int64(30000)) AS __pairs__]]
+              Aggregate: groupBy=[[labels.job AS __group__job]], aggr=[[promql_binary(samples, __rhs, labels, Utf8("or"), Utf8(""), Int64(600000), Int64(1200000), Int64(30000), Boolean(true)) AS __pairs__]]
                 Union
                   Projection: binary_0.labels{__name__, __promql_drop_name__: Utf8(""), job} AS labels, binary_0.samples, Boolean(false) AS __rhs
                     SubqueryAlias: binary_0
