@@ -1256,8 +1256,9 @@ impl Planner<'_> {
         })
     }
 
-    /// A function of one range selector: `rate(x[5m])` and its family.
-    /// `predict_linear` is the one member with a scalar projection horizon.
+    /// A function of one range selector: `rate(x[5m])` and its family, plus
+    /// the two-argument members with a step-invariant scalar (`predict_linear`
+    /// and `quantile_over_time`).
     ///
     /// This call is what stands directly over the selector, so of `above`
     /// only the enclosing `by` reaches the store.

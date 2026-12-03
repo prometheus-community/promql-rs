@@ -160,7 +160,7 @@ fn task_ctx() -> &'static Arc<TaskContext> {
 /// The two `sort` shapes only do work in the `instant` half of the
 /// matrix below: a range result is never reordered, so their `range_1h`
 /// numbers are the plain selector's plus the planner's.
-const QUERIES: [(&str, &str); 7] = [
+const QUERIES: [(&str, &str); 8] = [
     ("selector", "http_requests_total"),
     ("sum", "sum(http_requests_total)"),
     ("sum_by_route", "sum by (route) (http_requests_total)"),
@@ -173,6 +173,10 @@ const QUERIES: [(&str, &str); 7] = [
     (
         "sort_by_label_pod",
         r#"sort_by_label(http_requests_total, "pod")"#,
+    ),
+    (
+        "quantile_over_time",
+        "quantile_over_time(0.95, http_requests_total[5m])",
     ),
 ];
 
