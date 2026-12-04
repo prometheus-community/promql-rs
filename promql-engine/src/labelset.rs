@@ -1,17 +1,19 @@
 //! `cleanupMetricLabels` on the query's result: two series that ended up
 //! with one label set.
 //!
-//! Prometheus runs with delayed `__name__` removal (`promql/engine.go`,
-//! `evaluator.cleanupMetricLabels`, and `EnableDelayedNameRemoval: true`
-//! in `promql/promqltest`), so dropping the name never errors where it
-//! happens. The name stays on the series for the whole evaluation and is
-//! removed once, on the way out; only then does upstream look for a label
-//! set twice. Every check inside the evaluation — above a call, above a
-//! binary operator, in `rangeEval` — is behind `!enableDelayedNameRemoval`
-//! and dead. Checking earlier would answer with an error where upstream
-//! answers with a number: `sum(rate({env="1"}[10m])) by (env)` adds two
-//! rows that lost their names into one series and is not a duplicate at
-//! all.
+//! With delayed `__name__` removal on (`promql/engine.go`,
+//! `evaluator.cleanupMetricLabels`, `EnableDelayedNameRemoval: true` in
+//! `promql/promqltest`, and [`crate::EngineOptions::delayed_name_removal`]
+//! here), dropping the name never errors where it happens. The name stays
+//! on the series for the whole evaluation and is removed once, on the way
+//! out; only then does upstream look for a label set twice. Every check
+//! inside the evaluation — above a call, above a binary operator, in
+//! `rangeEval` — is behind `!enableDelayedNameRemoval` and dead while the
+//! option is on, and checking earlier would answer with an error where
+//! upstream answers with a number: `sum(rate({env="1"}[10m])) by (env)`
+//! adds two rows that lost their names into one series and is not a
+//! duplicate at all. With the option off, upstream runs those checks where
+//! the name is dropped, and this engine does not yet (#110).
 //!
 //! Upstream errors only when two such series share a timestamp, and
 //! merges them into one series when they do not. Two metrics alike in
