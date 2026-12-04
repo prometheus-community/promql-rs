@@ -160,7 +160,14 @@ fn task_ctx() -> &'static Arc<TaskContext> {
 /// The two `sort` shapes only do work in the `instant` half of the
 /// matrix below: a range result is never reordered, so their `range_1h`
 /// numbers are the plain selector's plus the planner's.
-const QUERIES: [(&str, &str); 7] = [
+///
+/// The `anchored` and `smoothed` cases add the modifier to a plain case on
+/// the same data: `rate_5m_anchored` to `rate_5m`, `selector_smoothed` to
+/// `selector`, and `increase_5m_smoothed` to `rate_5m`, which folds the
+/// same windows. Under the default 5m lookback the anchored range reads
+/// 10m, the smoothed range 15m and the smoothed selector 10m. They come
+/// last because other suites index this list.
+const QUERIES: [(&str, &str); 10] = [
     ("selector", "http_requests_total"),
     ("sum", "sum(http_requests_total)"),
     ("sum_by_route", "sum by (route) (http_requests_total)"),
@@ -174,6 +181,12 @@ const QUERIES: [(&str, &str); 7] = [
         "sort_by_label_pod",
         r#"sort_by_label(http_requests_total, "pod")"#,
     ),
+    ("rate_5m_anchored", "rate(http_requests_total[5m] anchored)"),
+    (
+        "increase_5m_smoothed",
+        "increase(http_requests_total[5m] smoothed)",
+    ),
+    ("selector_smoothed", "http_requests_total smoothed"),
 ];
 
 /// Every query at every shape, over the last hour of data at 30s and as
