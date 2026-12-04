@@ -8,9 +8,13 @@
 //!
 //! - A label a series does not have compares as `""`. So `k!="v"` matches
 //!   a series without `k`, and `k=~".*"` does too, while `k=~".+"` does not.
-//! - Regexes match the **whole** value. The pattern is wrapped as
-//!   `^(?:…)$`; the non-capturing group keeps a top-level `|` from binding
-//!   looser than the anchors.
+//! - Regexes match the **whole** value, and `.` matches a newline. As in
+//!   `labels.NewFastRegexMatcher`, the bare value must parse as a regex,
+//!   and is then wrapped as `^(?s:…)$`. The group keeps a top-level
+//!   `|` from binding looser than the anchors; the check on the bare value
+//!   keeps a value such as `a)|(b` from closing the group early. The parse
+//!   uses Rust regex syntax, which accepts some values that Go refuses,
+//!   such as `(?x)a`.
 //!
 //! The rules are written twice: [`CompiledMatcher::matches`] decides one
 //! value and is the reference, `CompiledMatcher::mask` decides a whole
@@ -55,12 +59,17 @@ enum Kind {
 impl CompiledMatcher {
     pub fn compile(m: &LabelMatcher) -> Result<Self, EngineError> {
         let anchored = || {
-            let anchored = format!("^(?:{})$", m.value);
-            Regex::new(&anchored).map_err(|source| EngineError::Regex {
+            let regex_error = |source| EngineError::Regex {
                 label: m.name.clone(),
                 pattern: m.value.clone(),
                 source,
-            })
+            };
+            // The syntax tree only. The wrapped compile below translates and
+            // compiles the same value, so either step here repeats its work.
+            regex_syntax::ast::parse::Parser::new()
+                .parse(&m.value)
+                .map_err(|e| regex_error(regex::Error::Syntax(e.to_string())))?;
+            Regex::new(&format!("^(?s:{})$", m.value)).map_err(regex_error)
         };
         let kind = match m.op {
             MatchOp::Equal => Kind::Equal,
@@ -278,13 +287,14 @@ mod tests {
 
     /// The column-wise form is held to the row-wise reference, over the
     /// cases that separate them: a label no row carries, one only some
-    /// rows carry, and anchored regexes.
+    /// rows carry, anchored regexes, and a dot against a newline.
     #[test]
     fn the_mask_and_the_reference_agree() {
         let l = batch(&[
             &[("__name__", "up"), ("pod", "envoy-1")],
             &[("__name__", "up"), ("pod", "envoy-2"), ("route", "/")],
             &[("__name__", "other")],
+            &[("__name__", "up"), ("pod", "envoy\n1")],
         ]);
         let values: Vec<Vec<&str>> = ["__name__", "pod", "route", "zone"]
             .iter()
@@ -299,7 +309,16 @@ mod tests {
             .collect();
 
         for (name, column) in ["__name__", "pod", "route", "zone"].iter().zip(&values) {
-            for value in ["up", "", "envoy-1", "/", "envoy-.*", ".+", "envoy-1|other"] {
+            for value in [
+                "up",
+                "",
+                "envoy-1",
+                "/",
+                "envoy-.*",
+                ".+",
+                "envoy-1|other",
+                "envoy.1",
+            ] {
                 for op in [
                     MatchOp::Equal,
                     MatchOp::NotEqual,
@@ -359,6 +378,44 @@ mod tests {
         assert!(!re.matches("bravery"));
         assert!(!re.matches("xbrave"));
         assert!(!m("k", MatchOp::RegexEqual, "pyth").matches("python"));
+    }
+
+    #[test]
+    fn a_dot_in_a_regex_matches_a_newline() {
+        assert!(m("k", MatchOp::RegexEqual, "a.b").matches("a\nb"));
+        assert!(!m("k", MatchOp::RegexNotEqual, "a.b").matches("a\nb"));
+    }
+
+    /// Without a parse of the bare value, `a)|(b` compiles as `^(?s:a)|(b)$`
+    /// and matches every value that starts with `a` or ends with `b`.
+    #[test]
+    fn a_regex_that_parses_only_when_anchored_is_refused() {
+        let refused = CompiledMatcher::compile(&LabelMatcher {
+            name: "k".into(),
+            op: MatchOp::RegexEqual,
+            value: "a)|(b".into(),
+            pos_range: PositionRange::default(),
+        });
+        assert!(
+            matches!(&refused, Err(EngineError::Regex { pattern, .. }) if pattern == "a)|(b"),
+            "{refused:?}"
+        );
+    }
+
+    /// The x-mode comment `#` runs to the end of the bare value, so the bare
+    /// value parses. Wrapped, the comment also eats the closing `)$`.
+    #[test]
+    fn a_regex_that_parses_only_bare_is_refused() {
+        let refused = CompiledMatcher::compile(&LabelMatcher {
+            name: "k".into(),
+            op: MatchOp::RegexEqual,
+            value: "(?x)a#".into(),
+            pos_range: PositionRange::default(),
+        });
+        assert!(
+            matches!(&refused, Err(EngineError::Regex { pattern, .. }) if pattern == "(?x)a#"),
+            "{refused:?}"
+        );
     }
 
     #[test]

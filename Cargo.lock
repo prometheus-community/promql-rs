@@ -3067,6 +3067,7 @@ dependencies = [
  "promql-common",
  "promql-parser",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "thiserror",
