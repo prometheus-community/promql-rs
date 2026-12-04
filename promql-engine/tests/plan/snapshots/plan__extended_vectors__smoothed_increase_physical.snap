@@ -1,0 +1,8 @@
+---
+source: promql-engine/tests/plan/extended_vectors.rs
+expression: "increase(x[5m] smoothed)"
+---
+ProjectionExec: expr=[labels@0{pod}, samples@1, block_start@2, block_end@3]
+  SeriesEvalExec: kernel=Range(Increase(Smoothed)), grid=Params { start_ms: 600000, end_ms: 1200000, step_ms: 30000, window_ms: 300000, offset_ms: 0, at_ms: None, reach: Reach { before_ms: 300000, after_ms: 300000 } }
+    SeriesSetExec: x 0..1500000 window=15m step=30s range=5m func=increase, partitioning=UnknownPartitioning(1)
+      DataSourceExec: partitions=1, partition_sizes=[1]

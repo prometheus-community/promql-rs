@@ -86,6 +86,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 mod aggregators;
 #[path = "plan/at_modifier.rs"]
 mod at_modifier;
+#[path = "plan/extended_vectors.rs"]
+mod extended_vectors;
 #[path = "plan/functions.rs"]
 mod functions;
 #[path = "plan/name_label_dropping.rs"]
