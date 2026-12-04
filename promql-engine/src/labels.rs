@@ -543,6 +543,17 @@ mod tests {
     }
 
     #[test]
+    fn without_drops_the_metadata_labels() {
+        let input = s(&["__name__", "__type__", "__unit__", "pod", "route"]);
+        assert_eq!(group_keys(&input, &s(&["pod"]), true), s(&["route"]));
+        // `by` keeps a metadata label it names.
+        assert_eq!(
+            group_keys(&input, &s(&["__type__"]), false),
+            s(&["__type__"])
+        );
+    }
+
+    #[test]
     fn keep_drops_and_sorts() {
         let (_, names) = keep(&s(&["route", "__name__", "pod"]), |n| n != METRIC_NAME);
         assert_eq!(names, s(&["pod", "route"]));
