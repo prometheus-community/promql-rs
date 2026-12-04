@@ -56,7 +56,7 @@ use crate::error::EngineError;
 use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::matrix;
-use crate::params::{step_count, Params};
+use crate::params::{step_count, Params, Reach};
 use crate::range::{Func, RangeOp};
 use crate::relabel;
 use crate::selector;
@@ -432,6 +432,7 @@ fn grid_of(query: &RangeQuery) -> Params {
         window_ms: 0,
         offset_ms: 0,
         at_ms: None,
+        reach: Reach::NONE,
     }
 }
 
@@ -552,7 +553,9 @@ impl Planner<'_> {
         SelectHints {
             start_ms,
             end_ms,
-            window_ms: params.window_ms,
+            // An anchored or smoothed step reads past its window, and
+            // the store must reach back far enough at every block for it.
+            window_ms: params.read_ms(),
             step_ms: Some(self.query.step_ms),
             range_ms,
             func: above.func.map(str::to_string),
@@ -604,6 +607,7 @@ impl Planner<'_> {
             window_ms: self.query.lookback_ms,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
+            reach: Reach::NONE,
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
@@ -1349,6 +1353,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
+            reach: Reach::NONE,
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;
@@ -1413,6 +1418,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
+            reach: Reach::NONE,
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;

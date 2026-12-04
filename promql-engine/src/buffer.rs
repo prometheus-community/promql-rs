@@ -324,13 +324,14 @@ impl WindowBuffer {
         // Prometheus `matrixIterSlice` / `vectorSelectorSingle` (83962c35):
         // no sample after the last lookup can affect this grid. It still
         // claims overlap when the row completes, including stale markers.
-        let final_end = p.at_ms.unwrap_or_else(|| {
+        // A smoothed step reads past its window end, so this is its read end.
+        let final_end = p.read_end(p.at_ms.unwrap_or_else(|| {
             if context.steps() > 0 {
                 context.step_at(context.steps() - 1)
             } else {
                 p.start_ms
             }
-        }) - p.offset_ms;
+        }));
         if !cursor.started {
             cursor.position = self
                 .last_t
@@ -366,11 +367,7 @@ impl WindowBuffer {
             // Searches skip dead prefixes without scanning them. Overlap was
             // removed only at row entry: equal timestamps within this row must
             // not acquire a new precedence rule at an ingestion boundary.
-            let start = p
-                .at_ms
-                .unwrap_or_else(|| context.step_at(self.next_step))
-                .saturating_sub(p.offset_ms)
-                .saturating_sub(p.window_ms);
+            let start = p.read_start(p.at_ms.unwrap_or_else(|| context.step_at(self.next_step)));
             cursor.position += ts[cursor.position..].partition_point(|t| *t <= start);
             if cursor.position == ts.len() || ts[cursor.position] > final_end {
                 self.last_t = self.last_t.max(Some(last));
@@ -425,7 +422,9 @@ impl WindowBuffer {
         if matches!(context.kernel(), Kernel::Range(_)) && p.window_ms <= 0 {
             return false;
         }
-        let end = p.at_ms.unwrap_or_else(|| context.step_at(self.next_step)) - p.offset_ms;
+        // Ready once nothing it reads can still arrive: its read end, which
+        // `anchored` leaves at the window end and `smoothed` moves past it.
+        let end = p.read_end(p.at_ms.unwrap_or_else(|| context.step_at(self.next_step)));
         self.last_t.is_some_and(|last| end <= last)
     }
 
@@ -560,6 +559,7 @@ mod tests {
     use datafusion::arrow::array::{Array, AsArray, ListArray};
 
     use super::*;
+    use crate::params::Reach;
     use crate::range::Func;
     use crate::selector::STALE_NAN_BITS;
     use crate::series::{self, SamplesBuilder};
@@ -574,6 +574,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -924,6 +925,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 45 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         vec![
             plain,
@@ -1079,6 +1081,7 @@ mod tests {
             window_ms: 20,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         for func in FUNCS {
             let kernel = Kernel::Range(RangeOp::Func(func));
@@ -1111,6 +1114,7 @@ mod tests {
                 window_ms: 20_000,
                 offset_ms: 0,
                 at_ms: None,
+                reach: Reach::NONE,
             },
         );
         let ts: Vec<_> = (0..10_000).collect();
@@ -1148,6 +1152,7 @@ mod tests {
             window_ms: 1000,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let kernels = FUNCS
             .map(|func| Kernel::Range(RangeOp::Func(func)))
@@ -1179,6 +1184,7 @@ mod tests {
                 window_ms: 5 * S,
                 offset_ms: 0,
                 at_ms: None,
+                reach: Reach::NONE,
             },
         );
         for units in [1, 2, 3, 257] {
@@ -1232,6 +1238,7 @@ mod tests {
                 window_ms: 32,
                 offset_ms: 0,
                 at_ms: None,
+                reach: Reach::NONE,
             };
             for kernel in [
                 Kernel::Selector(Pick::Value),
@@ -1279,6 +1286,7 @@ mod tests {
                 window_ms: 32,
                 offset_ms: 7,
                 at_ms: pinned.then_some(1024),
+                reach: Reach::NONE,
             };
             for kernel in [
                 Kernel::Selector(Pick::Value),
@@ -1340,6 +1348,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -1554,6 +1563,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         for func in [Func::Rate, Func::Increase, Func::Resets, Func::Irate] {
             let whole = eval(Some(func), p, &[(&ts, &vs)]);
@@ -1589,6 +1599,7 @@ mod tests {
             window_ms: 300 * S,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let a0: (Vec<i64>, Vec<f64>) = [300, 330, 360, 390, 420]
             .into_iter()
@@ -1637,6 +1648,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         // Interleaved: the union would be six samples, the first chunk keeps
         // its three and only 150s of the second survives.
@@ -1712,6 +1724,7 @@ mod tests {
                 window_ms: (1 + next() % 8) as i64 * 30 * S,
                 offset_ms: (next() % 4) as i64 * 15 * S,
                 at_ms: (next() % 5 == 0).then(|| (next() % 20) as i64 * 30 * S),
+                reach: Reach::NONE,
             };
 
             let mut chunks: Vec<(Vec<i64>, Vec<f64>)> = Vec::new();
@@ -1752,6 +1765,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let (ts, vs): (Vec<i64>, Vec<f64>) = (0..1000).map(|i| (i * M, i as f64)).unzip();
         // A 5m window at 1m spacing holds five samples.

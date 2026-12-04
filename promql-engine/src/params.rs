@@ -6,10 +6,12 @@
 //! so that a change to the grid arithmetic cannot land in one kernel and
 //! miss the other.
 
+use std::fmt;
+
 use crate::series::Block;
 
 /// Everything a per-series kernel needs besides the samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Params {
     pub start_ms: i64,
     pub end_ms: i64,
@@ -21,6 +23,65 @@ pub struct Params {
     pub offset_ms: i64,
     /// An `@` modifier, already resolved from `start()`/`end()`.
     pub at_ms: Option<i64>,
+    /// How far outside its window a step reads, for `anchored` and
+    /// `smoothed`. Zero for every other selector.
+    pub reach: Reach,
+}
+
+/// The samples an `anchored` or `smoothed` step reads beyond its window:
+/// `before_ms` ahead of the window start, `after_ms` past its end.
+///
+/// Upstream widens `mint`/`maxt` by the lookback delta in three places,
+/// by different amounts, so this is set by the planner per kernel rather
+/// than derived from the modifier: the `evalCall` matrix loop widens an
+/// anchored range function backwards only and a smoothed one both ways,
+/// and `smoothSeries` reads a smoothed instant selector's step from one
+/// lookback before to one after (its window is the lookback, so that is
+/// `after_ms` alone). `getTimeRangesForSelector` asks storage for the
+/// same spans.
+///
+/// The reach moves the step's *read end*, `t - offset + after_ms`, and
+/// that, not the window end, picks the block that answers the step.
+/// Keyed on the window end, a smoothed step near a block's end would need
+/// samples from the next block, which no block holds: each block is
+/// folded alone. Keyed on the read end, the block's reach-back of
+/// `window + before + after` holds every sample the step reads, and the
+/// store contract does not change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Hash)]
+pub struct Reach {
+    pub before_ms: i64,
+    pub after_ms: i64,
+}
+
+impl Reach {
+    pub const NONE: Reach = Reach {
+        before_ms: 0,
+        after_ms: 0,
+    };
+
+    pub fn is_none(&self) -> bool {
+        *self == Reach::NONE
+    }
+}
+
+/// The derived output, except that a zero reach is left out: every plan
+/// pin prints `Params`, and a selector without `anchored` or `smoothed`
+/// should read as it did before the field existed. `RangeOp`'s `Debug`
+/// keeps its pins stable the same way.
+impl fmt::Debug for Params {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Params");
+        s.field("start_ms", &self.start_ms)
+            .field("end_ms", &self.end_ms)
+            .field("step_ms", &self.step_ms)
+            .field("window_ms", &self.window_ms)
+            .field("offset_ms", &self.offset_ms)
+            .field("at_ms", &self.at_ms);
+        if !self.reach.is_none() {
+            s.field("reach", &self.reach);
+        }
+        s.finish()
+    }
 }
 
 impl Params {
@@ -35,13 +96,39 @@ impl Params {
     /// The saturating arithmetic is the lower half of a two-part defence
     /// against an absurd timestamp: the planner rejects an out-of-range
     /// `@` or offset, and this clamps whatever still reaches it.
+    ///
+    /// Under `anchored` or `smoothed` both ends move by the [`Reach`],
+    /// as `getTimeRangesForSelector` moves them.
     pub fn select_range(&self) -> (i64, i64) {
         let (lo, hi) = self.window_ends();
         (
             lo.saturating_sub(self.window_ms)
+                .saturating_sub(self.reach.before_ms)
                 .saturating_sub(self.offset_ms),
-            hi.saturating_sub(self.offset_ms),
+            hi.saturating_sub(self.offset_ms)
+                .saturating_add(self.reach.after_ms),
         )
+    }
+
+    /// How far back of its read end a step reads: the window and the
+    /// reach on both sides. The store is told this as `window_ms`.
+    pub fn read_ms(&self) -> i64 {
+        self.window_ms
+            .saturating_add(self.reach.before_ms)
+            .saturating_add(self.reach.after_ms)
+    }
+
+    /// The latest sample time the step at `t` (or `@`) reads: its window
+    /// end, `t - offset`, moved on by the reach.
+    pub(crate) fn read_end(&self, t: i64) -> i64 {
+        t.saturating_sub(self.offset_ms)
+            .saturating_add(self.reach.after_ms)
+    }
+
+    /// The exclusive start of what the step at `t` (or `@`) reads: its
+    /// window start, moved back by the reach.
+    pub(crate) fn read_start(&self, t: i64) -> i64 {
+        self.read_end(t).saturating_sub(self.read_ms())
     }
 
     /// The first and last window end before the offset: `@` pins both.
@@ -52,17 +139,21 @@ impl Params {
         }
     }
 
-    /// This grid cut to the steps `block` answers: those whose window
-    /// end, `t - offset` or the `@` time, lies in `[start_ms, end_ms)`
-    /// of the block. Under `@` every step shares one window end, so one
-    /// block answers all of them and every other answers none.
+    /// This grid cut to the steps `block` answers: those whose read
+    /// end, `t - offset` or `@ - offset` moved on by [`Reach::after_ms`],
+    /// lies in `[start_ms, end_ms)` of the block. Under `@` every step
+    /// shares one read end, so one block answers all of them and every
+    /// other answers none.
     ///
     /// The kernels run one series of one block against this, so a
     /// series' steps in another block are never evaluated from the
     /// reach-back this block repeats; an empty grid, `end_ms` before
     /// `start_ms`, is a block that answers nothing for this selector.
     pub(crate) fn for_block(&self, block: Block) -> Params {
-        let (step, offset) = (i128::from(self.step_ms), i128::from(self.offset_ms));
+        // The read end is `t - offset + after`: past the window end by
+        // the reach, as if the offset were that much smaller.
+        let step = i128::from(self.step_ms);
+        let offset = i128::from(self.offset_ms) - i128::from(self.reach.after_ms);
         let (lo, hi) = (i128::from(block.start_ms), i128::from(block.end_ms));
         if let Some(at) = self.at_ms {
             let end = i128::from(at) - offset;
@@ -145,6 +236,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 30 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         assert_eq!(p.select_range(), (-(5 * M) - 30 * S, 10 * M - 30 * S));
     }
@@ -157,6 +249,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -224,6 +317,82 @@ mod tests {
         assert_eq!(steps_of(p.for_block(block(2 * M, 3 * M))), steps_of(p));
     }
 
+    /// A smoothed step reads past its window end, so the block holding its
+    /// read end answers it: the one whose reach-back holds every sample
+    /// the step reads. `before_ms` moves no step between blocks.
+    #[test]
+    fn a_reach_past_the_window_moves_the_step_to_the_block_holding_its_read_end() {
+        let p = Params {
+            reach: Reach {
+                before_ms: 5 * M,
+                after_ms: M,
+            },
+            ..grid()
+        };
+        // Read ends 3m and 4m, inside [2m, 4m) for t = 1m and 2m.
+        assert_eq!(steps_of(p.for_block(block(2 * M, 4 * M))), [M, 2 * M]);
+        let p = Params {
+            at_ms: Some(3 * M),
+            ..p
+        };
+        assert!(steps_of(p.for_block(block(2 * M, 4 * M))).is_empty());
+        assert_eq!(steps_of(p.for_block(block(4 * M, 5 * M))), steps_of(p));
+        let anchored = Params {
+            reach: Reach {
+                before_ms: 5 * M,
+                after_ms: 0,
+            },
+            ..grid()
+        };
+        assert_eq!(
+            steps_of(anchored.for_block(block(2 * M, 4 * M))),
+            [2 * M, 3 * M]
+        );
+    }
+
+    /// `getTimeRangesForSelector`: the store is asked for the reach on
+    /// both sides, and told to reach back by the window and both reaches
+    /// at every block, since a block's first read end is its start.
+    #[test]
+    fn the_select_range_and_reach_back_grow_by_the_reach() {
+        let p = Params {
+            offset_ms: 30 * S,
+            reach: Reach {
+                before_ms: M,
+                after_ms: 2 * M,
+            },
+            ..grid()
+        };
+        assert_eq!(
+            p.select_range(),
+            (-(5 * M) - M - 30 * S, 10 * M - 30 * S + 2 * M)
+        );
+        assert_eq!(p.read_ms(), 8 * M);
+        assert_eq!(p.read_end(4 * M), 4 * M - 30 * S + 2 * M);
+        assert_eq!(p.read_start(4 * M), 4 * M - 30 * S - 5 * M - M);
+    }
+
+    /// Every plan pin prints `Params`; one without a reach must print as
+    /// it did before the field existed.
+    #[test]
+    fn debug_leaves_out_a_zero_reach() {
+        assert_eq!(
+            format!("{:?}", grid()),
+            "Params { start_ms: 0, end_ms: 600000, step_ms: 60000, window_ms: 300000, \
+             offset_ms: 0, at_ms: None }"
+        );
+        let p = Params {
+            reach: Reach {
+                before_ms: 1,
+                after_ms: 2,
+            },
+            ..grid()
+        };
+        assert!(
+            format!("{p:?}").ends_with("at_ms: None, reach: Reach { before_ms: 1, after_ms: 2 } }")
+        );
+    }
+
     #[test]
     fn a_block_at_the_edge_of_time_cuts_without_overflowing() {
         let p = Params {
@@ -259,6 +428,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let p = Params {
             at_ms: Some(i64::MIN),
@@ -305,6 +475,7 @@ mod tests {
             window_ms: 0,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         assert_eq!(p.steps().collect::<Vec<_>>(), vec![0, 30, 60, 90]);
         assert_eq!(p.steps().count() as i128, step_count(0, 100, 30));
@@ -319,6 +490,7 @@ mod tests {
             window_ms: 0,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         assert_eq!(step_count(p.start_ms, p.end_ms, p.step_ms), 1);
 

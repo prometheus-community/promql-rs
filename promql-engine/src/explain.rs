@@ -1064,7 +1064,7 @@ mod tests {
     use promql_parser::posrange::PositionRange;
 
     use super::*;
-    use crate::params::Params;
+    use crate::params::{Params, Reach};
     use crate::range;
     use crate::series::SAMPLES;
 
@@ -1097,6 +1097,7 @@ mod tests {
             window_ms: 300_000,
             offset_ms,
             at_ms,
+            reach: Reach::NONE,
         }
     }
 
