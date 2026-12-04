@@ -36,6 +36,7 @@ pub mod elementwise; // benches/kernels.rs
 pub(crate) mod engine;
 pub(crate) mod error;
 pub(crate) mod explain;
+mod extended;
 pub(crate) mod function;
 pub(crate) mod labels;
 mod labelset;

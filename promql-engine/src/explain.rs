@@ -423,10 +423,19 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
     let step = Duration::from_millis(p.step_ms).ok()?;
     let window = Duration::from_millis(p.window_ms).ok()?;
     let mut samples = match eval.kernel {
-        Kernel::Selector(_) => series::SAMPLES.to_string(),
+        Kernel::Selector(_) | Kernel::Range(RangeOp::Smooth) => series::SAMPLES.to_string(),
         Kernel::Range(_) => format!("{}[{window}]", series::SAMPLES),
     };
     push_offset_and_at(&mut samples, p.offset_ms, p.at_ms)?;
+    // The modifier as PromQL writes it, after `offset` and `@`.
+    match eval.kernel {
+        Kernel::Range(RangeOp::Bounded(_, boundary) | RangeOp::Extend(boundary)) => {
+            samples.push(' ');
+            samples.push_str(boundary.as_str());
+        }
+        Kernel::Range(RangeOp::Smooth) => samples.push_str(" smoothed"),
+        _ => {}
+    }
     let call = match eval.kernel {
         Kernel::Selector(pick) => {
             let pick = if pick == selector::Pick::Timestamp {
@@ -439,11 +448,19 @@ fn render_series_eval(eval: &SeriesEval) -> Option<String> {
                 p.start_ms, p.end_ms,
             )
         }
-        Kernel::Range(RangeOp::Func(func)) => format!(
+        Kernel::Range(RangeOp::Func(func) | RangeOp::Bounded(func, _)) => format!(
             "{}({samples}, {}..{} step {step})",
             func.as_str(),
             p.start_ms,
             p.end_ms,
+        ),
+        Kernel::Range(RangeOp::Smooth) => format!(
+            "vector_selector({samples}, {}..{} step {step}, lookback {window})",
+            p.start_ms, p.end_ms,
+        ),
+        Kernel::Range(RangeOp::Extend(_)) => format!(
+            "matrix_selector({samples}, {}..{} step {step})",
+            p.start_ms, p.end_ms,
         ),
         Kernel::Range(RangeOp::PredictLinear(seconds)) => format!(
             "predict_linear({samples}, {}, {}..{} step {step})",

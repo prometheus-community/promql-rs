@@ -79,6 +79,16 @@ The store cuts time and stamps every row with `block_start` and `block_end`.
 All partitions of a selection share those edges. A block answers only steps
 whose window end, `t − offset` or `@ − offset`, lies in `[block_start, block_end)`. Its
 reach-back samples before `block_start` feed windows, not previous steps.
+
+`anchored` and `smoothed` read samples outside the window, and those
+samples come from the same block. `Params.reach` says how far a step reads
+before and after its window. A step's read end, its window end plus the
+forward reach, picks its block, and `window_ms` covers the window and both
+reaches. A smoothed step near a block's end therefore moves to the next
+block, whose reach-back holds the samples on both sides of it. Keyed on the
+window end, the samples after it would be in a block that never sees this
+step. The buffer's edges, readiness and retirement follow the same read
+window.
 `SelectHints.window_ms` tells the store how much reach-back to include at each
 edge. Each block answers independently; no per-series numerical state crosses
 its edge.

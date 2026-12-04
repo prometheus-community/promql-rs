@@ -24,6 +24,7 @@
 //! answers, and `close` at the block edge leaves nothing of the series
 //! behind, so the reach-back a block repeats is folded afresh.
 
+use crate::extended::advance_extended;
 use crate::params::{step_count, Params};
 use crate::range::{advance_predict_linear, advance_range, RangeOp, Sweep};
 use crate::selector::{advance_selector, is_stale, Pick};
@@ -293,7 +294,7 @@ impl WindowBuffer {
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
-            Kernel::Range(RangeOp::PredictLinear(_)) | Kernel::Selector(_) => None,
+            Kernel::Range(_) | Kernel::Selector(_) => None,
         };
         Self {
             sweep,
@@ -480,6 +481,9 @@ impl WindowBuffer {
             }
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
+            }
+            Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
+                advance_extended(self, context, ts, vs, op, budget, emit)
             }
         }
     }
@@ -959,10 +963,10 @@ mod tests {
         let context = EvalContext::new(kernel, p);
         context
             .timestamps()
-            .filter_map(|step| {
+            .flat_map(|step| {
                 let end = p.at_ms.unwrap_or(step) - p.offset_ms;
-                let a = ts.partition_point(|t| *t <= end - p.window_ms);
-                let b = ts.partition_point(|t| *t <= end);
+                let a = ts.partition_point(|t| *t <= end - p.window_ms - p.reach.before_ms);
+                let b = ts.partition_point(|t| *t <= end + p.reach.after_ms);
                 let value = match kernel {
                     Kernel::Selector(pick) => {
                         (a < b && !is_stale(vs[b - 1])).then(|| pick.of(ts[b - 1], vs[b - 1]))
@@ -1004,8 +1008,30 @@ mod tests {
                             step,
                         )
                     }
+                    Kernel::Range(op) => {
+                        let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
+                            .iter()
+                            .copied()
+                            .zip(vs[a..b].iter().copied())
+                            .filter(|(_, v)| !is_stale(*v))
+                            .unzip();
+                        let mut points = Vec::new();
+                        crate::extended::evaluate(
+                            op,
+                            &crate::extended::Window {
+                                ts: &ts,
+                                vs: &vs,
+                                range_start: end - p.window_ms,
+                                range_end: end,
+                                range_ms: p.window_ms,
+                            },
+                            step,
+                            &mut |t, v| points.push((t, v)),
+                        );
+                        return points;
+                    }
                 };
-                value.map(|v| (step, v))
+                value.map(|v| (step, v)).into_iter().collect()
             })
             .collect()
     }
@@ -1046,6 +1072,90 @@ mod tests {
         }
         it.close(&context, |_, _| panic!("resumed close emitted twice"));
         out
+    }
+
+    /// `anchored` and `smoothed` kernels read past their window, so their
+    /// edges, readiness and retirement follow the read window. Each must
+    /// match its own fresh read window bitwise however the series is cut
+    /// and however small the work budget, the sample a bound is read from
+    /// sitting in another chunk included.
+    #[test]
+    fn anchored_and_smoothed_kernels_match_fresh_read_windows_bitwise() {
+        use crate::range::Boundary::{Anchored, Smoothed};
+        let (ts, vs) = a_rough_series();
+        let reaches = [
+            Reach {
+                before_ms: 2 * M,
+                after_ms: 0,
+            },
+            Reach {
+                before_ms: 2 * M,
+                after_ms: 2 * M,
+            },
+            Reach {
+                before_ms: 0,
+                after_ms: 2 * M,
+            },
+        ];
+        let ops = [
+            RangeOp::Bounded(Func::Rate, Anchored),
+            RangeOp::Bounded(Func::Increase, Smoothed),
+            RangeOp::Bounded(Func::Delta, Smoothed),
+            RangeOp::Bounded(Func::Changes, Anchored),
+            RangeOp::Bounded(Func::Resets, Anchored),
+            RangeOp::Smooth,
+        ];
+        for grid in rough_grids() {
+            for reach in reaches {
+                let p = Params { reach, ..grid };
+                for op in ops {
+                    let kernel = Kernel::Range(op);
+                    let expected = fresh(kernel, p, &ts, &vs);
+                    assert!(!expected.is_empty(), "{op:?} {p:?}");
+                    for (k, units) in [(1, 1), (3, 2), (3, 31), (5, 8192), (64, 7)] {
+                        let got = budgeted(kernel, p, &split(&ts, &vs, k), units);
+                        assert_bits(
+                            &got,
+                            &expected,
+                            &format!("{op:?} {p:?} k={k} units={units}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `extendFloats` emits the window's own points, many to one step, so
+    /// it is checked unbudgeted on the one step an instant query has.
+    #[test]
+    fn extend_matches_a_fresh_read_window_across_chunks() {
+        use crate::range::Boundary::{Anchored, Smoothed};
+        let (ts, vs) = a_rough_series();
+        for (end, boundary, after) in [
+            (6 * M, Anchored, 0),
+            (6 * M, Smoothed, 2 * M),
+            (17 * M + 15 * S, Smoothed, 2 * M),
+        ] {
+            let p = Params {
+                start_ms: end,
+                end_ms: end,
+                step_ms: M,
+                window_ms: 2 * M,
+                offset_ms: 0,
+                at_ms: None,
+                reach: Reach {
+                    before_ms: 2 * M,
+                    after_ms: after,
+                },
+            };
+            let kernel = Kernel::Range(RangeOp::Extend(boundary));
+            let expected = fresh(kernel, p, &ts, &vs);
+            assert!(expected.len() > 2, "{boundary:?} at {end}");
+            for k in [1, 2, 5, 64] {
+                let got = budgeted(kernel, p, &split(&ts, &vs, k), usize::MAX);
+                assert_bits(&got, &expected, &format!("{boundary:?} at {end} k={k}"));
+            }
+        }
     }
 
     #[test]
