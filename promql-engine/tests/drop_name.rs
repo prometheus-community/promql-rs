@@ -270,8 +270,7 @@ fn an_aggregation_by_name_keeps_a_group_per_name_until_the_result() {
 }
 
 /// Arithmetic drops its operands' metadata itself, so an operand keeps its
-/// mark only for the labels the match reads: `on`, `group_left`, and the
-/// `__type__` an `ignoring` signature still holds.
+/// mark only for the labels the match reads: `on` and `group_left`.
 #[test]
 fn arithmetic_keeps_the_mark_for_what_it_matches_on() {
     assert_eq!(

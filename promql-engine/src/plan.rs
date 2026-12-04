@@ -1301,12 +1301,14 @@ impl Planner<'_> {
         names.dedup();
 
         // Upstream's `signatureFunc`: `on` names the whole signature,
-        // `ignoring` takes its labels and `__name__` out of it.
+        // `ignoring` takes its labels and the metadata labels out of it.
         let keys: Vec<String> = match matching.on {
             true => matching.labels.clone(),
             false => names
                 .iter()
-                .filter(|n| *n != METRIC_NAME && *n != DROP_NAME && !matching.labels.contains(n))
+                .filter(|n| {
+                    !drop_name::is_metadata(n) && *n != DROP_NAME && !matching.labels.contains(n)
+                })
                 .cloned()
                 .collect(),
         };

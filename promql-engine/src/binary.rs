@@ -11,8 +11,8 @@
 //! # Why an aggregation and not a join
 //!
 //! Matching pairs a left series with a right one when their labels agree
-//! on the match signature — the `on` labels, or everything but
-//! `__name__` and the `ignoring` ones. Grouping both sides by that
+//! on the match signature — the `on` labels, or everything but the
+//! metadata labels and the `ignoring` ones. Grouping both sides by that
 //! signature gives the pairing, the duplicate detection and the
 //! `group_left` fan-out in a single node, where a join would give the
 //! pairing and still need an aggregation to find the duplicates, which
@@ -69,7 +69,6 @@ use promql_parser::token::ItemType;
 
 use crate::aggregate::Grid;
 use crate::drop_name;
-use crate::matcher::METRIC_NAME;
 use crate::series;
 
 pub const NAME: &str = "promql_binary";
@@ -738,14 +737,14 @@ struct BinaryConfig {
 
 impl BinaryConfig {
     /// Whether a label is part of the match signature, upstream's
-    /// `MatchLabels`: the `on` labels, or everything but `__name__` and
-    /// the `ignoring` ones.
+    /// `matchLabels`: the `on` labels, or everything but the metadata
+    /// labels and the `ignoring` ones.
     fn in_signature(&self, name: &str) -> bool {
         let m = &self.matching;
         if m.on {
             m.labels.iter().any(|l| l == name)
         } else {
-            name != METRIC_NAME && !m.labels.iter().any(|l| l == name)
+            !drop_name::is_metadata(name) && !m.labels.iter().any(|l| l == name)
         }
     }
 
@@ -3004,6 +3003,7 @@ pub(crate) const EDGES: [f64; 12] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matcher::METRIC_NAME;
 
     /// The label schema every pairing below works in, sorted as the
     /// canonical struct sorts it, so an expected label vector reads in
