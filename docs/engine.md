@@ -83,6 +83,16 @@ reach-back samples before `block_start` feed windows, not previous steps.
 edge. Each block answers independently; no per-series numerical state crosses
 its edge.
 
+`anchored` and `smoothed` read samples outside the window, and those
+samples come from the same block. `Params.reach` says how far a step reads
+before and after its window. A step's read end, its window end plus the
+forward reach, picks its block, and `window_ms` covers the window and both
+reaches. A smoothed step near a block's end therefore moves to the next
+block, whose reach-back holds the samples on both sides of it. Keyed on the
+window end, the samples after it would be in a block that never sees this
+step. The buffer's edges, readiness and retirement follow the same read
+window.
+
 The executor learns a block's bounds from its first row and holds one current
 ID, owned labels and fold. It finishes that fold at an ID change, block change
 or EOF. A pending input cursor retains the next unconsumed row while ordinary
@@ -150,7 +160,11 @@ steps: counter resets or extremum candidates use absolute sample ordinals, so
 trimming the front does not rewrite them. Each step costs the samples entering
 and leaving its window, rather than refolding every sample for every lane.
 Other functions refold through `range::evaluate`; order-dependent functions
-read already chronological history.
+read already chronological history. `anchored` and `smoothed` kernels refold
+through `extended::evaluate` without a `Sweep`, because `extendedRate` keeps
+no running sum to replay. Each step rereads its whole read window, and
+`extended_rate` is about half the CPU of `rate(x[5m] anchored)` over an hour
+of 1000 series.
 
 `offset` and `@` move window ends, which determine the answering block. Under
 `@`, every step shares one pinned sample window, so one block answers the

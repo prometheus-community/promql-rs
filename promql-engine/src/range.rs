@@ -112,6 +112,33 @@ impl Func {
 pub enum RangeOp {
     Func(Func),
     PredictLinear(u64),
+    /// `rate`, `increase`, `delta`, `changes` or `resets` over an anchored
+    /// or smoothed range selector, evaluated by [`crate::extended`]. The
+    /// planner builds no other pairing: upstream refuses it.
+    Bounded(Func, Boundary),
+    /// A smoothed instant selector: `smoothSeries`. A window fold rather
+    /// than a [`crate::buffer::Kernel::Selector`], because it reads a
+    /// lookback past the step and never sees a stale marker.
+    Smooth,
+    /// A bare anchored or smoothed range selector as an instant query's
+    /// result: `extendFloats`. Emits points under their own timestamps.
+    Extend(Boundary),
+}
+
+/// The modifier on an anchored or smoothed range selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+pub enum Boundary {
+    Anchored,
+    Smoothed,
+}
+
+impl Boundary {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Boundary::Anchored => "anchored",
+            Boundary::Smoothed => "smoothed",
+        }
+    }
 }
 
 impl RangeOp {
@@ -121,8 +148,9 @@ impl RangeOp {
 
     pub fn drops_metric_name(&self) -> bool {
         match self {
-            RangeOp::Func(func) => func.drops_metric_name(),
+            RangeOp::Func(func) | RangeOp::Bounded(func, _) => func.drops_metric_name(),
             RangeOp::PredictLinear(_) => true,
+            RangeOp::Smooth | RangeOp::Extend(_) => false,
         }
     }
 }
@@ -133,6 +161,9 @@ impl fmt::Debug for RangeOp {
         match self {
             RangeOp::Func(func) => write!(f, "{func:?}"),
             RangeOp::PredictLinear(bits) => write!(f, "PredictLinear({bits})"),
+            RangeOp::Bounded(func, boundary) => write!(f, "{func:?}({boundary:?})"),
+            RangeOp::Smooth => write!(f, "Smooth"),
+            RangeOp::Extend(boundary) => write!(f, "Extend({boundary:?})"),
         }
     }
 }

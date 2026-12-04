@@ -58,7 +58,7 @@ use crate::labels;
 use crate::matcher::{effective_matchers, METRIC_NAME};
 use crate::matrix;
 use crate::params::{step_count, Params, Reach};
-use crate::range::{Func, RangeOp};
+use crate::range::{Boundary, Func, RangeOp};
 use crate::relabel;
 use crate::selector;
 use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES};
@@ -126,7 +126,9 @@ fn millis(d: Duration) -> i64 {
 /// kernels' `step - offset_ms - window_ms` (`selector.rs`, `buffer.rs`,
 /// `range.rs`) and `select_range` inside an `i64`: a step lies in
 /// `[start, end]` or is the `@` time, and each of the three terms is at most
-/// `MAX_TIME_MS`, so the sum stays below `3 * MAX_TIME_MS < i64::MAX`. The
+/// `MAX_TIME_MS`, so the sum stays below `3 * MAX_TIME_MS < i64::MAX`. An
+/// anchored or smoothed read start (`extended.rs`) subtracts the lookback
+/// as a fourth term, and `4 * MAX_TIME_MS` still fits. The
 /// per-selector `@`, offset and range checks use the same bound, so the
 /// terms compose. The kernels saturate or wrap rather than fail, which
 /// would turn an out-of-range query into an empty result.
@@ -672,6 +674,21 @@ impl Planner<'_> {
         above: Above<'_>,
         pick: selector::Pick,
     ) -> Result<Planned, EngineError> {
+        // `smoothSeries` reads a lookback either side of each step, which
+        // is the lookback window plus one more past its end. Under
+        // `timestamp(x smoothed)` upstream's
+        // `rangeEvalTimestampFunctionOverVectorSelector` ignores the
+        // modifier and picks as ever; `anchored` changes nothing without
+        // a range, in `getTimeRangesForSelector` or in `eval`.
+        let (kernel, reach) = if vs.smoothed && pick == selector::Pick::Value {
+            let reach = Reach {
+                before_ms: 0,
+                after_ms: self.query.lookback_ms,
+            };
+            (Kernel::Range(RangeOp::Smooth), reach)
+        } else {
+            (Kernel::Selector(pick), Reach::NONE)
+        };
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
@@ -679,13 +696,12 @@ impl Planner<'_> {
             window_ms: self.query.lookback_ms,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
-            reach: Reach::NONE,
+            reach,
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         let hints = self.hints(&params, None, above);
         let (builder, label_names) = self.scan(vs, hints).await?;
-        let eval =
-            SeriesEval::try_new(builder.build()?, Kernel::Selector(pick), params)?.into_plan();
+        let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         let (labels_expr, label_names, marked) = match pick {
             selector::Pick::Value => (col(LABELS), label_names, false),
@@ -758,6 +774,9 @@ impl Planner<'_> {
             return self.absent(&call.args[0], input);
         }
         if name == "absent_over_time" {
+            // Not a safe function for either modifier, which upstream
+            // checks before it evaluates any matrix argument.
+            check_range_modifiers(call)?;
             let input = self
                 .range_over(
                     call,
@@ -1527,8 +1546,8 @@ impl Planner<'_> {
             // turn into an omitted vector.
             _ => {
                 let expected = match op {
-                    RangeOp::Func(_) => "exactly one argument",
                     RangeOp::PredictLinear(_) => "exactly two arguments",
+                    _ => "exactly one argument",
                 };
                 return Err(EngineError::Query(format!(
                     "{name} expects {expected}, got {}",
@@ -1542,6 +1561,18 @@ impl Planner<'_> {
             ));
         }
 
+        let boundary = boundary_of(vs);
+        let op = match (op, boundary) {
+            (op, None) => op,
+            (RangeOp::Func(func), Some(boundary)) => RangeOp::Bounded(func, boundary),
+            // `check_range_modifiers` has refused every other pairing.
+            (op, Some(boundary)) => {
+                return Err(EngineError::Query(format!(
+                    "{} modifier cannot be used with {op:?}",
+                    boundary.as_str()
+                )))
+            }
+        };
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
@@ -1549,7 +1580,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
-            reach: Reach::NONE,
+            reach: range_reach(boundary, self.query.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;
@@ -1611,6 +1642,7 @@ impl Planner<'_> {
             ));
         }
         debug_assert_eq!(self.query.start_ms, self.query.end_ms);
+        let boundary = boundary_of(vs);
         let params = Params {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
@@ -1618,7 +1650,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
-            reach: Reach::NONE,
+            reach: range_reach(boundary, self.query.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;
@@ -1627,6 +1659,21 @@ impl Planner<'_> {
         // above the selector to name.
         let hints = self.hints(&params, Some(params.window_ms), Above::default());
         let (builder, label_names) = self.scan(vs, hints).await?;
+        if let Some(boundary) = boundary {
+            // `extendFloats` reads the samples just outside the window,
+            // which may lie in another chunk: unlike the filter below it
+            // folds the series' chunks in order, as a range function does.
+            let kernel = Kernel::Range(RangeOp::Extend(boundary));
+            let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
+            let plan = LogicalPlanBuilder::from(eval)
+                .project(canonical(col(LABELS)))?
+                .build()?;
+            return Ok(Planned {
+                plan,
+                label_names,
+                marked: false,
+            });
+        }
         let maxt = params.at_ms.unwrap_or(params.start_ms) - params.offset_ms;
         let window = matrix::Window {
             mint: maxt - params.window_ms,
@@ -1827,15 +1874,41 @@ fn check_range_modifiers(call: &Call) -> Result<(), EngineError> {
     )))
 }
 
+/// The modifier on a range selector. The parser has refused a selector
+/// carrying both.
+fn boundary_of(vs: &VectorSelector) -> Option<Boundary> {
+    if vs.anchored {
+        Some(Boundary::Anchored)
+    } else if vs.smoothed {
+        Some(Boundary::Smoothed)
+    } else {
+        None
+    }
+}
+
+/// How far outside its range a range selector reads, from the matrix loop
+/// of `evalCall` and from `matrixSelector` (`promql/engine.go` at
+/// ccdfcea8): `anchored` one lookback before the window for the sample
+/// it anchors on, `smoothed` one each side for the samples it
+/// interpolates between.
+fn range_reach(boundary: Option<Boundary>, lookback_ms: i64) -> Reach {
+    match boundary {
+        None => Reach::NONE,
+        Some(Boundary::Anchored) => Reach {
+            before_ms: lookback_ms,
+            after_ms: 0,
+        },
+        Some(Boundary::Smoothed) => Reach {
+            before_ms: lookback_ms,
+            after_ms: lookback_ms,
+        },
+    }
+}
+
 fn reject_unsupported_modifiers(vs: &VectorSelector) -> Result<(), EngineError> {
     if vs.original_offset_expr.is_some() {
         return Err(EngineError::Unsupported(
             "an offset given as a duration expression".into(),
-        ));
-    }
-    if vs.anchored || vs.smoothed {
-        return Err(EngineError::Unsupported(
-            "the anchored and smoothed modifiers".into(),
         ));
     }
     if vs.skip_histogram_buckets {
@@ -1935,11 +2008,94 @@ mod tests {
     async fn hints_of(query: &str, range: RangeQuery) -> Vec<SelectHints> {
         let ctx = SessionContext::new();
         let source = Recorder::default();
-        let expr: Expr = promql_parser::parse_expr(query).expect("query parses");
+        let expr: Expr = promql_parser::Parser::new(
+            promql_parser::ParserOptions::new().with_extended_range_selectors(true),
+        )
+        .parse_expr(query)
+        .expect("query parses");
         plan(&ctx.state(), &source, &expr, &range, true)
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
+    }
+
+    /// `getTimeRangesForSelector` at ccdfcea8: `anchored` reaches back a
+    /// lookback further, `smoothed` a lookback further on both sides, and
+    /// a smoothed instant selector a lookback forward. The store is told
+    /// to reach back by everything a step reads.
+    #[tokio::test]
+    async fn anchored_and_smoothed_widen_what_the_store_is_asked_for() {
+        let range = RangeQuery {
+            lookback_ms: 60_000,
+            ..RangeQuery::new(600_000, 1_200_000, 30_000)
+        };
+        let span = |h: &SelectHints| (h.start_ms, h.end_ms, h.window_ms, h.range_ms);
+        let plain = hints_of("rate(x[5m])", range).await;
+        assert_eq!(
+            span(&plain[0]),
+            (300_000, 1_200_000, 300_000, Some(300_000))
+        );
+        let anchored = hints_of("rate(x[5m] anchored)", range).await;
+        assert_eq!(
+            span(&anchored[0]),
+            (240_000, 1_200_000, 360_000, Some(300_000))
+        );
+        let smoothed = hints_of("increase(x[5m] smoothed)", range).await;
+        assert_eq!(
+            span(&smoothed[0]),
+            (240_000, 1_260_000, 420_000, Some(300_000))
+        );
+        let selector = hints_of("x smoothed", range).await;
+        assert_eq!(span(&selector[0]), (540_000, 1_260_000, 120_000, None));
+        // A bare range selector is an instant query's, at the default 5m
+        // lookback.
+        let ctx = SessionContext::new();
+        let source = Recorder::default();
+        let expr = promql_parser::Parser::new(
+            promql_parser::ParserOptions::new().with_extended_range_selectors(true),
+        )
+        .parse_expr("x[5m] smoothed")
+        .expect("query parses");
+        plan_instant(&ctx.state(), &source, &expr, 600_000, true)
+            .await
+            .expect("query plans");
+        let matrix = source.seen.into_inner().unwrap();
+        assert_eq!(span(&matrix[0]), (0, 900_000, 900_000, Some(300_000)));
+        // `timestamp` reads a smoothed selector as a plain one.
+        let timestamp = hints_of("timestamp(x smoothed)", range).await;
+        assert_eq!(span(&timestamp[0]), (540_000, 1_200_000, 60_000, None));
+    }
+
+    /// `absent_over_time` is planned on a path of its own, which must
+    /// still refuse the modifiers as upstream's `evalCall` does.
+    #[tokio::test]
+    async fn absent_over_time_refuses_anchored_and_smoothed() {
+        let ctx = SessionContext::new();
+        let source = MemorySeriesSource::default();
+        let parser = promql_parser::Parser::new(
+            promql_parser::ParserOptions::new().with_extended_range_selectors(true),
+        );
+        for (query, modifier) in [
+            ("absent_over_time(x[5m] anchored)", "anchored"),
+            ("absent_over_time(x[5m] smoothed)", "smoothed"),
+        ] {
+            let expr = parser.parse_expr(query).expect("query parses");
+            let err = plan(
+                &ctx.state(),
+                &source,
+                &expr,
+                &RangeQuery::new(0, 0, 1000),
+                true,
+            )
+            .await
+            .expect_err(query);
+            assert!(
+                matches!(&err, EngineError::Query(m)
+                    if m.starts_with(&format!("{modifier} modifier can only be used with"))
+                        && m.ends_with("not with absent_over_time")),
+                "{query}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
