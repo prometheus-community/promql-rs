@@ -48,6 +48,7 @@ pub mod options;
 pub(crate) mod lexer;
 pub mod parser;
 pub mod posrange;
+mod printer;
 pub mod token;
 
 use lrlex::lrlex_mod;
