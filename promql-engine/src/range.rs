@@ -768,7 +768,7 @@ pub(crate) fn advance_predict_linear(
 mod tests {
     use super::*;
     use crate::buffer::{BufferedSeriesIterator, Kernel};
-    use crate::params::Params;
+    use crate::params::{Params, Reach};
     use crate::selector::{is_stale, STALE_NAN_BITS};
     use crate::series::{self, SamplesBuilder};
     use datafusion::arrow::array::AsArray;
@@ -813,6 +813,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -1237,6 +1238,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 45 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         for func in ALL {
             let name = func.as_str();
@@ -1295,6 +1297,7 @@ mod tests {
                 window_ms: (1 + next() % 8) as i64 * 30 * S,
                 offset_ms: (next() % 4) as i64 * 15 * S,
                 at_ms: None,
+                reach: Reach::NONE,
             };
             for func in ALL {
                 let name = func.as_str();
@@ -1380,6 +1383,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 45 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let params = [
             plain,

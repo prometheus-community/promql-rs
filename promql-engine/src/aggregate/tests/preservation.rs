@@ -448,7 +448,7 @@ fn long_grid_partial_merges_and_prefix_emission_match_the_scalar_oracle() {
 /// whereas @ can pin the entire query grid to that same tiny source block.
 #[test]
 fn offset_and_at_use_the_evaluated_domain_not_raw_block_bounds() {
-    use crate::params::Params;
+    use crate::params::{Params, Reach};
     let p = Params {
         start_ms: 0,
         end_ms: 999_990,
@@ -456,6 +456,7 @@ fn offset_and_at_use_the_evaluated_domain_not_raw_block_bounds() {
         window_ms: 30,
         offset_ms: 20,
         at_ms: None,
+        reach: Reach::NONE,
     };
     let block = series::Block {
         start_ms: 50,

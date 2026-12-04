@@ -64,7 +64,7 @@ pub use error::{EngineError, SeriesError};
 pub use explain::{render as explain_plan, render_physical as explain_physical_plan};
 pub use matcher::{CompiledMatcher, METRIC_NAME};
 pub use memory::{MemorySeriesSource, SeriesIdEncoding};
-pub use params::Params;
+pub use params::{Params, Reach};
 pub use series::Series;
 pub use source::{Grouping, SelectHints, SelectorTable, SeriesSource, Shard};
 pub use value_type::{value_type, ValueType};
