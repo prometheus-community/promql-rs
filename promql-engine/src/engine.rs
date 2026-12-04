@@ -758,4 +758,276 @@ mod tests {
             }
         }
     }
+
+    /// Ported from Prometheus `TestQuantileInterpolationPreservesExactValues`
+    /// (`promql/functions_test.go:179-298` at `ccdfcea8`): verifies bit-exact
+    /// `quantile_over_time` results across subnormals, signed zeros, infinities,
+    /// NaNs, and extreme finite floats through the full `Engine` pipeline.
+    #[tokio::test]
+    async fn quantile_over_time_preserves_exact_ieee754_values() {
+        let smallest_subnormal = f64::from_bits(1);
+        let smallest_normal = f64::MIN_POSITIVE;
+        let largest_subnormal = smallest_normal.next_down();
+        let max_float = f64::MAX;
+        let previous_max_float = max_float.next_down();
+
+        let cases: &[(&str, [f64; 2], f64, bool)] = &[
+            (
+                "smallest positive subnormal",
+                [smallest_subnormal, smallest_subnormal],
+                smallest_subnormal,
+                true,
+            ),
+            (
+                "three positive subnormal units",
+                [f64::from_bits(3), f64::from_bits(3)],
+                f64::from_bits(3),
+                true,
+            ),
+            (
+                "smallest negative subnormal",
+                [-smallest_subnormal, -smallest_subnormal],
+                -smallest_subnormal,
+                true,
+            ),
+            (
+                "three negative subnormal units",
+                [-f64::from_bits(3), -f64::from_bits(3)],
+                -f64::from_bits(3),
+                true,
+            ),
+            (
+                "largest positive subnormal",
+                [largest_subnormal, largest_subnormal],
+                largest_subnormal,
+                true,
+            ),
+            (
+                "largest negative subnormal",
+                [-largest_subnormal, -largest_subnormal],
+                -largest_subnormal,
+                true,
+            ),
+            (
+                "smallest positive normal",
+                [smallest_normal, smallest_normal],
+                smallest_normal,
+                true,
+            ),
+            (
+                "smallest negative normal",
+                [-smallest_normal, -smallest_normal],
+                -smallest_normal,
+                true,
+            ),
+            ("ordinary normal", [3.0, 3.0], 3.0, true),
+            ("positive zero", [0.0, 0.0], 0.0, true),
+            ("negative zero", [-0.0, -0.0], -0.0, true),
+            ("mixed signed zero", [-0.0, 0.0], 0.0, false),
+            (
+                "equal positive infinity",
+                [f64::INFINITY, f64::INFINITY],
+                f64::INFINITY,
+                false,
+            ),
+            (
+                "equal negative infinity",
+                [f64::NEG_INFINITY, f64::NEG_INFINITY],
+                f64::NEG_INFINITY,
+                false,
+            ),
+            (
+                "mixed infinities",
+                [f64::NEG_INFINITY, f64::INFINITY],
+                f64::NAN,
+                false,
+            ),
+            ("equal NaNs", [f64::NAN, f64::NAN], f64::NAN, false),
+            ("NaN and finite value", [f64::NAN, 1.0], f64::NAN, false),
+            (
+                "opposite finite extremes",
+                [-max_float, max_float],
+                0.0,
+                false,
+            ),
+            (
+                "adjacent finite values near maximum",
+                [previous_max_float, max_float],
+                previous_max_float,
+                false,
+            ),
+        ];
+
+        let series: Vec<Series> = cases
+            .iter()
+            .map(|&(name, values, _, constant)| {
+                let scope = if constant { "constants" } else { "controls" };
+                Series::new(
+                    &[
+                        ("__name__", "quantile_range"),
+                        ("case", name),
+                        ("scope", scope),
+                    ],
+                    vec![0, 1_000],
+                    values.to_vec(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let source = MemorySeriesSource::try_new(series).unwrap();
+        let engine = Engine::new();
+
+        let check = |batches: &[RecordBatch], expected: &[(&str, f64)], query: &str| {
+            let rows = series::decode(batches).unwrap();
+            assert_eq!(rows.len(), expected.len(), "{query}");
+            for &(case_name, want) in expected {
+                let row = rows
+                    .iter()
+                    .find(|r| r.label("case") == case_name)
+                    .unwrap_or_else(|| panic!("{query}: missing case {case_name:?}"));
+                assert_eq!(row.values().len(), 1, "{query} ({case_name})");
+                let got = row.values()[0];
+                if want.is_nan() {
+                    assert!(
+                        got.is_nan(),
+                        "{query} ({case_name}): expected NaN, got {got}"
+                    );
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{query} ({case_name}): got {got} ({:#x}), want {want} ({:#x})",
+                        got.to_bits(),
+                        want.to_bits(),
+                    );
+                }
+            }
+        };
+
+        let all_expected: Vec<(&str, f64)> = cases.iter().map(|&(n, _, w, _)| (n, w)).collect();
+        let const_expected: Vec<(&str, f64)> = cases
+            .iter()
+            .filter(|&&(_, _, _, c)| c)
+            .map(|&(n, _, w, _)| (n, w))
+            .collect();
+
+        let query = r#"quantile_over_time(0.2, quantile_range{case="ordinary normal"}[2s])"#;
+        let out = engine
+            .range_query_async(&source, query, &RangeQuery::new(1_000, 1_000, 1_000))
+            .await
+            .unwrap();
+        check(&out, &[("ordinary normal", 3.0)], query);
+
+        for q in ["0.25", "0.5", "0.75"] {
+            let query =
+                format!(r#"quantile_over_time({q}, quantile_range{{scope="constants"}}[2s])"#);
+            let out = engine
+                .range_query_async(&source, &query, &RangeQuery::new(1_000, 1_000, 1_000))
+                .await
+                .unwrap();
+            check(&out, &const_expected, &query);
+        }
+
+        let query = "quantile_over_time(0.5, quantile_range[2s])";
+        let out = engine
+            .range_query_async(&source, query, &RangeQuery::new(1_000, 1_000, 1_000))
+            .await
+            .unwrap();
+        check(&out, &all_expected, query);
+
+        for (q, want) in [
+            ("NaN", f64::NAN),
+            ("-1", f64::NEG_INFINITY),
+            ("2", f64::INFINITY),
+        ] {
+            let query = format!(
+                r#"quantile_over_time({q}, quantile_range{{case="smallest positive subnormal"}}[2s])"#
+            );
+            let out = engine
+                .range_query_async(&source, &query, &RangeQuery::new(1_000, 1_000, 1_000))
+                .await
+                .unwrap();
+            check(&out, &[("smallest positive subnormal", want)], &query);
+        }
+    }
+
+    /// Composed PromQL queries exercising `quantile_over_time` inside an
+    /// aggregation (`sum by`), binary subtraction, `@` modifier, and `offset`.
+    #[tokio::test]
+    async fn quantile_over_time_in_composed_promql_queries() {
+        let source = MemorySeriesSource::try_new(vec![
+            Series::new(
+                &[("__name__", "latency"), ("job", "api"), ("pod", "a")],
+                vec![0, 30_000, 60_000, 90_000, 120_000],
+                vec![10.0, 20.0, 30.0, 40.0, 50.0],
+            )
+            .unwrap(),
+            Series::new(
+                &[("__name__", "latency"), ("job", "api"), ("pod", "b")],
+                vec![0, 30_000, 60_000, 90_000, 120_000],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let engine = Engine::new();
+
+        // 1. Aggregation over quantile_over_time (verifies __name__ drop and `by` grouping).
+        let out = engine
+            .range_query_async(
+                &source,
+                "sum by (job) (quantile_over_time(0.5, latency[1m]))",
+                &RangeQuery::new(60_000, 120_000, 60_000),
+            )
+            .await
+            .unwrap();
+        let rows = series::decode(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label("job"), "api");
+        // At 60s window (0, 60s]: [20, 30] -> 25 and [2, 3] -> 2.5 => sum 27.5
+        // At 120s window (60s, 120s]: [40, 50] -> 45 and [4, 5] -> 4.5 => sum 49.5
+        assert_eq!(rows[0].timestamps(), &[60_000, 120_000]);
+        assert_eq!(rows[0].values(), &[27.5, 49.5]);
+
+        // 2. `@` pins the window across every step of a range query.
+        let out = engine
+            .range_query_async(
+                &source,
+                r#"quantile_over_time(0.5, latency{pod="a"}[1m] @ 60)"#,
+                &RangeQuery::new(60_000, 120_000, 30_000),
+            )
+            .await
+            .unwrap();
+        let rows = series::decode(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].timestamps(), &[60_000, 90_000, 120_000]);
+        assert_eq!(rows[0].values(), &[25.0, 25.0, 25.0]);
+
+        // 3. `offset` shifts the sliding window back by 1m.
+        let out = engine
+            .range_query_async(
+                &source,
+                r#"quantile_over_time(0.5, latency{pod="a"}[1m] offset 1m)"#,
+                &RangeQuery::new(120_000, 120_000, 30_000),
+            )
+            .await
+            .unwrap();
+        let rows = series::decode(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values(), &[25.0]);
+
+        // 4. Binary operator over two quantile_over_time calls (inter-quantile spread).
+        let out = engine
+            .range_query_async(
+                &source,
+                r#"quantile_over_time(1, latency{pod="a"}[2m]) - quantile_over_time(0, latency{pod="a"}[2m])"#,
+                &RangeQuery::new(120_000, 120_000, 30_000),
+            )
+            .await
+            .unwrap();
+        let rows = series::decode(&out).unwrap();
+        assert_eq!(rows.len(), 1);
+        // Window (0, 120s]: [20, 30, 40, 50] => max 50 - min 20 = 30
+        assert_eq!(rows[0].values(), &[30.0]);
+    }
 }

@@ -358,6 +358,25 @@ fn register_math_reductions<'a>(mut suite: Suite<'a>) -> Suite<'a> {
                     }
                 },
             )
+            .bench(
+                format!("MathReductions/op=quantile/samples={n}"),
+                move |b| {
+                    let mut vs_opt = None;
+                    let vs = vs_opt.get_or_insert_with(|| {
+                        (0..n)
+                            .map(|i| ((i * 2654435761) % n) as f64)
+                            .collect::<Vec<f64>>()
+                    });
+                    let mut scratch = Vec::with_capacity(n);
+                    b.set_bytes(bytes);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        scratch.clear();
+                        scratch.extend_from_slice(black_box(vs));
+                        black_box(math::quantile(0.95, &mut scratch));
+                    }
+                },
+            )
             // No slice-at-a-time welford reduction exists; the `stddev` and
             // `stdvar` aggregations fold the accumulator a sample at a time, so
             // the bench folds it too.
