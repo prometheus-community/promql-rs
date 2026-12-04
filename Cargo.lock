@@ -3046,6 +3046,7 @@ version = "0.1.0"
 dependencies = [
  "libtest-mimic",
  "promql-engine",
+ "promql-histogram",
  "promql-parser",
  "regex",
  "serde",
@@ -3065,6 +3066,7 @@ dependencies = [
  "insta",
  "jemalloc_pprof",
  "promql-common",
+ "promql-histogram",
  "promql-parser",
  "regex",
  "serde",
@@ -3072,6 +3074,14 @@ dependencies = [
  "thiserror",
  "tikv-jemallocator",
  "tokio",
+]
+
+[[package]]
+name = "promql-histogram"
+version = "0.1.0"
+dependencies = [
+ "benchfmt",
+ "thiserror",
 ]
 
 [[package]]
@@ -3084,6 +3094,7 @@ dependencies = [
  "lrlex",
  "lrpar",
  "promql-common",
+ "promql-histogram",
  "serde",
  "serde_json",
  "thiserror",
