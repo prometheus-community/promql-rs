@@ -117,15 +117,9 @@ pub fn quantile(q: f64, histogram: &FloatHistogram) -> QuantileResult {
 
     let mut nan_skew = false;
     if histogram.sum.is_nan() {
-        // Upstream reuses its `bucket` variable as this loop's variable, so
-        // once a NaN sum sends it round the rest of the histogram, the
-        // interpolation below runs on the last bucket rather than the one
-        // the rank landed in -- and on the raw bucket, without the zero-
-        // bucket adjustment made above. That reads like an upstream slip:
-        // `HistogramFraction`'s matching loop binds a fresh `b`. It is the
-        // pinned behavior, though, so Go wins and we reassign too.
+        // HistogramQuantile counts the remaining observations for the NaN
+        // warning, but interpolates in the bucket containing the rank.
         for remaining in buckets {
-            bucket = remaining;
             count += remaining.count;
         }
         nan_skew = count < histogram.count;
