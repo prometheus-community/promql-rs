@@ -3,7 +3,7 @@
 use super::*;
 use crate::buffer::Kernel;
 use crate::error::EngineError;
-use crate::params::Params;
+use crate::params::{Params, Reach};
 use crate::range::{Func, RangeOp};
 use datafusion::arrow::array::{Array, AsArray, StringViewArray, StringViewBuilder};
 use datafusion::arrow::buffer::Buffer;
@@ -17,6 +17,7 @@ fn grid() -> Params {
         window_ms: 100,
         offset_ms: 0,
         at_ms: None,
+        reach: Reach::NONE,
     }
 }
 

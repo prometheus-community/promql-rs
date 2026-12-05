@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/extended_vectors.rs
+expression: "rate(x[5m] anchored)"
+---
+Projection: labels{pod}
+  SeriesEval: rate(samples[5m] anchored, 600000..1200000 step 30s) per series per block
+    TableScan: x
