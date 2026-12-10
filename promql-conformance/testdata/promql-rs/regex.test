@@ -21,3 +21,17 @@ eval instant at 0 regex_nl{v=~"a.*"}
 
 eval instant at 0 regex_nl{v!~".*b"}
   regex_nl{v="c"} 3
+
+# In Go, \d matches the ASCII digits 0 to 9 only (regexp/syntax/perl_groups.go).
+# In Rust regex syntax, \d matches any Unicode digit, such as U+0661
+# ARABIC-INDIC DIGIT ONE. Both evals fail on promql-rs.
+clear
+load 1m
+  regex_digit{v="1"} 1
+  regex_digit{v="١"} 2
+
+eval instant at 0 regex_digit{v=~"\\d"}
+  regex_digit{v="1"} 1
+
+eval instant at 0 regex_digit{v!~"\\d"}
+  regex_digit{v="١"} 2

@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 4 of 4 evals pass (100.0%).**
+**Core: 4 of 7 evals pass (57.1%).**
 
 - Native histograms: 0 of 0 pass.
 - Subqueries: 0 of 0 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 0 of 0
   - `promql-binop-fill-modifiers`: 0 of 0
 
-All but the flag-gated: **4 of 4 evals pass** (100.0%).
+All but the flag-gated: **4 of 7 evals pass** (57.1%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
-| total | 4 |
+| total | 7 |
 | passing | 4 |
-| not passing | 0 |
+| not passing | 3 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -37,20 +37,33 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 | failing evals | reason |
 |---:|---|
 | 0 | missing features |
-| 0 | unattributed |
-| 0 | **total** |
+| 3 | unattributed |
+| 3 | **total** |
 
 ## Missing features
 
 | evals blocked | feature |
 |---:|---|
 
+## Unattributed failures
+
+Core evals the engine does not name a missing feature for: wrong results, panics, errors nobody has classified. Ids are spelled as in `SUPPORTED.toml`.
+
+### regex (2)
+
+- `regex_digit{v=~"\\d"} @ 0`
+- `regex_digit{v!~"\\d"} @ 0`
+
+### regex_refused (1)
+
+- `regex_bad{v=~"(?x)a"} @ 0`
+
 ## By file
 
 | file | evals | native histograms | subquery | flag-gated | passing | passing core | |
 |---|---:|---:|---:|---:|---:|---:|---|
-| regex | 3 | 0 | 0 | 0 | 3 (100%) | 3 of 3 (100%) | core green |
-| regex_refused | 1 | 0 | 0 | 0 | 1 (100%) | 1 of 1 (100%) | core green |
+| regex | 5 | 0 | 0 | 0 | 3 (60%) | 3 of 5 (60%) |  |
+| regex_refused | 2 | 0 | 0 | 0 | 1 (50%) | 1 of 2 (50%) |  |
 
 ---
 
