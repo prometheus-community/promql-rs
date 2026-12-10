@@ -81,6 +81,22 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 The [conformance requirement](../AGENTS.md) requires both generated files in
 the same change as the code that changes the results.
 
+## Cases written for promql-rs
+
+[`testdata/promql-rs/`](testdata/promql-rs/) holds `.test` files written for
+promql-rs, for behavior the vendored corpus does not reach. The expected values
+are Prometheus results at the
+[vendored revision](testdata/prometheus/UPSTREAM.md). The suite runs them with
+the same rules and their own `SUPPORTED.toml` and `UNSUPPORTED.md`, so the
+vendored corpus's pass count stays the same. Each trial name holds its corpus
+directory, `prometheus/` or `promql-rs/`, before the file name.
+
+A case that fails on promql-rs stays out of `SUPPORTED.toml`, as a failing
+vendored eval does. `UNSUPPORTED.md` counts it, and a fix that makes it pass
+turns CI red until a re-bless declares it. Go promqltest loads these files,
+except a file whose queries Prometheus refuses to parse, such as
+`regex_refused.test`.
+
 ## Comparison limits
 
 The [test documentation](tests/promqltest.rs) records the checks the suite

@@ -80,7 +80,7 @@ jobs:
       - name: Check the promqltest allowlist is current
         run: |
           PROMQL_PROMQLTEST_BLESS=1 mise run test -p promql-conformance --test promqltest
-          git diff --exit-code -- promql-conformance/testdata/prometheus/
+          git diff --exit-code -- promql-conformance/testdata/
 
       - name: Report promqltest progress
         run: |
