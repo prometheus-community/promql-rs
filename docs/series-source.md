@@ -50,7 +50,10 @@ physical plan an ordinary DataFusion table scan.
 The matchers arrive as parsed, including `__name__` synthesized from a bare
 metric name. An absent label compares as `""`, and regexes are anchored to the
 whole value: `k!="v"` and `k=~".*"` match a series without `k`, while `k=~".+"`
-does not. `matcher.rs` is the reference implementation.
+does not. A `.` also matches a newline, as Prometheus's `DotNL` parse flag
+makes it: `k=~"a.b"` matches the value `"a\nb"`. A store that translates a
+regex into its own predicate must turn on the dot-all mode of its own regex
+engine, for example `(?s)`. `matcher.rs` is the reference implementation.
 
 The inclusive millisecond range is binding and already accounts for the window,
 `offset` and `@`: from the first step's window end, `t − offset` or
