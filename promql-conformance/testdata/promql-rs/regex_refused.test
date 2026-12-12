@@ -1,0 +1,18 @@
+# Regex label matchers that Prometheus refuses. These cases are written for
+# promql-rs, with Prometheus at the commit in ../prometheus/UPSTREAM.md as the
+# reference. Prometheus refuses a bad regex when it parses the query
+# (promql/parser/parse.go:1010-1012), so Go promqltest refuses to load this
+# file (promql/promqltest/test.go:660-670). promql-rs refuses a bad regex when
+# the query selects series. In the promql-rs harness, expect fail accepts
+# both.
+load 1m
+  regex_bad{v="a"} 1
+
+# Go: error parsing regexp: unexpected ): `a)|(b`
+eval instant at 0 regex_bad{v=~"a)|(b"}
+  expect fail
+
+# Go: error parsing regexp: invalid or unsupported Perl syntax: `(?x`
+# Rust regex syntax accepts the x flag, so this eval fails on promql-rs.
+eval instant at 0 regex_bad{v=~"(?x)a"}
+  expect fail

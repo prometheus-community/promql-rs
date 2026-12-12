@@ -1,0 +1,37 @@
+# Regex label matchers, where the regex syntax of promql-rs and Go Prometheus
+# can disagree. These cases are written for promql-rs. The expected values are
+# what Prometheus returns at the commit in ../prometheus/UPSTREAM.md, and Go
+# promqltest loads this file. A case that fails stays out of SUPPORTED.toml
+# until a fix makes it pass.
+
+# Prometheus parses a matcher regex with syntax.DotNL, so . matches a newline
+# (model/labels/regexp.go:69). Each eval below has a different answer when .
+# does not match a newline.
+load 1m
+  regex_nl{v="a\nb"} 1
+  regex_nl{v="ab"} 2
+  regex_nl{v="c"} 3
+
+eval instant at 0 regex_nl{v=~"a.b"}
+  regex_nl{v="a\nb"} 1
+
+eval instant at 0 regex_nl{v=~"a.*"}
+  regex_nl{v="a\nb"} 1
+  regex_nl{v="ab"} 2
+
+eval instant at 0 regex_nl{v!~".*b"}
+  regex_nl{v="c"} 3
+
+# In Go, \d matches the ASCII digits 0 to 9 only (regexp/syntax/perl_groups.go).
+# In Rust regex syntax, \d matches any Unicode digit, such as U+0661
+# ARABIC-INDIC DIGIT ONE. Both evals fail on promql-rs.
+clear
+load 1m
+  regex_digit{v="1"} 1
+  regex_digit{v="١"} 2
+
+eval instant at 0 regex_digit{v=~"\\d"}
+  regex_digit{v="1"} 1
+
+eval instant at 0 regex_digit{v!~"\\d"}
+  regex_digit{v="١"} 2

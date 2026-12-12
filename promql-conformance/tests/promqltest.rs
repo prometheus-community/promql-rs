@@ -7,9 +7,10 @@
 //!
 //! # What green means
 //!
-//! Everything named in `testdata/prometheus/SUPPORTED.toml` still
-//! passes. That file is the list of what this engine is expected to do
-//! *right now*, and nothing on it may ever stop working.
+//! Everything named in `testdata/prometheus/SUPPORTED.toml` and
+//! `testdata/promql-rs/SUPPORTED.toml` still passes. Those files are the
+//! list of what this engine is expected to do *right now*, and nothing on
+//! them may ever stop working.
 //!
 //! It is an allowlist, so the rest of the corpus runs without gating
 //! anything. Three things turn CI red: a listed eval stops passing, an
@@ -36,6 +37,15 @@
 //! `PROMQL_PROMQLTEST_BLESS=1` rewrites `SUPPORTED.toml` and
 //! `UNSUPPORTED.md` from what actually passes.
 //!
+//! # Cases written for promql-rs
+//!
+//! `testdata/promql-rs/` holds `.test` files written here, for behaviour
+//! the vendored corpus does not reach, such as where Rust and Go regex
+//! syntax disagree. They run under the same rules against their own
+//! `SUPPORTED.toml`, so the vendored corpus's pass count stays its own.
+//! Each trial name holds its corpus directory, `prometheus/` or
+//! `promql-rs/`, before the file name.
+//!
 //! # What is not asserted
 //!
 //! `expect warn` / `info` / `no_warn` / `no_info` — 628 evals — need an
@@ -44,93 +54,108 @@
 //! visible rather than silently passing.
 
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use libtest_mimic::{Arguments, Failed, Trial};
+use promql_conformance::prometheus::script::{CORPUS_SUBDIR, PROMQL_RS_SUBDIR};
 use promql_conformance::prometheus::supported::{self, Supported};
 use promql_conformance::prometheus::{
     inventory_markdown, load_corpus, run_script, scoreboard, Outcome, Verdict,
 };
 use promql_conformance::DataFusionEngine;
 
+/// Each corpus: its directory in this crate, and the prefix of its trial
+/// names.
+const CORPORA: [(&str, &str); 2] = [
+    (CORPUS_SUBDIR, "prometheus/"),
+    (PROMQL_RS_SUBDIR, "promql-rs/"),
+];
+
 fn main() -> ExitCode {
     let args = Arguments::from_args();
+    let blessing = supported::bless_requested();
+    let mut trials = Vec::new();
 
-    let corpus = match load_corpus() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("cannot load the promqltest corpus: {e}");
-            return ExitCode::FAILURE;
+    for (name, prefix) in CORPORA {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        let corpus = match load_corpus(&dir) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cannot load the promqltest corpus {name}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let outcomes: Vec<Outcome> = corpus
+            .iter()
+            .flat_map(|script| run_script(engine(), script))
+            .collect();
+
+        // Read it even when blessing: the "all" batches in it are human
+        // choices that a bless has to preserve rather than overwrite.
+        let declared = match Supported::load(&supported::path(&dir)) {
+            Ok(s) => s,
+            // A bless can create the file, but must not paper over a
+            // corrupt one: losing the "all" batches in it would silently
+            // weaken the gate.
+            Err(supported::Error::Read { source, .. })
+                if blessing && source.kind() == ErrorKind::NotFound =>
+            {
+                eprintln!("no {name}/{} yet — creating it", supported::FILE_NAME);
+                Supported::default()
+            }
+            Err(e) => {
+                eprintln!("cannot read the supported list: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        eprint!("\n{name}:{}", scoreboard(&outcomes, &declared));
+        annotations_note(&outcomes);
+
+        if blessing {
+            if let Err(e) = bless(&dir, &outcomes, &declared) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        } else if all_requested() {
+            trials.extend(every_eval(prefix, &outcomes));
+        } else {
+            trials.extend(gated(prefix, &declared, &outcomes));
         }
-    };
-
-    let outcomes: Vec<Outcome> = corpus
-        .iter()
-        .flat_map(|script| run_script(engine(), script))
-        .collect();
-
-    // Read it even when blessing: the "all" batches in it are human
-    // choices that a bless has to preserve rather than overwrite.
-    let declared = match Supported::load(&supported::path()) {
-        Ok(s) => s,
-        // A bless can create the file, but must not paper over a
-        // corrupt one: losing the "all" batches in it would silently
-        // weaken the gate.
-        Err(supported::Error::Read { source, .. })
-            if supported::bless_requested() && source.kind() == ErrorKind::NotFound =>
-        {
-            eprintln!("no {} yet — creating it", supported::FILE_NAME);
-            Supported::default()
-        }
-        Err(e) => {
-            eprintln!("cannot read the supported list: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprint!("{}", scoreboard(&outcomes, &declared));
-    annotations_note(&outcomes);
-
-    if supported::bless_requested() {
-        return bless(&outcomes, &declared);
     }
 
-    let trials = if all_requested() {
-        every_eval(&outcomes)
-    } else {
-        gated(&declared, &outcomes)
-    };
-
+    if blessing {
+        return ExitCode::SUCCESS;
+    }
     libtest_mimic::run(&args, trials).exit_code()
 }
 
-/// Rewrite both generated files from this run.
-fn bless(outcomes: &[Outcome], previous: &Supported) -> ExitCode {
+/// Rewrite both generated files in `dir` from this run.
+fn bless(dir: &Path, outcomes: &[Outcome], previous: &Supported) -> Result<(), String> {
     let (next, downgrades) = Supported::from_outcomes(outcomes, previous);
 
     for warning in &downgrades {
         eprintln!("  warning: {warning}");
     }
 
-    if let Err(e) = next.save(&supported::path()) {
-        eprintln!("cannot write the supported list: {e}");
-        return ExitCode::FAILURE;
-    }
+    let list = supported::path(dir);
+    next.save(&list)
+        .map_err(|e| format!("cannot write the supported list: {e}"))?;
 
-    let inventory = supported::path().with_file_name("UNSUPPORTED.md");
-    if let Err(e) = std::fs::write(&inventory, inventory_markdown(outcomes)) {
-        eprintln!("cannot write {}: {e}", inventory.display());
-        return ExitCode::FAILURE;
-    }
+    let inventory = dir.join("UNSUPPORTED.md");
+    std::fs::write(&inventory, inventory_markdown(outcomes))
+        .map_err(|e| format!("cannot write {}: {e}", inventory.display()))?;
 
     eprintln!(
         "\nwrote {} declared case(s) to {}\nwrote {}",
         next.len(),
-        supported::path().display(),
+        list.display(),
         inventory.display(),
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// One trial per declared eval, plus one per violation.
@@ -138,25 +163,25 @@ fn bless(outcomes: &[Outcome], previous: &Supported) -> ExitCode {
 /// Undeclared evals get no trial. Registering several hundred
 /// permanently-red ones would bury the few that mean something, and they
 /// are already accounted for in the scoreboard above.
-fn gated(declared: &Supported, outcomes: &[Outcome]) -> Vec<Trial> {
+fn gated(prefix: &str, declared: &Supported, outcomes: &[Outcome]) -> Vec<Trial> {
     let violations = supported::check(declared, outcomes);
 
     // A violation and a passing trial can collide on one eval — an
     // unlisted case that passes is both. The violation is the one to
     // report, and two trials cannot share a name.
     let flagged: std::collections::BTreeSet<String> =
-        violations.iter().map(|v| v.trial_name()).collect();
+        violations.iter().map(|v| v.trial_name(prefix)).collect();
 
     let mut trials: Vec<Trial> = outcomes
         .iter()
         .filter(|o| o.verdict.is_pass() && declared.covers(&o.file, &o.id))
-        .map(|o| format!("{}/{}", o.file, o.id))
+        .map(|o| format!("{prefix}{}/{}", o.file, o.id))
         .filter(|name| !flagged.contains(&format!("SUPPORTED {name}")))
         .map(|name| Trial::test(name, || Ok(())))
         .collect();
 
     trials.extend(violations.into_iter().map(|v| {
-        let name = v.trial_name();
+        let name = v.trial_name(prefix);
         Trial::test(name, move || Err(Failed::from(v.to_string())))
     }));
 
@@ -165,13 +190,13 @@ fn gated(declared: &Supported, outcomes: &[Outcome]) -> Vec<Trial> {
 
 /// Every eval on its own, allowlist ignored: the view for working on the
 /// engine rather than for guarding it.
-fn every_eval(outcomes: &[Outcome]) -> Vec<Trial> {
+fn every_eval(prefix: &str, outcomes: &[Outcome]) -> Vec<Trial> {
     outcomes
         .iter()
         .filter(|o| !matches!(o.verdict, Verdict::Skipped(_) | Verdict::Gated { .. }))
         .map(|o| {
-            let name = format!("{}/{}", o.file, o.id);
-            let at = format!("{}.test:{}", o.file, o.line);
+            let name = format!("{prefix}{}/{}", o.file, o.id);
+            let at = format!("{prefix}{}.test:{}", o.file, o.line);
             let query = o.query.clone();
             let verdict = o.verdict.clone();
             Trial::test(name, move || match verdict {
