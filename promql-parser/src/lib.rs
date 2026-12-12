@@ -90,3 +90,4 @@ pub use crate::options::{FeatureFlag, ParserOptions, FEATURE_FLAGS};
 pub use crate::parser::{
     parse_expr, parse_metric, parse_metric_selector, parse_series_desc, Parser,
 };
+pub use crate::printer::Printer;

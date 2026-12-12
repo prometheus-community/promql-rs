@@ -475,6 +475,113 @@ fn utf8_names_print_bare() {
     }
 }
 
+fn quoted(input: &str) -> String {
+    parser()
+        .parse_expr(input)
+        .unwrap_or_else(|e| panic!("{input}: {e}"))
+        .printer()
+        .quoted_names()
+        .to_string()
+}
+
+/// The quoting cases of `TestExprString` and all of
+/// `TestBinaryExprUTF8Labels`, verbatim: upstream runs both with
+/// `EnableUnquotedUTF8Names` off, which `quoted_names` prints.
+#[test]
+fn quoted_names_print_as_upstream_prints_them_by_default() {
+    for (input, out) in [
+        (
+            r#"sum by("foo.bar") (task:errors:rate10s{job="s"})"#,
+            r#"sum by ("foo.bar") (task:errors:rate10s{job="s"})"#,
+        ),
+        (
+            r#"sum without("foo.bar") (task:errors:rate10s{job="s"})"#,
+            r#"sum without ("foo.bar") (task:errors:rate10s{job="s"})"#,
+        ),
+        (r#"{__name__="a"}"#, r#"{__name__="a"}"#),
+        (r#"{__name__="",a="x"}"#, r#"{__name__="",a="x"}"#),
+        (r#"{"a.b"="c"}"#, r#"{"a.b"="c"}"#),
+        (r#"{"0"="1"}"#, r#"{"0"="1"}"#),
+        (r#"{"_0"="1"}"#, r#"{_0="1"}"#),
+        (r#"{""="0"}"#, r#"{""="0"}"#),
+        (r#"sum by("üüü") (foo)"#, r#"sum by ("üüü") (foo)"#),
+        (
+            r#"sum without("äää") (foo)"#,
+            r#"sum without ("äää") (foo)"#,
+        ),
+        (
+            r#"count by("ööö", job) (foo)"#,
+            r#"count by ("ööö", job) (foo)"#,
+        ),
+        (r#"foo / on("äää") bar"#, r#"foo / on ("äää") bar"#),
+        (
+            r#"foo / ignoring("üüü") bar"#,
+            r#"foo / ignoring ("üüü") bar"#,
+        ),
+        (
+            r#"foo / on("äää") group_left("ööö") bar"#,
+            r#"foo / on ("äää") group_left ("ööö") bar"#,
+        ),
+        (
+            r#"foo / on("äää") group_right("ööö") bar"#,
+            r#"foo / on ("äää") group_right ("ööö") bar"#,
+        ),
+        (
+            r#"foo / on(legacy, "üüü") bar"#,
+            r#"foo / on (legacy, "üüü") bar"#,
+        ),
+        (
+            "foo / on(job, instance) bar",
+            "foo / on (job, instance) bar",
+        ),
+    ] {
+        assert_eq!(quoted(input), out, "{input}");
+    }
+}
+
+/// A bare UTF-8 name moves into the braces, and the style reaches names
+/// nested in every node that holds an expression. A node that printed its
+/// operand without the style would leave one of these names bare.
+#[test]
+fn quoted_names_reach_every_nested_name() {
+    for (input, out) in [
+        (
+            r#"http.requests{service.name="api"}"#,
+            r#"{"service.name"="api",__name__="http.requests"}"#,
+        ),
+        ("温度", r#"{__name__="温度"}"#),
+        ("foo:bar", "foo:bar"),
+        (
+            "sum by (a.b) (rate(x.y[5m] offset 1m))",
+            r#"sum by ("a.b") (rate({__name__="x.y"}[5m] offset 1m))"#,
+        ),
+        (
+            "max_over_time((-a.b)[1h:1m] @ 10)",
+            r#"max_over_time((-{__name__="a.b"})[1h:1m] @ 10.000)"#,
+        ),
+        (
+            "topk(scalar(k.v), x.y) ^ 2",
+            r#"topk(scalar({__name__="k.v"}), {__name__="x.y"}) ^ 2"#,
+        ),
+        (
+            "a.b + on (c.d) group_left (e.f) g.h",
+            r#"{__name__="a.b"} + on ("c.d") group_left ("e.f") {__name__="g.h"}"#,
+        ),
+    ] {
+        assert_eq!(quoted(input), out, "{input}");
+        assert_eq!(quoted(out), out, "{input}: {out} reads back");
+    }
+}
+
+/// Upstream's legacy metric name rule admits a leading `:`, which Go's lexer
+/// reads bare and this one does not; quoted output follows Go.
+#[test]
+fn quoted_names_keep_a_leading_colon_bare_as_go_does() {
+    let vs = Expr::VectorSelector(selector(":foo", vec![matcher("a", "x")]));
+    assert_eq!(vs.printer().quoted_names().to_string(), r#":foo{a="x"}"#);
+    assert_eq!(vs.to_string(), r#"{__name__=":foo",a="x"}"#);
+}
+
 /// A rewrite can set a name the lexer would not read bare; upstream would
 /// print it bare and unparsable.
 #[test]
@@ -503,9 +610,11 @@ struct Case {
     fail: bool,
 }
 
-/// A query that parses prints one that parses again and prints the same. A
-/// printer that drops a modifier or a parenthesis, or emits something the
-/// grammar rejects, breaks one of the two. Returns whether `input` parsed.
+/// A query that parses prints one that parses again and prints the same,
+/// with names bare and quoted. A printer that drops a modifier or a
+/// parenthesis, or emits something the grammar rejects, breaks one of the
+/// two. Quoted output need not read back as the bare query: `x.y` quotes as
+/// `{__name__="x.y"}`, a selector with no name. Returns whether `input` parsed.
 fn round_trips(parser: &Parser, input: &str) -> bool {
     let Ok(expr) = parser.parse_expr(input) else {
         return false;
@@ -515,6 +624,12 @@ fn round_trips(parser: &Parser, input: &str) -> bool {
         .parse_expr(&once)
         .unwrap_or_else(|e| panic!("{input:?} printed {once:?}: {e}"));
     assert_eq!(again.to_string(), once, "{input:?}");
+    let quoted = expr.printer().quoted_names().to_string();
+    let read_back = parser
+        .parse_expr(&quoted)
+        .unwrap_or_else(|e| panic!("{input:?} printed quoted {quoted:?}: {e}"));
+    let requoted = read_back.printer().quoted_names().to_string();
+    assert_eq!(requoted, quoted, "{input:?}");
     true
 }
 

@@ -81,7 +81,7 @@ impl fmt::Display for LabelMatcher {
 }
 
 /// Port of `Matcher.shouldQuoteName`: a bare name is `[A-Za-z_][A-Za-z0-9_]*`.
-fn should_quote_name(name: &str) -> bool {
+pub(crate) fn should_quote_name(name: &str) -> bool {
     let mut chars = name.char_indices();
     match chars.next() {
         Some((_, c)) if c == '_' || c.is_ascii_alphabetic() => {}

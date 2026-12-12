@@ -13,6 +13,11 @@
 //! changes printing; this parser, like upstream's since prometheus#19683, reads
 //! such names bare whatever the options say. Prometheus releases before that
 //! change cannot parse the output.
+//!
+//! [`Expr::printer`] with [`Printer::quoted_names`] prints names as upstream's
+//! `String()` does with the option off, its default: `foo{"service.name"="api"}`
+//! and `{__name__="http.server.requests"}`. That output pastes into any
+//! Prometheus, such as a Go query from a log line or a trace.
 
 use std::fmt::{self, Write};
 use std::sync::LazyLock;
@@ -20,28 +25,97 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::ast::{
-    go_quote, AggregateExpr, AtModifier, BinaryExpr, Call, DurationExpr, Expr, MatchOp,
-    MatrixSelector, NumberLiteral, ParenExpr, StringLiteral, SubqueryExpr, UnaryExpr,
+    go_quote, should_quote_name, AggregateExpr, AtModifier, BinaryExpr, Call, DurationExpr, Expr,
+    MatchOp, MatrixSelector, NumberLiteral, ParenExpr, StringLiteral, SubqueryExpr, UnaryExpr,
     VectorMatchCardinality, VectorSelector,
 };
 use crate::token::ItemType;
 use promql_common::model::{secs_to_millis, Duration};
 
-impl fmt::Display for Expr {
+/// Prints an [`Expr`] with options; its `Display` is the output. Without
+/// options it prints what the `Expr`'s own `Display` prints.
+#[derive(Clone, Copy, Debug)]
+pub struct Printer<'a> {
+    expr: &'a Expr,
+    names: Names,
+}
+
+impl Expr {
+    /// A [`Printer`] for this expression, to print it with options.
+    pub fn printer(&self) -> Printer<'_> {
+        Printer {
+            expr: self,
+            names: Names::Bare,
+        }
+    }
+}
+
+impl Printer<'_> {
+    /// Quote every name the legacy name rules reject, as upstream prints with
+    /// `EnableUnquotedUTF8Names` off: `sum by ("service.name") (foo)`.
+    pub fn quoted_names(mut self) -> Self {
+        self.names = Names::Quoted;
+        self
+    }
+}
+
+impl fmt::Display for Printer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Expr::Aggregate(e) => e.fmt(f),
-            Expr::Binary(e) => e.fmt(f),
-            Expr::Call(e) => e.fmt(f),
-            Expr::MatrixSelector(e) => e.fmt(f),
+        P(self.expr, self.names).fmt(f)
+    }
+}
+
+/// Upstream's `unquotedUTF8Names` field: `Bare` is it on, `Quoted` off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Names {
+    Bare,
+    Quoted,
+}
+
+/// A node printed with a name style. Every node holding names or child
+/// expressions prints through this, so the style reaches the whole tree; the
+/// nodes' own `Display` impls print with [`Names::Bare`].
+struct P<'a, T>(&'a T, Names);
+
+macro_rules! display_bare {
+    ($($t:ty),*) => {$(
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                P(self, Names::Bare).fmt(f)
+            }
+        }
+    )*};
+}
+
+display_bare!(
+    Expr,
+    AggregateExpr,
+    BinaryExpr,
+    Call,
+    MatrixSelector,
+    ParenExpr,
+    SubqueryExpr,
+    UnaryExpr,
+    VectorSelector
+);
+
+impl fmt::Display for P<'_, Expr> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.1;
+        match self.0 {
+            Expr::Aggregate(e) => P(e, n).fmt(f),
+            Expr::Binary(e) => P(e, n).fmt(f),
+            Expr::Call(e) => P(e, n).fmt(f),
+            Expr::MatrixSelector(e) => P(e, n).fmt(f),
             Expr::NumberLiteral(e) => e.fmt(f),
-            Expr::Paren(e) => e.fmt(f),
+            Expr::Paren(e) => P(e, n).fmt(f),
             Expr::StringLiteral(e) => e.fmt(f),
-            Expr::Subquery(e) => e.fmt(f),
-            Expr::Unary(e) => e.fmt(f),
-            Expr::VectorSelector(e) => e.fmt(f),
+            Expr::Subquery(e) => P(e, n).fmt(f),
+            Expr::Unary(e) => P(e, n).fmt(f),
+            Expr::VectorSelector(e) => P(e, n).fmt(f),
             // `StepInvariantExpr.String()` in `ast.go`.
-            Expr::StepInvariant(e) => e.fmt(f),
+            Expr::StepInvariant(e) => P(&**e, n).fmt(f),
+            // A duration expression holds numbers and durations, no names.
             Expr::Duration(e) => e.fmt(f),
         }
     }
@@ -50,27 +124,24 @@ impl fmt::Display for Expr {
 /// `AggregateExpr.String()` and `writeAggOpStr`. `without ()` survives
 /// printing because it is not the same query as no grouping; an empty `by ()`
 /// is, and drops.
-impl fmt::Display for AggregateExpr {
+impl fmt::Display for P<'_, AggregateExpr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.op)?;
-        if self.without {
+        let (e, n) = (self.0, self.1);
+        write!(f, "{}", e.op)?;
+        if e.without {
             f.write_str(" without (")?;
-            write_labels(f, &self.grouping)?;
+            write_labels(f, &e.grouping, n)?;
             f.write_str(") ")?;
-        } else if !self.grouping.is_empty() {
+        } else if !e.grouping.is_empty() {
             f.write_str(" by (")?;
-            write_labels(f, &self.grouping)?;
+            write_labels(f, &e.grouping, n)?;
             f.write_str(") ")?;
         }
         f.write_char('(')?;
-        if let Some(param) = self
-            .param
-            .as_ref()
-            .filter(|_| is_aggregator_with_param(self.op))
-        {
-            write!(f, "{param}, ")?;
+        if let Some(param) = e.param.as_ref().filter(|_| is_aggregator_with_param(e.op)) {
+            write!(f, "{}, ", P(&**param, n))?;
         }
-        write!(f, "{})", self.expr)
+        write!(f, "{})", P(&*e.expr, n))
     }
 }
 
@@ -87,13 +158,13 @@ fn is_aggregator_with_param(op: ItemType) -> bool {
     )
 }
 
-/// `writeLabels` with `unquotedUTF8Names` on.
-fn write_labels(f: &mut fmt::Formatter<'_>, names: &[String]) -> fmt::Result {
+/// `writeLabels`.
+fn write_labels(f: &mut fmt::Formatter<'_>, names: &[String], n: Names) -> fmt::Result {
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
             f.write_str(", ")?;
         }
-        if label_name_requires_quoting(name) {
+        if label_name_requires_quoting(name, n) {
             f.write_str(&go_quote(name))?;
         } else {
             f.write_str(name)?;
@@ -103,21 +174,22 @@ fn write_labels(f: &mut fmt::Formatter<'_>, names: &[String]) -> fmt::Result {
 }
 
 /// `BinaryExpr.String()`.
-impl fmt::Display for BinaryExpr {
+impl fmt::Display for P<'_, BinaryExpr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (e, n) = (self.0, self.1);
         // `BinaryExpr.lhs`: `^` binds tighter than a unary sign, so a bare
         // `-x ^ 2` or `+Inf ^ 2` would parse back as the sign of the power.
-        if self.op == ItemType::Pow && prints_with_sign(&self.lhs) {
-            write!(f, "({})", self.lhs)?;
+        if e.op == ItemType::Pow && prints_with_sign(&e.lhs) {
+            write!(f, "({})", P(&*e.lhs, n))?;
         } else {
-            write!(f, "{}", self.lhs)?;
+            write!(f, "{}", P(&*e.lhs, n))?;
         }
-        write!(f, " {}", self.op)?;
-        if self.return_bool {
+        write!(f, " {}", e.op)?;
+        if e.return_bool {
             f.write_str(" bool")?;
         }
-        self.write_matching(f)?;
-        write!(f, " {}", self.rhs)
+        e.write_matching(f, n)?;
+        write!(f, " {}", P(&*e.rhs, n))
     }
 }
 
@@ -125,7 +197,7 @@ impl BinaryExpr {
     /// `getMatchingStr`. An empty `ignoring ()` prints only when a `group_x`
     /// needs it, since the grammar admits no `group_x` without `on` or
     /// `ignoring`.
-    fn write_matching(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn write_matching(&self, f: &mut fmt::Formatter<'_>, n: Names) -> fmt::Result {
         let Some(vm) = &self.vector_matching else {
             return Ok(());
         };
@@ -135,7 +207,7 @@ impl BinaryExpr {
         );
         if !vm.matching_labels.is_empty() || vm.on || grouped {
             f.write_str(if vm.on { " on (" } else { " ignoring (" })?;
-            write_labels(f, &vm.matching_labels)?;
+            write_labels(f, &vm.matching_labels, n)?;
             f.write_char(')')?;
         }
         if grouped {
@@ -144,7 +216,7 @@ impl BinaryExpr {
             } else {
                 " group_right ("
             })?;
-            write_labels(f, &vm.include)?;
+            write_labels(f, &vm.include, n)?;
             f.write_char(')')?;
         }
         match (vm.fill_values.lhs, vm.fill_values.rhs) {
@@ -218,14 +290,14 @@ impl fmt::Display for DurationExpr {
 }
 
 /// `Call.String()`.
-impl fmt::Display for Call {
+impl fmt::Display for P<'_, Call> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}(", self.func.name)?;
-        for (i, arg) in self.args.iter().enumerate() {
+        write!(f, "{}(", self.0.func.name)?;
+        for (i, arg) in self.0.args.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{arg}")?;
+            write!(f, "{}", P(arg, self.1))?;
         }
         f.write_char(')')
     }
@@ -234,14 +306,15 @@ impl fmt::Display for Call {
 /// `MatrixSelector.String()`. The selector's `@`, offset and `anchored` or
 /// `smoothed` belong to the range, so they print after the brackets:
 /// `a[5m] offset 1m`, not `a offset 1m[5m]`.
-impl fmt::Display for MatrixSelector {
+impl fmt::Display for P<'_, MatrixSelector> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let range = Range(self.range_secs, self.range_expr.as_deref());
-        let Expr::VectorSelector(vs) = &*self.vector_selector else {
+        let (e, n) = (self.0, self.1);
+        let range = Range(e.range_secs, e.range_expr.as_deref());
+        let Expr::VectorSelector(vs) = &*e.vector_selector else {
             // Not from the parser: a hand-built operand has no modifiers to move.
-            return write!(f, "{}[{range}]", self.vector_selector);
+            return write!(f, "{}[{range}]", P(&*e.vector_selector, n));
         };
-        vs.write_selector(f)?;
+        vs.write_selector(f, n)?;
         write!(f, "[{range}]")?;
         vs.write_extended(f)?;
         write_at(f, vs.timestamp, vs.start_or_end)?;
@@ -254,22 +327,19 @@ impl fmt::Display for MatrixSelector {
 }
 
 /// `SubqueryExpr.String()` and `getSubqueryTimeSuffix`.
-impl fmt::Display for SubqueryExpr {
+impl fmt::Display for P<'_, SubqueryExpr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let range = Range(self.range_secs, self.range_expr.as_deref());
-        write!(f, "{}[{range}:", self.expr)?;
-        if let Some(step) = &self.step_expr {
+        let e = self.0;
+        let range = Range(e.range_secs, e.range_expr.as_deref());
+        write!(f, "{}[{range}:", P(&*e.expr, self.1))?;
+        if let Some(step) = &e.step_expr {
             write!(f, "{step}")?;
-        } else if self.step_secs != 0.0 {
-            write!(f, "{}", Secs(self.step_secs))?;
+        } else if e.step_secs != 0.0 {
+            write!(f, "{}", Secs(e.step_secs))?;
         }
         f.write_char(']')?;
-        write_at(f, self.timestamp, self.start_or_end)?;
-        write_offset(
-            f,
-            self.original_offset_secs,
-            self.original_offset_expr.as_deref(),
-        )
+        write_at(f, e.timestamp, e.start_or_end)?;
+        write_offset(f, e.original_offset_secs, e.original_offset_expr.as_deref())
     }
 }
 
@@ -284,9 +354,9 @@ impl fmt::Display for NumberLiteral {
 }
 
 /// `ParenExpr.String()`.
-impl fmt::Display for ParenExpr {
+impl fmt::Display for P<'_, ParenExpr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "({})", self.expr)
+        write!(f, "({})", P(&*self.0.expr, self.1))
     }
 }
 
@@ -298,22 +368,23 @@ impl fmt::Display for StringLiteral {
 }
 
 /// `UnaryExpr.String()`.
-impl fmt::Display for UnaryExpr {
+impl fmt::Display for P<'_, UnaryExpr> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}", self.op, self.expr)
+        write!(f, "{}{}", self.0.op, P(&*self.0.expr, self.1))
     }
 }
 
 /// `VectorSelector.String()`.
-impl fmt::Display for VectorSelector {
+impl fmt::Display for P<'_, VectorSelector> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_selector(f)?;
-        write_at(f, self.timestamp, self.start_or_end)?;
-        self.write_extended(f)?;
+        let vs = self.0;
+        vs.write_selector(f, self.1)?;
+        write_at(f, vs.timestamp, vs.start_or_end)?;
+        vs.write_extended(f)?;
         write_offset(
             f,
-            self.original_offset_secs,
-            self.original_offset_expr.as_deref(),
+            vs.original_offset_secs,
+            vs.original_offset_expr.as_deref(),
         )
     }
 }
@@ -327,7 +398,7 @@ impl VectorSelector {
     /// Upstream prints any name bare with `unquotedUTF8Names` on, since its
     /// parser only sets one it lexed. A rewrite can set any name, so one the
     /// lexer would not read bare moves into the braces as `__name__="…"`.
-    fn write_selector(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn write_selector(&self, f: &mut fmt::Formatter<'_>, n: Names) -> fmt::Result {
         let mut matchers: Vec<String> = self
             .label_matchers
             .iter()
@@ -338,7 +409,7 @@ impl VectorSelector {
                     && !m.value.is_empty())
             })
             .map(|m| {
-                if label_name_requires_quoting(&m.name) {
+                if label_name_requires_quoting(&m.name, n) {
                     m.to_string()
                 } else {
                     format!("{}{}{}", m.name, m.op, go_quote(&m.value))
@@ -346,7 +417,7 @@ impl VectorSelector {
             })
             .collect();
         let mut name = self.name.as_str();
-        if !name.is_empty() && !is_bare_metric_name(name) {
+        if !name.is_empty() && !is_bare_metric_name(name, n) {
             matchers.push(format!("__name__={}", go_quote(name)));
             name = "";
         }
@@ -377,15 +448,31 @@ static LABEL_NAME: LazyLock<Regex> =
 static METRIC_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[_\p{L}][_\p{L}0-9.:]*$").expect("valid regex"));
 
-/// `labelNameRequiresQuoting` with `unquotedUTF8Names` on.
-fn label_name_requires_quoting(name: &str) -> bool {
-    !LABEL_NAME.is_match(name)
+/// `labelNameRequiresQuoting`. Quoted, the bare names are the legacy ones,
+/// `model.LegacyValidation.IsValidLabelName`, the same rule as
+/// `Matcher.shouldQuoteName`.
+fn label_name_requires_quoting(name: &str, n: Names) -> bool {
+    match n {
+        Names::Bare => !LABEL_NAME.is_match(name),
+        Names::Quoted => should_quote_name(name),
+    }
 }
 
-/// The lexer reads no name with a leading `:` bare, legacy or not, so
-/// `:foo` prints as `{__name__=":foo"}`.
-fn is_bare_metric_name(name: &str) -> bool {
-    METRIC_NAME.is_match(name)
+/// Bare, the lexer reads no name with a leading `:`, legacy or not, so
+/// `:foo` prints as `{__name__=":foo"}`. Quoted follows upstream's
+/// `model.LegacyValidation.IsValidMetricName`, `[a-zA-Z_:][a-zA-Z0-9_:]*`,
+/// and prints `:foo` bare: Go's lexer reads it, this one does not.
+fn is_bare_metric_name(name: &str, n: Names) -> bool {
+    match n {
+        Names::Bare => METRIC_NAME.is_match(name),
+        Names::Quoted => {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|c| c == '_' || c == ':' || c.is_ascii_alphabetic())
+                && chars.all(|c| c == '_' || c == ':' || c.is_ascii_alphanumeric())
+        }
+    }
 }
 
 fn write_at(
