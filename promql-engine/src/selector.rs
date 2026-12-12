@@ -121,7 +121,7 @@ pub(crate) fn advance_selector(
 mod tests {
     use super::*;
     use crate::buffer::{BufferedSeriesIterator, Kernel};
-    use crate::params::Params;
+    use crate::params::{Params, Reach};
     use crate::series::{self, Block, SamplesBuilder};
     use datafusion::arrow::array::{Array, AsArray, ListArray};
 
@@ -172,6 +172,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -515,6 +516,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         };
         vec![
             base,

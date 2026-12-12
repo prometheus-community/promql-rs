@@ -112,6 +112,33 @@ impl Func {
 pub enum RangeOp {
     Func(Func),
     PredictLinear(u64),
+    /// `rate`, `increase`, `delta`, `changes` or `resets` over an anchored
+    /// or smoothed range selector, evaluated by [`crate::extended`]. The
+    /// planner builds no other pairing: upstream refuses it.
+    Bounded(Func, Boundary),
+    /// A smoothed instant selector: `smoothSeries`. A window fold rather
+    /// than a [`crate::buffer::Kernel::Selector`], because it reads a
+    /// lookback past the step and never sees a stale marker.
+    Smooth,
+    /// A bare anchored or smoothed range selector as an instant query's
+    /// result: `extendFloats`. Emits points under their own timestamps.
+    Extend(Boundary),
+}
+
+/// The modifier on an anchored or smoothed range selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+pub enum Boundary {
+    Anchored,
+    Smoothed,
+}
+
+impl Boundary {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Boundary::Anchored => "anchored",
+            Boundary::Smoothed => "smoothed",
+        }
+    }
 }
 
 impl RangeOp {
@@ -121,8 +148,9 @@ impl RangeOp {
 
     pub fn drops_metric_name(&self) -> bool {
         match self {
-            RangeOp::Func(func) => func.drops_metric_name(),
+            RangeOp::Func(func) | RangeOp::Bounded(func, _) => func.drops_metric_name(),
             RangeOp::PredictLinear(_) => true,
+            RangeOp::Smooth | RangeOp::Extend(_) => false,
         }
     }
 }
@@ -133,6 +161,9 @@ impl fmt::Debug for RangeOp {
         match self {
             RangeOp::Func(func) => write!(f, "{func:?}"),
             RangeOp::PredictLinear(bits) => write!(f, "PredictLinear({bits})"),
+            RangeOp::Bounded(func, boundary) => write!(f, "{func:?}({boundary:?})"),
+            RangeOp::Smooth => write!(f, "Smooth"),
+            RangeOp::Extend(boundary) => write!(f, "Extend({boundary:?})"),
         }
     }
 }
@@ -768,7 +799,7 @@ pub(crate) fn advance_predict_linear(
 mod tests {
     use super::*;
     use crate::buffer::{BufferedSeriesIterator, Kernel};
-    use crate::params::Params;
+    use crate::params::{Params, Reach};
     use crate::selector::{is_stale, STALE_NAN_BITS};
     use crate::series::{self, SamplesBuilder};
     use datafusion::arrow::array::AsArray;
@@ -813,6 +844,7 @@ mod tests {
             window_ms: 5 * M,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 
@@ -1237,6 +1269,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 45 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         for func in ALL {
             let name = func.as_str();
@@ -1295,6 +1328,7 @@ mod tests {
                 window_ms: (1 + next() % 8) as i64 * 30 * S,
                 offset_ms: (next() % 4) as i64 * 15 * S,
                 at_ms: None,
+                reach: Reach::NONE,
             };
             for func in ALL {
                 let name = func.as_str();
@@ -1380,6 +1414,7 @@ mod tests {
             window_ms: 2 * M,
             offset_ms: 45 * S,
             at_ms: None,
+            reach: Reach::NONE,
         };
         let params = [
             plain,

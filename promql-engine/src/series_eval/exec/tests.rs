@@ -1,4 +1,5 @@
 use super::*;
+use crate::params::Reach;
 use crate::{Engine, EngineError, RangeQuery, SelectHints, SeriesSource};
 use async_trait::async_trait;
 use datafusion::arrow::array::{
@@ -1762,6 +1763,7 @@ fn constructor_requires_a_supported_id_without_a_runtime_schema_audit() {
         window_ms: 300,
         offset_ms: 0,
         at_ms: None,
+        reach: Reach::NONE,
     };
     let kernel = Kernel::Selector(crate::selector::Pick::Value);
     let missing = Arc::new(Schema::new(schema.fields()[..4].to_vec()));

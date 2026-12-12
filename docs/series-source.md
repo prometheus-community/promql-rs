@@ -25,7 +25,7 @@ pub trait SeriesSource: Debug + Send + Sync {
 pub struct SelectHints {
     pub start_ms: i64,              // inclusive; binding, widened by the window
     pub end_ms: i64,                // inclusive; binding
-    pub window_ms: i64,             // lookback delta or [5m]; binding at every block
+    pub window_ms: i64,             // what a step reads: lookback or [5m], + anchored/smoothed reach; binding at every block
     pub step_ms: Option<i64>,       // advisory query grid
     pub range_ms: Option<i64>,      // advisory range-selector window
     pub func: Option<String>,      // nearest function or aggregation above
@@ -62,6 +62,14 @@ window end. This follows `getTimeRangesForSelector` in Prometheus
 `promql/engine.go` at 83962c35. `window_ms` tells the store how far back to reach
 at **every** block, without interpreting PromQL.
 
+The `anchored` and `smoothed` modifiers make a step read past its window:
+`anchored` one lookback before the window start, `smoothed` one lookback on
+both sides, and a smoothed instant selector one lookback past the step. The
+engine folds that into the same three numbers. The range widens on the sides
+read, `window_ms` grows to everything a step reads, and the step counts as
+ending where its reading ends, `t − offset + reach`. So a store needs no
+special case for these modifiers.
+
 The remaining hints are advisory and may be ignored without changing results:
 
 - `step_ms` and `range_ms` may help choose aligned/downsampled data or prune
@@ -85,7 +93,8 @@ do not overlap, and are contiguous over the selection's window-end domain,
 `[start_ms + window_ms, end_ms]`. The last exclusive `block_end` lies past
 `end_ms`. Every partition of a selection uses the same edges.
 
-A block answers only the steps whose window end, `t − offset` or `@ − offset`, lies in
+A block answers only the steps whose window end, `t − offset` or `@ − offset`
+(plus the forward reach of a `smoothed` step), lies in
 `[block_start, block_end)`. For each selected identity it contains all available
 samples in `[block_start − window_ms, block_end)` within the select's range.
 The series appears even if all its samples are before `block_start`: they may

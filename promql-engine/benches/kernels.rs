@@ -43,7 +43,8 @@ use promql_engine::range::Func;
 use promql_engine::selector::STALE_NAN_BITS;
 use promql_engine::series::{self, Block, Series};
 use promql_engine::{
-    CompiledMatcher, Engine, MemorySeriesSource, Params, RangeQuery, SelectHints, SeriesSource,
+    CompiledMatcher, Engine, MemorySeriesSource, Params, RangeQuery, Reach, SelectHints,
+    SeriesSource,
 };
 
 #[global_allocator]
@@ -109,6 +110,7 @@ fn selector_params(n: usize) -> Params {
         window_ms: FIVE_MINUTES_MS,
         offset_ms: 0,
         at_ms: None,
+        reach: Reach::NONE,
     }
 }
 
