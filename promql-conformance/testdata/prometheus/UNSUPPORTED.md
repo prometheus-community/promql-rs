@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 790 of 1056 evals pass (74.8%).**
+**Core: 814 of 1056 evals pass (77.1%).**
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 8 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
-All but the flag-gated: **792 of 2011 evals pass** (39.4%).
+All but the flag-gated: **816 of 2011 evals pass** (40.6%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 790 |
-| not passing | 266 |
+| passing | 814 |
+| not passing | 242 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -37,8 +37,8 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 | failing evals | reason |
 |---:|---|
 | 146 | missing features |
-| 120 | unattributed |
-| 266 | **total** |
+| 96 | unattributed |
+| 242 | **total** |
 
 ## Missing features
 
@@ -142,17 +142,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `3 bitxor status @ 0`
 - `status bitxor mask @ 0`
 
-### name_label_dropping (8)
-
-- `label_replace(rate({env="1"}[10m]), "my_name", "rate_$1", "__name__", "(.+)") @ 600000`
-- `label_replace(rate({env="1"}[10m]), "__name__", "rate_$1", "__name__", "(.+)") @ 600000`
-- `label_join(rate({env="1"}[10m]), "my_name", "_", "__name__") @ 600000`
-- `label_join(rate({env="1"}[10m]), "__name__", "_", "__name__", "env") @ 600000`
-- `sum by (__name__) (rate({env="1"}[10m])) @ 600000`
-- `label_replace(sum by (__name__) (rate(metric_total{env="2"}[5m])), "__name__", "$1", "__name__", "(.+)") @ 600000`
-- `sum by (__name__) (metric_total{env="1"} or rate(metric_total{env="2"}[5m])) @ 600000`
-- `sum by (__name__) (rate(metric_total{env="2"}[5m]) or metric_total{env="1"}) @ 600000`
-
 ### start_timestamps (14)
 
 - `increase(cumulative[5m]) @ 420000..900000/60000`
@@ -170,28 +159,12 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `rate(counter_total{type="overlap"}[3m]) @ 240000`
 - `rate(counter_total[3m]) @ 240000`
 
-### type_and_unit (21)
+### type_and_unit (5)
 
 - `SUM(http_requests_total) WITHOUT (instance, group) @ 3000000`
 - `absent(http_requests_total{__type__="counter", __unit__="request", job="nonexistent"}) @ 3000000`
-- `-http_requests_total{job="api-server",instance="0",group="production"} @ 3000000`
-- `http_requests_total{group="canary", instance="0", job="api-server"} / 0 @ 3000000`
-- `0 * http_requests_total{group="canary", instance="0", job="api-server"} % 0 @ 3000000`
-- `rate(http_requests_total[25m]) * 25 * 60 @ 3000000`
-- `(http_requests_total{group="canary"} + 1) and http_requests_total{instance="0"} @ 3000000`
-- `(http_requests_total{group="canary"} + 1) or http_requests_total{instance="1"} @ 3000000`
-- `http_requests_total{group="canary"} / ignoring(group) http_requests_total{group="production"} @ 3000000`
-- `http_requests_total{job="api-server", instance="0", group="production"} == bool 100 @ 3000000`
 - `SUM(http_requests_total) WITHOUT (instance, group) @ 3000000 #2`
-- `-http_requests_total{job="api-server",instance="0",group="production"} @ 3000000 #2`
-- `http_requests_total{group="canary", instance="0", job="api-server"} / 0 @ 3000000 #2`
-- `0 * http_requests_total{group="canary", instance="0", job="api-server"} % 0 @ 3000000 #2`
-- `rate(http_requests_total[25m]) * 25 * 60 @ 3000000 #2`
-- `(http_requests_total{group="canary"} + 1) and http_requests_total{instance="0"} @ 3000000 #2`
-- `(http_requests_total{group="canary"} + 1) or http_requests_total{instance="1"} @ 3000000 #2`
 - `http_requests_total{group="canary"} / ignoring(group) http_requests_total{group="production"} @ 3000000 #2`
-- `http_requests_total{job="api-server", instance="0", group="production"} == bool 100 @ 3000000 #2`
-- `kubelet_volume_stats_capacity_bytes - kubelet_volume_stats_available_bytes @ 0`
 - `(kubelet_volume_stats_capacity_bytes - kubelet_volume_stats_available_bytes) / kubelet_volume_stats_capacity_bytes * 100 @ 0`
 
 ## By file
@@ -211,10 +184,10 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | subquery | 41 | 2 | 37 | 0 | 2 (5%) | 2 of 2 (100%) | core green |
 | fill-modifier | 1 | 0 | 0 | 49 | 1 (100%) | 1 of 1 (100%) | core green |
 | functions | 399 | 107 | 8 | 142 | 270 (68%) | 270 of 284 (95%) |  |
+| name_label_dropping | 30 | 0 | 1 | 0 | 26 (87%) | 26 of 29 (90%) |  |
+| type_and_unit | 65 | 0 | 0 | 0 | 58 (89%) | 58 of 65 (89%) |  |
 | at_modifier | 77 | 0 | 31 | 1 | 38 (49%) | 38 of 46 (83%) |  |
 | aggregators | 165 | 35 | 0 | 2 | 93 (56%) | 93 of 130 (72%) |  |
-| type_and_unit | 65 | 0 | 0 | 0 | 42 (65%) | 42 of 65 (65%) |  |
-| name_label_dropping | 30 | 0 | 1 | 0 | 18 (60%) | 18 of 29 (62%) |  |
 | histograms | 176 | 87 | 0 | 19 | 8 (5%) | 8 of 89 (9%) |  |
 | bitwise | 87 | 18 | 0 | 0 | 0 (0%) | 0 of 69 (0%) |  |
 | start_timestamps | 24 | 8 | 2 | 16 | 0 (0%) | 0 of 14 (0%) |  |

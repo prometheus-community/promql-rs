@@ -5,7 +5,7 @@ expression: requests / on(job) fill(0) limit
 Projection: promql_unnested(__pairs__.labels), promql_unnested(__pairs__.samples), TimestampMillisecond(-9223372036854775808, None), TimestampMillisecond(9223372036854775807, None)
   Unnest: lists[] structs[__pairs__]
     Unnest: lists[__pairs__|depth=1] structs[]
-      Aggregate: groupBy=[[labels.job AS __group__job]], aggr=[[promql_binary(samples, __rhs, labels, Utf8("/"), Utf8("on(job) fill_left(0.0) fill_right(0.0)"), Int64(600000), Int64(1200000), Int64(30000)) AS __pairs__]]
+      Aggregate: groupBy=[[labels.job AS __group__job]], aggr=[[promql_binary(samples, __rhs, labels, Utf8("/"), Utf8("on(job) fill_left(0.0) fill_right(0.0)"), Int64(600000), Int64(1200000), Int64(30000), Boolean(true)) AS __pairs__]]
         Union
           Projection: binary_0.labels{__name__, job, pod, zone: Utf8("")} AS labels, binary_0.samples, Boolean(false) AS __rhs
             SubqueryAlias: binary_0

@@ -339,11 +339,13 @@ fn blocking_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         Engine::blocking_with_options(
-            EngineOptions::new().with_parser_options(
-                ParserOptions::new()
-                    .with_extended_range_selectors(true)
-                    .with_experimental_functions(true),
-            ),
+            EngineOptions::new()
+                .with_parser_options(
+                    ParserOptions::new()
+                        .with_extended_range_selectors(true)
+                        .with_experimental_functions(true),
+                )
+                .with_delayed_name_removal(true),
         )
         .unwrap()
     })
@@ -353,11 +355,13 @@ fn async_engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         Engine::with_options(
-            EngineOptions::new().with_parser_options(
-                ParserOptions::new()
-                    .with_extended_range_selectors(true)
-                    .with_experimental_functions(true),
-            ),
+            EngineOptions::new()
+                .with_parser_options(
+                    ParserOptions::new()
+                        .with_extended_range_selectors(true)
+                        .with_experimental_functions(true),
+                )
+                .with_delayed_name_removal(true),
         )
     })
 }

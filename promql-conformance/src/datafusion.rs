@@ -121,11 +121,14 @@ impl DataFusionEngine {
 }
 
 /// What the harness parses with: every gate on, as upstream's promqltest
-/// does (`TestParserOpts` in `promql/promqltest/test.go`). The corpus
+/// does (`TestParserOpts` in `promql/promqltest/test.go`). Delayed name
+/// removal is on too, as promqltest sets `EnableDelayedNameRemoval`. The corpus
 /// uses `mad_over_time`, `fill`, `anchored` and the rest, which stock
 /// Prometheus refuses; which flag each needs is in `UNSUPPORTED.md`.
 fn engine_options() -> promql_engine::EngineOptions {
-    promql_engine::EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all())
+    promql_engine::EngineOptions::new()
+        .with_parser_options(promql_parser::ParserOptions::all())
+        .with_delayed_name_removal(true)
 }
 
 /// Flatten several `load` blocks into the rows one store holds.
