@@ -1,6 +1,7 @@
 //! Parser throughput and allocation benchmarks across `parse_expr`,
 //! experimental `ParserOptions`, error recovery, `parse_metric_selector`,
-//! `parse_metric`, `parse_series_desc`, and AST `Display` formatting.
+//! `parse_metric`, `parse_series_desc`, and AST `Display` and quoted-name
+//! printing.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -190,6 +191,23 @@ fn main() {
             b.report_allocs();
             while b.keep_running() {
                 black_box(promql_parser::parse_series_desc(black_box(line)).unwrap());
+            }
+        });
+    }
+
+    for (name, q) in QUERIES {
+        let expr = promql_parser::parse_expr(q).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let quoted = expr.clone();
+        suite = suite.bench(format!("ExprDisplay/case={name}"), move |b| {
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(black_box(&expr).to_string());
+            }
+        });
+        suite = suite.bench(format!("ExprPrinterQuoted/case={name}"), move |b| {
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(black_box(&quoted).printer().quoted_names().to_string());
             }
         });
     }

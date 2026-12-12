@@ -48,6 +48,7 @@ pub mod options;
 pub(crate) mod lexer;
 pub mod parser;
 pub mod posrange;
+mod printer;
 pub mod token;
 
 use lrlex::lrlex_mod;
@@ -89,3 +90,4 @@ pub use crate::options::{FeatureFlag, ParserOptions, FEATURE_FLAGS};
 pub use crate::parser::{
     parse_expr, parse_metric, parse_metric_selector, parse_series_desc, Parser,
 };
+pub use crate::printer::Printer;
