@@ -45,3 +45,22 @@ fn an_at_modifier_on_predict_linear() {
     let query = "predict_linear(http_requests_total[5m] @ 900, 3600)";
     assert_snapshot!("an_at_modifier_on_predict_linear", case.plan(query), query);
 }
+
+/// @ pins the sample window on `quantile_over_time`; unlike `predict_linear`,
+/// the quantile value is step-invariant so the runtime evaluates it once.
+#[test]
+fn an_at_modifier_on_quantile_over_time() {
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"http_requests_total{job="api", pod="api-1"} 0"#,
+            r#"http_requests_total{job="web", pod="web-1"} 0"#,
+        ],
+    );
+    let query = "quantile_over_time(0.95, http_requests_total[5m] @ 900)";
+    assert_snapshot!(
+        "an_at_modifier_on_quantile_over_time",
+        case.plan(query),
+        query
+    );
+}

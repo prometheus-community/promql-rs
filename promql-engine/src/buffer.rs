@@ -25,7 +25,7 @@
 //! behind, so the reach-back a block repeats is folded afresh.
 
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, RangeOp, Sweep};
+use crate::range::{advance_predict_linear, advance_range, PureWindowOp, RangeOp, Sweep};
 use crate::selector::{advance_selector, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
@@ -154,6 +154,8 @@ pub(crate) struct WindowBuffer {
     pub(crate) last_t: Option<i64>,
     /// `@` computes one value once, then emits it resumably over the grid.
     pub(crate) pinned_value: Option<Option<f64>>,
+    // Reusable buffer.
+    pub(crate) scratch: Vec<f64>,
 }
 
 impl BufferedSeriesIterator {
@@ -293,12 +295,14 @@ impl WindowBuffer {
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
-            Kernel::Range(RangeOp::PredictLinear(_)) | Kernel::Selector(_) => None,
+            Kernel::Range(RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_))
+            | Kernel::Selector(_) => None,
         };
         Self {
             sweep,
             ts: Vec::new(),
             vs: Vec::new(),
+            scratch: Vec::new(),
             base: 0,
             lo: 0,
             hi: 0,
@@ -446,6 +450,7 @@ impl WindowBuffer {
         }
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = 0;
         self.lo = 0;
         self.hi = 0;
@@ -461,6 +466,7 @@ impl WindowBuffer {
     fn heap_size(&self) -> usize {
         self.ts.capacity() * std::mem::size_of::<i64>()
             + self.vs.capacity() * std::mem::size_of::<f64>()
+            + self.scratch.capacity() * std::mem::size_of::<f64>()
             + self.sweep.as_ref().map_or(0, Sweep::heap_size)
     }
 
@@ -476,12 +482,27 @@ impl WindowBuffer {
     ) {
         match context.kernel() {
             Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
-            Kernel::Range(RangeOp::Func(func)) => {
-                advance_range(self, context, ts, vs, func, budget, emit)
-            }
+            Kernel::Range(RangeOp::Func(func)) => advance_range(
+                self,
+                context,
+                ts,
+                vs,
+                PureWindowOp::Func(func),
+                budget,
+                emit,
+            ),
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
             }
+            Kernel::Range(RangeOp::QuantileOverTime(phi)) => advance_range(
+                self,
+                context,
+                ts,
+                vs,
+                PureWindowOp::QuantileOverTime(phi),
+                budget,
+                emit,
+            ),
         }
     }
 
@@ -531,6 +552,7 @@ impl WindowBuffer {
     fn retire_history(&mut self) {
         self.ts.clear();
         self.vs.clear();
+        self.scratch.clear();
         self.base = self.hi.max(self.lo);
         self.lo = self.base;
         self.hi = self.base;
@@ -1002,6 +1024,27 @@ mod tests {
                             step,
                         )
                     }
+                    Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+                        let (ts, vs): (Vec<_>, Vec<_>) = ts[a..b]
+                            .iter()
+                            .copied()
+                            .zip(vs[a..b].iter().copied())
+                            .filter(|(_, v)| !is_stale(*v))
+                            .unzip();
+                        let mut scratch = Vec::new();
+
+                        crate::range::quantile_over_time(
+                            &crate::range::Window {
+                                ts: &ts,
+                                vs: &vs,
+                                range_start: end - p.window_ms,
+                                range_end: end,
+                                range_ms: p.window_ms,
+                            },
+                            f64::from_bits(phi),
+                            &mut scratch,
+                        )
+                    }
                 };
                 value.map(|v| (step, v))
             })
@@ -1053,7 +1096,10 @@ mod tests {
             for kernel in kernels()
                 .map(kernel)
                 .chain([Kernel::Selector(Pick::Timestamp)])
-                .chain([Kernel::Range(RangeOp::predict_linear(3600.0))])
+                .chain([
+                    Kernel::Range(RangeOp::predict_linear(3600.0)),
+                    Kernel::Range(RangeOp::quantile_over_time(0.5)),
+                ])
             {
                 let expected = fresh(kernel, p, &ts, &vs);
                 for units in [1, 2, 7, 31, 255, 256, 257, 8192] {
@@ -1152,7 +1198,10 @@ mod tests {
         let kernels = FUNCS
             .map(|func| Kernel::Range(RangeOp::Func(func)))
             .into_iter()
-            .chain([Kernel::Range(RangeOp::predict_linear(3600.0))]);
+            .chain([
+                Kernel::Range(RangeOp::predict_linear(3600.0)),
+                Kernel::Range(RangeOp::quantile_over_time(0.5)),
+            ]);
         for kernel in kernels {
             let expected = fresh(kernel, p, &ts, &vs);
             for units in [1, 2, 3, 257] {

@@ -1256,8 +1256,9 @@ impl Planner<'_> {
         })
     }
 
-    /// A function of one range selector: `rate(x[5m])` and its family.
-    /// `predict_linear` is the one member with a scalar projection horizon.
+    /// A function of one range selector: `rate(x[5m])` and its family, plus
+    /// the two-argument members with a step-invariant scalar (`predict_linear`
+    /// and `quantile_over_time`).
     ///
     /// This call is what stands directly over the selector, so of `above`
     /// only the enclosing `by` reaches the store.
@@ -1278,6 +1279,12 @@ impl Planner<'_> {
             let seconds = self.constant(&call.args[1], "the predict_linear function")?;
             return self
                 .range_over(call, RangeOp::predict_linear(seconds), name, above.grouping)
+                .await;
+        }
+        if name == "quantile_over_time" {
+            let phi = self.constant(&call.args[0], "the quantile_over_time function")?;
+            return self
+                .range_over(call, RangeOp::quantile_over_time(phi), name, above.grouping)
                 .await;
         }
         let func = Func::parse(name)
@@ -1302,26 +1309,26 @@ impl Planner<'_> {
             // `check_call` has fixed the arity before planning. Keeping the
             // two shapes distinct here makes it impossible for a future
             // two-argument range function to have its scalar ignored.
-            ([arg], RangeOp::Func(_)) | ([arg, _], RangeOp::PredictLinear(_)) => {
-                match unwrap_arg(arg) {
-                    Expr::MatrixSelector(ms) => match ms.vector_selector.as_ref() {
-                        Expr::VectorSelector(vs) => (ms, vs),
-                        other => {
-                            return Err(EngineError::Unsupported(format!(
-                                "a range selector over {}",
-                                describe(other)
-                            )))
-                        }
-                    },
-                    Expr::Subquery(_) => return Err(EngineError::Unsupported("a subquery".into())),
+            ([arg], RangeOp::Func(_))
+            | ([arg, _], RangeOp::PredictLinear(_))
+            | ([_, arg], RangeOp::QuantileOverTime(_)) => match unwrap_arg(arg) {
+                Expr::MatrixSelector(ms) => match ms.vector_selector.as_ref() {
+                    Expr::VectorSelector(vs) => (ms, vs),
                     other => {
                         return Err(EngineError::Unsupported(format!(
-                            "the {name} function over {}",
+                            "a range selector over {}",
                             describe(other)
                         )))
                     }
+                },
+                Expr::Subquery(_) => return Err(EngineError::Unsupported("a subquery".into())),
+                other => {
+                    return Err(EngineError::Unsupported(format!(
+                        "the {name} function over {}",
+                        describe(other)
+                    )))
                 }
-            }
+            },
             // Unreachable for calls that passed `check_call`; retain a
             // query error rather than letting an internal pairing mistake
             // turn into an omitted vector.
@@ -1329,6 +1336,7 @@ impl Planner<'_> {
                 let expected = match op {
                     RangeOp::Func(_) => "exactly one argument",
                     RangeOp::PredictLinear(_) => "exactly two arguments",
+                    RangeOp::QuantileOverTime(_) => "exactly two arguments",
                 };
                 return Err(EngineError::Query(format!(
                     "{name} expects {expected}, got {}",
