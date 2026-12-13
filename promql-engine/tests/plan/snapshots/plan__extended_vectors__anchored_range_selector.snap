@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/extended_vectors.rs
+expression: "x[5m] anchored"
+---
+Projection: labels, samples, block_start, block_end
+  SeriesEval: matrix_selector(samples[5m] anchored, 600000..600000 step 1ms) per series per block
+    TableScan: x

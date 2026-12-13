@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
 use promql_engine::source::SeriesSetExec;
-use promql_engine::{Engine, MemorySeriesSource, RangeQuery, Series};
-use promql_parser::SeriesDescription;
+use promql_engine::{Engine, EngineOptions, MemorySeriesSource, RangeQuery, Series};
+use promql_parser::{ParserOptions, SeriesDescription};
 use std::num::{NonZeroU64, NonZeroUsize};
 
 fn nz(n: usize) -> NonZeroUsize {
@@ -79,7 +79,11 @@ fn blocked() -> Arc<MemorySeriesSource> {
 
 /// The result as Prometheus's matrix: a label set's blocks joined.
 fn query(source: &MemorySeriesSource, q: &str, range: RangeQuery) -> Vec<Series> {
-    let batches = Engine::blocking()
+    // `anchored` and `smoothed` sit behind a parser gate; nothing else
+    // here is changed by opening it.
+    let options = EngineOptions::new()
+        .with_parser_options(ParserOptions::new().with_extended_range_selectors(true));
+    let batches = Engine::blocking_with_options(options)
         .unwrap()
         .range_query(source, q, &range)
         .unwrap_or_else(|e| panic!("{q}: {e}"));
@@ -294,6 +298,49 @@ fn blocks_of_every_span() {
             "rate(x[5m] @ 450 offset 30s)",
         ] {
             assert_same_on(&source, q, multi_step());
+        }
+    }
+}
+
+/// `anchored` and `smoothed` read samples outside the window: up to a
+/// lookback before it, and for `smoothed` up to one after. Those can sit
+/// in another chunk, and the ones after the window can sit past the end
+/// of the block whose steps the window ends in; the block that answers a
+/// step is the one its read end falls in. One-sample chunks put every
+/// boundary sample in a chunk of its own, and blocks at and off the step
+/// put read ends on and around block edges.
+#[test]
+fn anchored_and_smoothed_read_across_chunks_and_blocks() {
+    let queries = [
+        "rate(x[1m] anchored)",
+        "increase(x[2m] smoothed)",
+        "delta(x[90s] smoothed offset 45s)",
+        "changes(x[1m] anchored)",
+        "resets(x[1m] anchored)",
+        "x smoothed",
+        "x offset -1m smoothed",
+        "sum(increase(x[1m] smoothed))",
+        "rate(x[1m] @ 300 anchored)",
+        "x @ 300 smoothed",
+    ];
+    // A lookback of 1m keeps the reach shorter than the data, so steps
+    // near both ends of the series see only one side of it.
+    let range = RangeQuery {
+        lookback_ms: 60_000,
+        ..RangeQuery::new(0, 600_000, 30_000)
+    };
+    for q in queries {
+        assert_same_as_unchunked(q, range);
+        let one_per_row = MemorySeriesSource::from_descriptions(&descriptions(), 30.0)
+            .chunked(0)
+            .rows_per_batch(nz(1));
+        assert_same_on(&one_per_row, q, range);
+        for block_ms in [30_000, 45_000, 60_000, 130_000] {
+            let source = MemorySeriesSource::from_descriptions(&descriptions(), 30.0)
+                .chunked(0)
+                .blocks(nz64(block_ms))
+                .partitions(nz(2));
+            assert_same_on(&source, q, range);
         }
     }
 }

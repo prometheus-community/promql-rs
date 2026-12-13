@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/extended_vectors.rs
+expression: "increase(x[5m] smoothed)"
+---
+Projection: labels{pod}
+  SeriesEval: increase(samples[5m] smoothed, 600000..1200000 step 30s) per series per block
+    TableScan: x

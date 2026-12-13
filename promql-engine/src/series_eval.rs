@@ -170,6 +170,7 @@ mod tests {
     use datafusion::logical_expr::{col, EmptyRelation};
 
     use super::*;
+    use crate::params::Reach;
     use crate::{range, selector, series};
 
     fn params() -> Params {
@@ -180,6 +181,7 @@ mod tests {
             window_ms: 20,
             offset_ms: 0,
             at_ms: None,
+            reach: Reach::NONE,
         }
     }
 

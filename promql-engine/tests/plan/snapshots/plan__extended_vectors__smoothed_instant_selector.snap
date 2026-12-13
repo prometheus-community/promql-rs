@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/extended_vectors.rs
+expression: x smoothed
+---
+Projection: labels, samples, block_start, block_end
+  SeriesEval: vector_selector(samples smoothed, 600000..1200000 step 30s, lookback 5m) per series per block
+    TableScan: x

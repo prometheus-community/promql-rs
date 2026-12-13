@@ -12,10 +12,10 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
-- Experimental (flag-gated): 67 of 541 pass, run with every gate open and never in `SUPPORTED.toml`; `docs/feature-flags.md` lists the flags.
+- Experimental (flag-gated): 153 of 541 pass, run with every gate open and never in `SUPPORTED.toml`; `docs/feature-flags.md` lists the flags.
   - `promql-experimental-functions`: 13 of 282
   - `promql-duration-expr`: 2 of 57
-  - `promql-extended-range-selectors`: 8 of 153
+  - `promql-extended-range-selectors`: 94 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
 All but the flag-gated: **816 of 2011 evals pass** (40.6%).
