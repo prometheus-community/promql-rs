@@ -270,8 +270,7 @@ fn an_aggregation_by_name_keeps_a_group_per_name_until_the_result() {
 }
 
 /// Arithmetic drops its operands' metadata itself, so an operand keeps its
-/// mark only for the labels the match reads: `on`, `group_left`, and the
-/// `__type__` an `ignoring` signature still holds.
+/// mark only for the labels the match reads: `on` and `group_left`.
 #[test]
 fn arithmetic_keeps_the_mark_for_what_it_matches_on() {
     assert_eq!(
@@ -284,18 +283,35 @@ fn arithmetic_keeps_the_mark_for_what_it_matches_on() {
     );
 }
 
-/// `without` never groups on the name but does on `__type__`, so `x` and
-/// `z` stay two groups and collide once the result drops their metadata.
+/// `without` groups on none of `__name__`, `__type__` and `__unit__`, as
+/// Prometheus does. `x` and `z` differ only in `__name__` and `__type__`.
+/// So they sum into one series.
 #[test]
-fn an_aggregation_without_keeps_a_group_per_type_until_the_result() {
-    let error = engine(true)
-        .instant_query(
-            source().as_ref(),
-            r#"sum without (a) (rate({__name__=~"x|z"}[5m]))"#,
-            AT_MS,
-        )
-        .expect_err("two groups collide once their metadata goes");
-    assert!(error.to_string().contains("same labelset"), "{error}");
+fn an_aggregation_without_groups_on_no_metadata_label() {
+    let rows = vector(r#"sum without (a) (rate({__name__=~"x|z"}[5m]))"#);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, labels(&[]));
+    // The rates of `x{a="1"}`, `x{a="2"}` and `z{a="2"}`: Prometheus answers
+    // 5/3. The order of the sum can move the last bit.
+    assert!((rows[0].1 - 5.0 / 3.0).abs() < 1e-12, "{rows:?}");
+}
+
+/// `ignoring` leaves `__name__`, `__type__` and `__unit__` out of the
+/// match signature, as Prometheus does. A match with neither `on` nor
+/// `ignoring` uses the same signature. So each `x`, which has `__type__`,
+/// matches the `z` with the same `a`, which has none.
+#[test]
+fn ignoring_matches_on_no_metadata_label() {
+    for query in ["x + z", "x + ignoring() z"] {
+        assert_eq!(
+            vector(query),
+            [
+                (labels(&[("a", "1")]), 105.0),
+                (labels(&[("a", "2")]), 900.0)
+            ],
+            "{query}"
+        );
+    }
 }
 
 /// Upstream's `EnableDelayedNameRemoval` is off by default: `abs` drops the

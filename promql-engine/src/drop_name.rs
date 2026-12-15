@@ -66,18 +66,13 @@ impl Reads {
         Reads(METADATA.map(|label| names.iter().any(|name| name == label)))
     }
 
-    /// What a grouping or a match signature that lists `names` out keeps:
-    /// every metadata label but the name, which upstream always leaves out.
-    pub fn all_but_name_and(names: &[String]) -> Reads {
-        let listed = Reads::named(names);
-        Reads([false, !listed.0[1], !listed.0[2]])
-    }
-
-    /// What a `by`/`on` (`only`) or a `without`/`ignoring` list keeps.
+    /// What a `by`/`on` (`only`) or a `without`/`ignoring` list keeps. A
+    /// `without` or `ignoring` list keeps no metadata label: upstream leaves
+    /// all three out of the grouping and the signature.
     pub fn kept_by(names: &[String], only: bool) -> Reads {
         match only {
             true => Reads::named(names),
-            false => Reads::all_but_name_and(names),
+            false => Reads::default(),
         }
     }
 
@@ -263,16 +258,16 @@ mod tests {
         let (_, names, marked) = mark(&input, Some(Reads::default()));
         assert_eq!(names, s(&["pod"]));
         assert!(!marked);
-        let (_, names, marked) = mark(&input, Some(Reads::all_but_name_and(&[])));
+        let (_, names, marked) = mark(&input, Some(Reads::named(&s(&["__type__"]))));
         assert_eq!(names, input);
         assert!(marked);
     }
 
     #[test]
-    fn listing_a_label_out_stops_it_being_read() {
-        let reads = Reads::all_but_name_and(&s(&["__type__"]));
-        assert!(!reads.any_in(&s(&["__name__", "__type__"])));
-        assert!(reads.any_in(&s(&["__unit__"])));
+    fn a_without_or_ignoring_list_reads_no_metadata() {
+        let reads = Reads::kept_by(&s(&["pod"]), false);
+        assert!(!reads.any_in(&s(&["__name__", "__type__", "__unit__"])));
+        assert!(Reads::kept_by(&s(&["__type__"]), true).any_in(&s(&["__type__"])));
         assert!(Reads::named(&s(&["__name__"])).any_in(&s(&["__name__"])));
     }
 

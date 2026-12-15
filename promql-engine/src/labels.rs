@@ -35,7 +35,6 @@ use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use crate::drop_name::{self, DROP_NAME};
-use crate::matcher::METRIC_NAME;
 use crate::series::{self, LABELS};
 
 pub const NAME: &str = "promql_labels";
@@ -282,14 +281,15 @@ fn reconstructed_label<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<&'a Expr
 /// Which labels an aggregation groups by, given the input's label names.
 ///
 /// `by (l…)` keeps the listed labels that exist in the input — including
-/// `__name__` if listed. `without (l…)` keeps everything else except the
-/// listed labels and `__name__`. Neither keeps nothing. Sorted, unique.
-/// This is `generateGroupingLabels` in upstream's `engine.go`.
+/// `__name__`, `__type__` or `__unit__` if listed. `without (l…)` keeps
+/// everything else except the listed labels and those three. Neither
+/// keeps nothing. Sorted, unique. This is `generateGroupingLabels` in
+/// upstream's `engine.go`.
 pub fn group_keys(input: &[String], grouping: &[String], without: bool) -> Vec<String> {
     let mut keys: Vec<String> = if without {
         input
             .iter()
-            .filter(|n| n.as_str() != METRIC_NAME && !grouping.contains(n))
+            .filter(|n| !drop_name::is_metadata(n) && !grouping.contains(n))
             .cloned()
             .collect()
     } else {
@@ -406,6 +406,7 @@ mod tests {
     use datafusion::logical_expr::{LogicalPlanBuilder, LogicalTableSource};
 
     use super::*;
+    use crate::matcher::METRIC_NAME;
     use crate::series::SAMPLES;
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -540,6 +541,17 @@ mod tests {
         let input = s(&["__name__", "pod", "route"]);
         assert_eq!(group_keys(&input, &s(&["pod"]), true), s(&["route"]));
         assert_eq!(group_keys(&input, &[], true), s(&["pod", "route"]));
+    }
+
+    #[test]
+    fn without_drops_the_metadata_labels() {
+        let input = s(&["__name__", "__type__", "__unit__", "pod", "route"]);
+        assert_eq!(group_keys(&input, &s(&["pod"]), true), s(&["route"]));
+        // `by` keeps a metadata label it names.
+        assert_eq!(
+            group_keys(&input, &s(&["__type__"]), false),
+            s(&["__type__"])
+        );
     }
 
     #[test]

@@ -58,3 +58,16 @@ fn and_drops_a_right_hand_name_at_once() {
     let plan = case.plan(query);
     assert!(!plan.contains("__promql_drop_name__"), "{plan}");
 }
+
+/// `without` groups on no metadata label. So `rate` drops `__name__` and
+/// `__type__` at once, before the aggregation.
+#[test]
+fn without_drops_the_metadata_below_it_at_once() {
+    let case = Case::new(
+        RANGE,
+        &[r#"http_requests_total{__type__="counter", job="api"} 0"#],
+    );
+    let query = r#"sum without (job) (rate(http_requests_total[5m]))"#;
+    let plan = case.plan(query);
+    assert!(!plan.contains("__type__"), "{plan}");
+}
