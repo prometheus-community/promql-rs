@@ -51,11 +51,12 @@ use crate::series;
 pub const NAME: &str = "promql_absent";
 
 /// Port of `createLabelsForAbsentFunction` (`promql/functions.go` at
-/// 83962c35): the output series' labels, from the argument expression
+/// ccdfcea8): the output series' labels, from the argument expression
 /// alone, sorted by name.
 ///
-/// Only a selector's equality matchers survive, `__name__` excluded, and
-/// a name any later matcher touches again is dropped. Upstream's `has`
+/// Only a selector's equality matchers survive, the metadata labels
+/// (`__name__`, `__type__`, `__unit__`) excluded, and a name any later
+/// matcher touches again is dropped. Upstream's `has`
 /// map records the names an equality matcher has set, never a deletion,
 /// so a second `job="…"` falls to the delete branch exactly as a regex
 /// would, and order decides: `job=~"a",job="a"` keeps `job`. Upstream
@@ -311,7 +312,7 @@ mod tests {
             pairs(&[("job", "a")])
         );
         assert_eq!(
-            labels(r#"absent(x{__type__=~"counter|gauge", __unit__!="bytes", job="a"})"#),
+            labels(r#"absent(x{__type__=~"counter|gauge", __type__="counter", job="a"})"#),
             pairs(&[("job", "a")])
         );
         assert_eq!(
