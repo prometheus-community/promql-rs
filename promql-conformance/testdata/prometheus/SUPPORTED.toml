@@ -796,6 +796,7 @@ type_and_unit = [
     'SUM({__type__="counter"}) BY (job) @ 3000000 #2',
     'SUM({__unit__="request"}) BY (job) @ 3000000',
     'SUM({__unit__="request"}) BY (job) @ 3000000 #2',
+    'absent(http_requests_total{__type__="counter", __unit__="request", job="nonexistent"}) @ 3000000',
     'http_requests_total{__type__="counter", job="api-server", group="canary"} @ 3000000',
     'http_requests_total{group="canary", instance="0", job="api-server"} / 0 @ 3000000',
     'http_requests_total{group="canary", instance="0", job="api-server"} / 0 @ 3000000 #2',
