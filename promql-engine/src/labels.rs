@@ -255,11 +255,11 @@ fn reconstructed_label<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<&'a Expr
     // One forward scan also rules out repeated or out-of-order constructor names.
     let mut fields = fields.iter();
     let mut value = None;
-    for pair in labels.args.chunks_exact(2) {
-        let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = &pair[0] else {
+    for [name, arg] in labels.args.as_chunks::<2>().0 {
+        let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = name else {
             return None;
         };
-        let (input, key) = static_field(&pair[1])?;
+        let (input, key) = static_field(arg)?;
         if name.is_empty() || input != base || key != name {
             return None;
         }
@@ -272,7 +272,7 @@ fn reconstructed_label<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<&'a Expr
             return None;
         }
         if name == selected {
-            value = Some(&pair[1]);
+            value = Some(arg);
         }
     }
     value
