@@ -19,7 +19,9 @@ use promql_conformance::prometheus::script::{self, Command, Expected, Match, Scr
 /// re-parsing 428 KB thirteen times is most of this suite's runtime.
 fn corpus() -> &'static [Script] {
     static CORPUS: OnceLock<Vec<Script>> = OnceLock::new();
-    CORPUS.get_or_init(|| script::load_corpus().expect("the vendored corpus parses"))
+    CORPUS.get_or_init(|| {
+        script::load_corpus(&script::corpus_dir()).expect("the vendored corpus parses")
+    })
 }
 
 #[test]
