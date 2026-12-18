@@ -524,6 +524,7 @@ name_label_dropping = [
     "-metric_a or -metric_b @ 0..1200000/600000",
     "-metric_total @ 600000",
     "clamp(metric_total, 0, 100) @ 600000",
+    'first_over_time(metric_total{env="1"}[10m]) @ 600000',
     'label_join(rate({env="1"}[10m]), "__name__", "_", "__name__", "env") @ 600000',
     'label_join(rate({env="1"}[10m]), "my_name", "_", "__name__") @ 600000',
     'label_replace(rate({env="1"}[10m]), "__name__", "rate_$1", "__name__", "(.+)") @ 600000',
