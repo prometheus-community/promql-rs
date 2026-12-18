@@ -12,6 +12,15 @@ The benchmark targets measure different parts of query evaluation:
   metric), with matching `benchfmt` names and `pkg` header so
   `benchstat go.txt rust.txt` compares both engines side-by-side
   (`promql-parser/benches/go_compare.rs` does the same for `BenchmarkParser`).
+- [`engine.rs`](engine.rs)'s `EngineScale` times 24h queries at a 5m step over
+  100k series, and over 500k and 2M with `PROMQL_BENCH_SCALE=500k,2M` (or
+  `all`), with input from the streaming source in
+  [`support/scale.rs`](support/scale.rs). Each shape has a `source=drain` case
+  that pulls the same batches without a query, so the generator's share of a
+  query's time reads off directly; it should stay near one percent. Run it
+  with `-benchtime 1x`: 2M takes minutes per iteration. `MB/s` counts 16 bytes
+  per ingested sample, and a `# … peak pool` line after each query case gives
+  the DataFusion memory pool's high water.
 - [`memory.rs`](memory.rs) measures heap use for individual queries, not
   execution time.
 

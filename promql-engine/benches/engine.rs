@@ -10,12 +10,22 @@
 //! planning. `EngineExecutePreplanned` resets physical templates over
 //! preconstructed selected batches and drains DataFusion outputs without
 //! planning or API result collection. `EngineFocused*` covers adverse scaling
-//! shapes (see `benches/README.md`). All raw executions reset plan state
-//! before each run.
+//! shapes (see `benches/README.md`). `EngineScale` runs production-sized
+//! queries, 24h at a 5m step over 100k series and, opt-in, 500k and 2M, over a
+//! streaming source next to a `source=drain` baseline of that source alone.
+//! All raw executions reset plan state before each run.
 //!
 //! Recommended CLI invocation:
 //! ```sh
 //! cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! ```
+//!
+//! `EngineScale` takes seconds per iteration at 100k, so fix its iteration
+//! count. The 500k and 2M shapes run only with `PROMQL_BENCH_SCALE` set
+//! (`500k`, `2M`, a comma-separated list, or `all`); 2M takes minutes per
+//! iteration:
+//! ```sh
+//! PROMQL_BENCH_SCALE=all cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngineScale' -benchtime 1x -count 3 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
 use std::hint::black_box;
@@ -37,6 +47,8 @@ use promql_parser::ParserOptions;
 mod focused;
 #[path = "support/generated.rs"]
 mod generated;
+#[path = "support/scale.rs"]
+mod scale;
 
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
@@ -965,6 +977,215 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     suite
 }
 
+/// Production scale: 24h at a 5m step over 100k, 500k and 2M series, the
+/// last two only with `PROMQL_BENCH_SCALE` set (see `scale_shapes`).
+///
+/// Input comes from `support/scale.rs`, which builds every shared buffer
+/// before the timed loop and only slices it per batch. `source=drain` pulls
+/// every batch of the same select, in parallel per partition, and counts
+/// rows: the generator's own cost, to read next to each query's. A query
+/// case prepares (including the select) and drains the physical plan on a
+/// multi-threaded runtime; result finalization is skipped, which for these
+/// 1- and 16-series answers costs nothing measurable.
+///
+/// `MB/s` counts 16 bytes per ingested sample, so samples per second is
+/// `MB/s × 62_500`. After each run the case prints a `# … peak pool` comment
+/// line, which `benchstat` ignores: the high water of DataFusion memory
+/// reservations, not RSS.
+fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
+    use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionContext;
+    use promql_engine::SelectHints;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Unbounded, like DataFusion's default pool, but remembering its peak.
+    #[derive(Debug, Default)]
+    struct PeakPool {
+        used: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool")
+        }
+    }
+
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "peak"
+        }
+        fn grow(&self, _: &MemoryReservation, additional: usize) {
+            let now = self.used.fetch_add(additional, Ordering::Relaxed) + additional;
+            self.peak.fetch_max(now, Ordering::Relaxed);
+        }
+        fn shrink(&self, _: &MemoryReservation, shrink: usize) {
+            self.used.fetch_sub(shrink, Ordering::Relaxed);
+        }
+        fn try_grow(&self, r: &MemoryReservation, additional: usize) -> DFResult<()> {
+            self.grow(r, additional);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.used.load(Ordering::Relaxed)
+        }
+    }
+    type DFResult<T> = datafusion::error::Result<T>;
+
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+    }
+
+    fn tracked_ctx() -> (Arc<TaskContext>, Arc<PeakPool>) {
+        let pool = Arc::new(PeakPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        (Arc::new(TaskContext::default().with_runtime(runtime)), pool)
+    }
+
+    const MINUTE_MS: i64 = 60_000;
+    const STEP: i64 = 5 * MINUTE_MS;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+    // 288 steps; the select then starts at 0.
+    let range = RangeQuery::new(STEP, DAY_MS, STEP);
+    let grid = scale::Grid {
+        start_ms: 0,
+        end_ms: DAY_MS,
+        window_ms: 5 * MINUTE_MS,
+        block_ms: 2 * HOUR_MS,
+    };
+    let steps = 288usize;
+
+    static SOURCES: [OnceLock<scale::Scale>; 3] =
+        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    fn source(idx: usize, series: usize, grid: scale::Grid) -> &'static scale::Scale {
+        SOURCES[idx].get_or_init(|| {
+            scale::Scale::new(scale::Shape {
+                series,
+                group: 64,
+                partitions: std::thread::available_parallelism().map_or(1, |n| n.get()),
+                grid,
+            })
+        })
+    }
+
+    for (idx, (sname, series)) in scale_shapes().into_iter().enumerate() {
+        for (qname, query, rows) in [
+            ("sum_rate_5m", "sum(rate(http_requests_total[5m]))", 1),
+            (
+                "sum_by_job_rate_5m",
+                "sum by (job) (rate(http_requests_total[5m]))",
+                scale::JOBS,
+            ),
+            (
+                "sum_by_job_max_over_time_5m",
+                "sum by (job) (max_over_time(http_requests_total[5m]))",
+                scale::JOBS,
+            ),
+        ] {
+            let name = format!("EngineScale/query={qname}/series={sname}");
+            let mut checked = false;
+            suite = suite.bench(name.clone(), move |b| {
+                let engine = async_engine();
+                let rt = rt();
+                let source = source(idx, series, grid);
+                let run = |ctx: &Arc<TaskContext>| -> Vec<datafusion::arrow::array::RecordBatch> {
+                    rt.block_on(async {
+                        let prepared = engine.prepare_async(source, query, &range).await.unwrap();
+                        let plan = reset_plan_states(prepared.physical_plan().clone()).unwrap();
+                        datafusion::physical_plan::collect(plan, ctx.clone())
+                            .await
+                            .unwrap()
+                    })
+                };
+                if !checked {
+                    // The public path sorts by label set, so coalesce sees
+                    // each series' per-block rows side by side.
+                    let out = rt
+                        .block_on(engine.range_query_async(source, query, &range))
+                        .unwrap();
+                    let decoded = promql_engine::series::coalesce(
+                        promql_engine::series::decode(&out).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(decoded.len(), rows, "{name}");
+                    assert_eq!(points(&out), rows * steps, "{name}");
+                    checked = true;
+                }
+                let (ctx, pool) = tracked_ctx();
+                b.set_bytes(source.samples() * SAMPLE_BYTES);
+                b.report_allocs();
+                while b.keep_running() {
+                    black_box(run(black_box(&ctx)));
+                }
+                println!(
+                    "# {name} peak pool {:.1} MiB",
+                    pool.peak.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+                );
+            });
+        }
+
+        let name = format!("EngineScale/source=drain/series={sname}");
+        suite = suite.bench(name, move |b| {
+            let rt = rt();
+            let source = source(idx, series, grid);
+            let state = SessionContext::new().state();
+            let hints =
+                SelectHints::range(grid.start_ms, grid.end_ms).with_window_ms(grid.window_ms);
+            let ctx = task_ctx();
+            let drain = || -> u64 {
+                rt.block_on(async {
+                    let plan = source.select(&state, &[], hints.clone()).await.unwrap();
+                    let tasks: Vec<_> = (0..plan.properties().partitioning.partition_count())
+                        .map(|p| {
+                            let mut stream = plan.execute(p, ctx.clone()).unwrap();
+                            tokio::spawn(async move {
+                                let mut rows = 0u64;
+                                while let Some(batch) = stream.next().await {
+                                    rows += batch.unwrap().num_rows() as u64;
+                                }
+                                rows
+                            })
+                        })
+                        .collect();
+                    let mut rows = 0;
+                    for task in tasks {
+                        rows += task.await.unwrap();
+                    }
+                    rows
+                })
+            };
+            assert_eq!(drain(), source.rows());
+            b.set_bytes(source.samples() * SAMPLE_BYTES);
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(drain());
+            }
+        });
+    }
+    suite
+}
+
+/// 100k always; `PROMQL_BENCH_SCALE=500k,2M` (or `all`) adds the large shapes,
+/// which take tens of seconds to minutes per iteration and gigabytes of RAM.
+fn scale_shapes() -> Vec<(&'static str, usize)> {
+    let opt = std::env::var("PROMQL_BENCH_SCALE").unwrap_or_default();
+    let on = |s: &str| opt == "all" || opt.split(',').any(|o| o.trim() == s);
+    [("100k", 100_000), ("500k", 500_000), ("2M", 2_000_000)]
+        .into_iter()
+        .filter(|(name, _)| *name == "100k" || on(name))
+        .collect()
+}
+
 fn main() {
     let mut suite = Suite::from_env("promql_engine/engine").with_alloc(&ALLOC);
     suite = register_query(suite);
@@ -977,5 +1198,6 @@ fn main() {
     suite = register_contiguous(suite);
     suite = register_execute_preplanned(suite);
     suite = register_focused(suite);
+    suite = register_scale(suite);
     suite.run();
 }
