@@ -18,7 +18,7 @@
 %left 'LAND' 'LUNLESS'
 %left 'EQLC' 'GTE' 'GTR' 'LSS' 'LTE' 'NEQ' 'TRIM_UPPER' 'TRIM_LOWER'
 %left 'ADD' 'SUB'
-%left 'MUL' 'DIV' 'MOD' 'ATAN2'
+%left 'MUL' 'DIV' 'MOD' 'ATAN2' 'BITAND' 'BITOR' 'BITXOR'
 %right 'POW'
 %nonassoc 'OFFSET'
 %right 'LBRACKET'
@@ -63,6 +63,9 @@ aggregate_modifier -> Result<(bool, Vec<String>), ()>:
 binary_expr -> Result<Expr, ()>:
     expr 'ADD' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'ATAN2' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
+  | expr 'BITAND' bin_modifier expr { Err(()) }
+  | expr 'BITOR' bin_modifier expr { Err(()) }
+  | expr 'BITXOR' bin_modifier expr { Err(()) }
   | expr 'DIV' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'EQLC' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'GTE' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
@@ -137,6 +140,7 @@ function_call -> Result<Expr, ()>:
   | at_modifier_preprocessors function_call_body { actions::function_call_at_modifier(p, $span, $1) }
   | 'STEP' function_call_body { actions::function_call_keyword($lexer, p, $1.map_err(|_| ())?) }
   | 'RANGE' function_call_body { actions::function_call_keyword($lexer, p, $1.map_err(|_| ())?) }
+  | max_of_min_of function_call_body { Err(()) }
   ;
 
 function_call_body -> Result<Vec<Expr>, ()>:
@@ -223,6 +227,9 @@ metric -> Result<Vec<LabelMatcher>, ()>:
 
 metric_identifier -> Result<String, ()>:
     'AVG' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITAND' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITOR' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITXOR' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'BOTTOMK' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'BY' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'COUNT' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
@@ -253,6 +260,8 @@ metric_identifier -> Result<String, ()>:
   | 'RANGE' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'ANCHORED' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'SMOOTHED' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'MAX_OF' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'MIN_OF' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   ;
 
 label_set -> Result<Vec<LabelMatcher>, ()>:
@@ -345,12 +354,17 @@ maybe_label -> Result<String, ()>:
   | 'START' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'END' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'ATAN2' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITAND' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITOR' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'BITXOR' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'LIMITK' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'LIMIT_RATIO' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'STEP' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'RANGE' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'ANCHORED' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   | 'SMOOTHED' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'MAX_OF' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
+  | 'MIN_OF' { Ok(actions::span_str($lexer, $1.map_err(|_| ())?.span()).to_string()) }
   ;
 
 unary_op -> Result<ItemType, ()>:
@@ -409,15 +423,15 @@ offset_duration_expr -> Result<Expr, ()>:
   | 'RANGE' 'LPAREN' 'RPAREN' { Err(()) }
   | unary_op 'STEP' 'LPAREN' 'RPAREN' { Err(()) }
   | unary_op 'RANGE' 'LPAREN' 'RPAREN' { Err(()) }
-  | min_max 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
-  | unary_op min_max 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
+  | max_of_min_of 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
+  | unary_op max_of_min_of 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
   | unary_op 'LPAREN' duration_expr 'RPAREN' %prec 'MUL' { Err(()) }
   | duration_expr { $1 }
   ;
 
-min_max -> Result<ItemType, ()>:
-    'MIN' { Err(()) }
-  | 'MAX' { Err(()) }
+max_of_min_of -> Result<ItemType, ()>:
+    'MAX_OF' { Err(()) }
+  | 'MIN_OF' { Err(()) }
   ;
 
 duration_expr -> Result<Expr, ()>:
@@ -431,7 +445,7 @@ duration_expr -> Result<Expr, ()>:
   | duration_expr 'POW' duration_expr { Err(()) }
   | 'STEP' 'LPAREN' 'RPAREN' { Err(()) }
   | 'RANGE' 'LPAREN' 'RPAREN' { Err(()) }
-  | min_max 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
+  | max_of_min_of 'LPAREN' duration_expr 'COMMA' duration_expr 'RPAREN' { Err(()) }
   | paren_duration_expr { Err(()) }
   ;
 
