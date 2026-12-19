@@ -15,8 +15,15 @@
 //! series of one template in one block: its `samples` column is the slab's
 //! entries behind an `Arc` with a slice of the slab's precomputed offsets.
 //! `__name__`, `job` and both block columns are slices of precomputed arrays
-//! too. Only `series_id` and `instance`, the values that make a series itself,
+//! too, the name built once per select. Only `series_id` and `instance`, the values that make a series itself,
 //! are built per batch, from precomputed views.
+//!
+//! [`Layout`] says where `__name__` travels: as a field of `labels`, as the
+//! contract has it, or as a top-level `__name__` column beside `labels`, as a
+//! columnar store would keep a sorted, run-length-encoded name. The metric
+//! name comes from the selector's `__name__` matcher, so two selectors see
+//! two metrics over the same series, and a regex selects two names that
+//! alternate by template.
 //!
 //! The source follows `docs/series-source.md`: blocks cut the window-end
 //! domain at multiples of `block_ms` as `MemorySeriesSource::blocks` does,
@@ -42,16 +49,36 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::series::{labels_type, sample_fields, sample_item, schema, Block, SERIES_ID};
 use promql_engine::{SelectHints, SeriesSource};
-use promql_parser::ast::LabelMatcher;
+use promql_parser::ast::{LabelMatcher, MatchOp};
 
 pub const METRIC: &str = "http_requests_total";
+/// The second metric a regex selects, on odd templates.
+pub const ERRORS: &str = "http_errors_total";
 pub const TEMPLATES: usize = 64;
 /// `job` is the template modulo this, so every job mixes four templates.
 pub const JOBS: usize = 16;
 pub const SCRAPE_MS: i64 = 15_000;
 /// Samples per chunk, as Prometheus's head cuts them.
 pub const CHUNK: usize = 120;
-const NAMES: [&str; 3] = ["__name__", "instance", "job"];
+const NAME: &str = "__name__";
+
+/// Where a batch carries `__name__`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// A field of `labels`, as `docs/series-source.md` specifies.
+    Labels,
+    /// A top-level `__name__: Utf8View` column; `labels` holds the rest.
+    Column,
+}
+
+impl Layout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Layout::Labels => "labels",
+            Layout::Column => "column",
+        }
+    }
+}
 
 /// The one select this source answers: the query planner widens a range
 /// query's start by the window, so `start_ms` is the first step minus it.
@@ -191,8 +218,9 @@ impl Slab {
 #[derive(Debug)]
 struct Pool {
     shape: Shape,
-    schema: SchemaRef,
-    label_fields: Fields,
+    /// `[Layout as usize]`.
+    schemas: [SchemaRef; 2],
+    label_fields: [Fields; 2],
     item: FieldRef,
     blocks: Vec<Block>,
     /// `[template][block]`.
@@ -201,7 +229,8 @@ struct Pool {
     ids: Vec<Vec<Vec<u64>>>,
     /// Indexed by ID; every instance value fits a 12-byte inline view.
     instance_views: Vec<u128>,
-    names: StringViewArray,
+    /// Rows the longest batch has: every shared column is this long.
+    max_rows: usize,
     /// `[job]`.
     jobs: Vec<StringViewArray>,
     /// `[block]`: start and end columns.
@@ -211,21 +240,33 @@ struct Pool {
 }
 
 /// The production-scale source. Construction builds everything a batch
-/// shares; `select` and execution only slice it.
+/// shares; `select` and execution only slice it. Both layouts share one
+/// pool, so comparing them costs no second copy of the slabs.
 #[derive(Debug, Clone)]
-pub struct Scale(Arc<Pool>);
+pub struct Scale(Arc<Pool>, Layout);
 
 impl Scale {
     pub fn new(shape: Shape) -> Self {
         let grid = shape.grid;
-        let names: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
-        let base = schema(&names);
-        let mut fields = base.fields().to_vec();
-        fields.push(Arc::new(Field::new(SERIES_ID, DataType::UInt64, false)));
-        let schema = Arc::new(Schema::new_with_metadata(fields, base.metadata().clone()));
-        let DataType::Struct(label_fields) = labels_type(&names) else {
-            unreachable!("labels are a struct")
+        let layout = |layout: Layout| {
+            let names: Vec<String> = match layout {
+                Layout::Labels => vec![NAME.into(), "instance".into(), "job".into()],
+                Layout::Column => vec!["instance".into(), "job".into()],
+            };
+            let base = schema(&names);
+            let mut fields = base.fields().to_vec();
+            if layout == Layout::Column {
+                fields.push(Arc::new(Field::new(NAME, DataType::Utf8View, false)));
+            }
+            fields.push(Arc::new(Field::new(SERIES_ID, DataType::UInt64, false)));
+            let schema = Arc::new(Schema::new_with_metadata(fields, base.metadata().clone()));
+            let DataType::Struct(label_fields) = labels_type(&names) else {
+                unreachable!("labels are a struct")
+            };
+            (schema, label_fields)
         };
+        let (labels_schema, labels_fields) = layout(Layout::Labels);
+        let (column_schema, column_fields) = layout(Layout::Column);
 
         let blocks = blocks(&grid);
         let slabs: Vec<Vec<Slab>> = (0..TEMPLATES)
@@ -257,7 +298,6 @@ impl Scale {
             .collect();
 
         let max_rows = shape.group * slabs.iter().flatten().map(|s| s.chunks).max().unwrap_or(0);
-        let names_column = StringViewArray::from(vec![METRIC; max_rows]);
         let jobs = (0..JOBS)
             .map(|j| StringViewArray::from(vec![job_of(j); max_rows]))
             .collect();
@@ -271,21 +311,29 @@ impl Scale {
             samples += count * per_block.iter().map(|s| s.samples as u64).sum::<u64>();
         }
 
-        Self(Arc::new(Pool {
-            shape,
-            schema,
-            label_fields,
-            item: sample_item(),
-            blocks,
-            slabs,
-            ids,
-            instance_views,
-            names: names_column,
-            jobs,
-            block_columns,
-            rows,
-            samples,
-        }))
+        Self(
+            Arc::new(Pool {
+                shape,
+                schemas: [labels_schema, column_schema],
+                label_fields: [labels_fields, column_fields],
+                item: sample_item(),
+                blocks,
+                slabs,
+                ids,
+                instance_views,
+                max_rows,
+                jobs,
+                block_columns,
+                rows,
+                samples,
+            }),
+            Layout::Labels,
+        )
+    }
+
+    /// The same series and samples, with `__name__` where `layout` puts it.
+    pub fn with_layout(&self, layout: Layout) -> Self {
+        Self(self.0.clone(), layout)
     }
 
     /// Rows one full select emits.
@@ -300,13 +348,35 @@ impl Scale {
     }
 }
 
+/// Each template's metric name for this select: the `__name__` equality
+/// matcher's value, or for a regex [`METRIC`] on even templates and
+/// [`ERRORS`] on odd ones, both of which the regex must match. Every series
+/// is selected either way, so `rows` and `samples` hold for any select.
+fn metric_names(matchers: &[LabelMatcher]) -> Vec<String> {
+    let m = matchers
+        .iter()
+        .find(|m| m.name == NAME)
+        .expect("the bench selects by metric name");
+    (0..TEMPLATES)
+        .map(|t| match m.op {
+            MatchOp::Equal => m.value.clone(),
+            MatchOp::RegexEqual => {
+                let re = regex::Regex::new(&format!("^(?s:{})$", m.value)).unwrap();
+                let name = [METRIC, ERRORS][t % 2];
+                assert!(re.is_match(name), "{} must select {name}", m.value);
+                name.to_string()
+            }
+            _ => panic!("unsupported name matcher {m}"),
+        })
+        .collect()
+}
+
 #[async_trait]
 impl SeriesSource for Scale {
-    /// Every series matches: the bench only asks for [`METRIC`].
     async fn select(
         &self,
         _state: &dyn Session,
-        _matchers: &[LabelMatcher],
+        matchers: &[LabelMatcher],
         hints: SelectHints,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let grid = self.0.shape.grid;
@@ -315,16 +385,25 @@ impl SeriesSource for Scale {
                 == (grid.start_ms, grid.end_ms, grid.window_ms),
             "the slabs are cut for one select: {grid:?}, got {hints:?}"
         );
+        // One shared column per template, sliced per batch like `job`.
+        let names: Arc<Vec<StringViewArray>> = Arc::new(
+            metric_names(matchers)
+                .into_iter()
+                .map(|n| StringViewArray::from(vec![n; self.0.max_rows]))
+                .collect(),
+        );
         let parts = (0..self.0.shape.partitions)
             .map(|p| {
                 Arc::new(Partition {
                     pool: self.0.clone(),
+                    layout: self.1,
+                    names: names.clone(),
                     index: p,
                 }) as Arc<dyn PartitionStream>
             })
             .collect();
         Ok(Arc::new(StreamingTableExec::try_new(
-            self.0.schema.clone(),
+            self.0.schemas[self.1 as usize].clone(),
             parts,
             None,
             [],
@@ -337,23 +416,30 @@ impl SeriesSource for Scale {
 #[derive(Debug)]
 struct Partition {
     pool: Arc<Pool>,
+    layout: Layout,
+    /// `[template]`: this select's metric name.
+    names: Arc<Vec<StringViewArray>>,
     index: usize,
 }
 
 impl PartitionStream for Partition {
     fn schema(&self) -> &SchemaRef {
-        &self.pool.schema
+        &self.pool.schemas[self.layout as usize]
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let pool = self.pool.clone();
+        let names = self.names.clone();
+        let layout = self.layout;
         let p = self.index;
         let group = pool.shape.group;
         // Block-major, then template, then groups of that template's IDs.
         let batches = (0..pool.blocks.len()).flat_map(move |b| {
             let pool = pool.clone();
+            let names = names.clone();
             (0..TEMPLATES).flat_map(move |t| {
                 let pool = pool.clone();
+                let names = names.clone();
                 let groups = if pool.slabs[t][b].chunks == 0 {
                     0
                 } else {
@@ -361,19 +447,27 @@ impl PartitionStream for Partition {
                 };
                 (0..groups).map(move |g| {
                     let ids = &pool.ids[p][t];
-                    pool.batch(b, t, &ids[g * group..((g + 1) * group).min(ids.len())])
+                    let ids = &ids[g * group..((g + 1) * group).min(ids.len())];
+                    pool.batch(layout, b, t, &names[t], ids)
                 })
             })
         });
         Box::pin(RecordBatchStreamAdapter::new(
-            self.pool.schema.clone(),
+            self.schema().clone(),
             futures::stream::iter(batches),
         ))
     }
 }
 
 impl Pool {
-    fn batch(&self, b: usize, t: usize, ids: &[u64]) -> Result<RecordBatch> {
+    fn batch(
+        &self,
+        layout: Layout,
+        b: usize,
+        t: usize,
+        name: &StringViewArray,
+        ids: &[u64],
+    ) -> Result<RecordBatch> {
         let slab = &self.slabs[t][b];
         let rows = ids.len() * slab.chunks;
         let samples = ListArray::try_new(
@@ -392,25 +486,28 @@ impl Pool {
         }
         let instance =
             StringViewArray::try_new(ScalarBuffer::from(views), Vec::<Buffer>::new(), None)?;
-        let labels = StructArray::try_new(
-            self.label_fields.clone(),
-            vec![
-                Arc::new(self.names.slice(0, rows)),
-                Arc::new(instance),
-                Arc::new(self.jobs[t % JOBS].slice(0, rows)),
-            ],
-            None,
-        )?;
+        let name: ArrayRef = Arc::new(name.slice(0, rows));
+        let job: ArrayRef = Arc::new(self.jobs[t % JOBS].slice(0, rows));
+        let labels = match layout {
+            Layout::Labels => vec![name.clone(), Arc::new(instance), job],
+            Layout::Column => vec![Arc::new(instance), job],
+        };
+        let labels =
+            StructArray::try_new(self.label_fields[layout as usize].clone(), labels, None)?;
         let [start, end] = &self.block_columns[b];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(labels),
+            Arc::new(samples),
+            start.slice(0, rows),
+            end.slice(0, rows),
+        ];
+        if layout == Layout::Column {
+            columns.push(name);
+        }
+        columns.push(Arc::new(UInt64Array::from(series)));
         Ok(RecordBatch::try_new(
-            self.schema.clone(),
-            vec![
-                Arc::new(labels),
-                Arc::new(samples),
-                start.slice(0, rows),
-                end.slice(0, rows),
-                Arc::new(UInt64Array::from(series)),
-            ],
+            self.schemas[layout as usize].clone(),
+            columns,
         )?)
     }
 }

@@ -1078,60 +1078,185 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         })
     }
 
+    /// Each query's answer under the first layout to run it, so the other
+    /// layout must reproduce it exactly.
+    static ANSWERS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    /// What the check reads off a drained answer, one batch at a time: a
+    /// 100k-series answer would not fit next to its decoded copies.
+    #[derive(Default)]
+    struct Answer {
+        series: std::collections::HashSet<u64>,
+        points: usize,
+        /// Order-insensitive: partitions finish in any order.
+        print: u64,
+    }
+
+    impl Answer {
+        /// Labels hash without empty values: an emptied `__name__` field is
+        /// an absent label.
+        fn add(&mut self, batch: &datafusion::arrow::array::RecordBatch) {
+            use datafusion::arrow::array::AsArray;
+            use std::hash::{Hash, Hasher};
+            let labels = batch
+                .column_by_name(promql_engine::series::LABELS)
+                .unwrap()
+                .as_struct();
+            let samples = batch
+                .column_by_name(promql_engine::series::SAMPLES)
+                .unwrap()
+                .as_list::<i32>();
+            for row in 0..batch.num_rows() {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for (field, column) in labels.fields().iter().zip(labels.columns()) {
+                    let value = column.as_string_view().value(row);
+                    if !value.is_empty() {
+                        (field.name(), value).hash(&mut h);
+                    }
+                }
+                let series = h.finish();
+                self.series.insert(series);
+                let points = samples.value(row);
+                let points = points.as_struct();
+                let ts = points
+                    .column(0)
+                    .as_primitive::<datafusion::arrow::datatypes::TimestampMillisecondType>();
+                let vs = points
+                    .column(1)
+                    .as_primitive::<datafusion::arrow::datatypes::Float64Type>();
+                self.points += ts.len();
+                for i in 0..ts.len() {
+                    (ts.value(i), vs.value(i).to_bits()).hash(&mut h);
+                }
+                self.print = self.print.wrapping_add(h.finish());
+            }
+        }
+    }
+
+    const REGEX: &str = r#"{__name__=~"http_(requests|errors)_total"}"#;
     for (idx, (sname, series)) in scale_shapes().into_iter().enumerate() {
-        for (qname, query, rows) in [
-            ("sum_rate_5m", "sum(rate(http_requests_total[5m]))", 1),
+        // (name, query, selects, result series, whether every one answers
+        // every step): templates with a scrape gap leave steps empty unless
+        // an aggregation covers them.
+        let queries: Vec<(&str, String, u64, usize, bool)> = vec![
+            ("sum_rate_5m", "sum(rate(http_requests_total[5m]))".into(), 1, 1, true),
             (
                 "sum_by_job_rate_5m",
-                "sum by (job) (rate(http_requests_total[5m]))",
+                "sum by (job) (rate(http_requests_total[5m]))".into(),
+                1,
                 scale::JOBS,
+                true,
             ),
             (
                 "sum_by_job_max_over_time_5m",
-                "sum by (job) (max_over_time(http_requests_total[5m]))",
+                "sum by (job) (max_over_time(http_requests_total[5m]))".into(),
+                1,
                 scale::JOBS,
+                true,
             ),
-        ] {
-            let name = format!("EngineScale/query={qname}/series={sname}");
-            let mut checked = false;
-            suite = suite.bench(name.clone(), move |b| {
-                let engine = async_engine();
-                let rt = rt();
-                let source = source(idx, series, grid);
-                let run = |ctx: &Arc<TaskContext>| -> Vec<datafusion::arrow::array::RecordBatch> {
-                    rt.block_on(async {
-                        let prepared = engine.prepare_async(source, query, &range).await.unwrap();
-                        let plan = reset_plan_states(prepared.physical_plan().clone()).unwrap();
-                        datafusion::physical_plan::collect(plan, ctx.clone())
-                            .await
-                            .unwrap()
-                    })
-                };
-                if !checked {
-                    // The public path sorts by label set, so coalesce sees
-                    // each series' per-block rows side by side.
-                    let out = rt
-                        .block_on(engine.range_query_async(source, query, &range))
-                        .unwrap();
-                    let decoded = promql_engine::series::coalesce(
-                        promql_engine::series::decode(&out).unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(decoded.len(), rows, "{name}");
-                    assert_eq!(points(&out), rows * steps, "{name}");
-                    checked = true;
-                }
-                let (ctx, pool) = tracked_ctx();
-                b.set_bytes(source.samples() * SAMPLE_BYTES);
-                b.report_allocs();
-                while b.keep_running() {
-                    black_box(run(black_box(&ctx)));
-                }
-                println!(
-                    "# {name} peak pool {:.1} MiB",
-                    pool.peak.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+            // The name matters from here on. `rate` drops it at once: no
+            // operator above reads it.
+            ("rate_5m", "rate(http_requests_total[5m])".into(), 1, series, false),
+            // Delayed removal keeps the name `rate` marked, and the rewrite
+            // reads it: the one shape here that needs `__name__` per series.
+            (
+                "label_replace_name",
+                r#"sum by (job, metric) (label_replace(rate(http_requests_total[5m]), "metric", "$1", "__name__", "http_(.*)"))"#
+                    .into(),
+                1,
+                scale::JOBS,
+                true,
+            ),
+            // Two metrics over the same series: matching ignores the name and
+            // the arithmetic drops it.
+            (
+                "binary_div",
+                "rate(http_requests_total[5m]) / rate(http_errors_total[5m])".into(),
+                2,
+                series,
+                false,
+            ),
+            // A regex on the name selects both metrics; the store matches it.
+            (
+                "regex_sum_by_job_rate_5m",
+                format!("sum by (job) (rate({REGEX}[5m]))"),
+                1,
+                scale::JOBS,
+                true,
+            ),
+            // Grouping by the name reads it from every series.
+            (
+                "regex_count_by_name",
+                format!("count by (__name__) ({REGEX})"),
+                1,
+                2,
+                true,
+            ),
+        ];
+        for (qname, query, selects, rows, full) in queries {
+            for layout in [scale::Layout::Labels, scale::Layout::Column] {
+                let query = query.clone();
+                let name = format!(
+                    "EngineScale/query={qname}/layout={}/series={sname}",
+                    layout.as_str()
                 );
-            });
+                let mut checked = false;
+                suite = suite.bench(name.clone(), move |b| {
+                    let query = query.as_str();
+                    let engine = async_engine();
+                    let rt = rt();
+                    let source = &source(idx, series, grid).with_layout(layout);
+                    // Drains rather than collects: a 100k-series answer is
+                    // hundreds of MiB the query itself never holds.
+                    let run = |ctx: &Arc<TaskContext>, mut answer: Option<&mut Answer>| -> usize {
+                        rt.block_on(async {
+                            let prepared =
+                                engine.prepare_async(source, query, &range).await.unwrap();
+                            let plan = reset_plan_states(prepared.physical_plan().clone()).unwrap();
+                            let mut stream =
+                                datafusion::physical_plan::execute_stream(plan, ctx.clone())
+                                    .unwrap();
+                            let mut rows = 0;
+                            while let Some(batch) = stream.next().await {
+                                let batch = batch.unwrap();
+                                rows += batch.num_rows();
+                                if let Some(answer) = answer.as_deref_mut() {
+                                    answer.add(&batch);
+                                }
+                            }
+                            rows
+                        })
+                    };
+                    if !checked {
+                        let mut answer = Answer::default();
+                        run(&task_ctx(), Some(&mut answer));
+                        assert_eq!(answer.series.len(), rows, "{name}");
+                        if full {
+                            assert_eq!(answer.points, rows * steps, "{name}");
+                        }
+                        let print = answer.print;
+                        let mut answers = ANSWERS.lock().unwrap();
+                        let key = format!("{qname}/{sname}");
+                        match answers.iter().find(|(k, _)| *k == key) {
+                            Some((_, first)) => {
+                                assert_eq!(*first, print, "{name}: layouts disagree")
+                            }
+                            None => answers.push((key, print)),
+                        }
+                        checked = true;
+                    }
+                    let (ctx, pool) = tracked_ctx();
+                    b.set_bytes(selects * source.samples() * SAMPLE_BYTES);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        black_box(run(black_box(&ctx), None));
+                    }
+                    println!(
+                        "# {name} peak pool {:.1} MiB",
+                        pool.peak.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+                    );
+                });
+            }
         }
 
         let name = format!("EngineScale/source=drain/series={sname}");
@@ -1142,9 +1267,18 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             let hints =
                 SelectHints::range(grid.start_ms, grid.end_ms).with_window_ms(grid.window_ms);
             let ctx = task_ctx();
+            let matchers = [promql_parser::ast::LabelMatcher {
+                name: "__name__".into(),
+                op: promql_parser::ast::MatchOp::Equal,
+                value: scale::METRIC.into(),
+                pos_range: Default::default(),
+            }];
             let drain = || -> u64 {
                 rt.block_on(async {
-                    let plan = source.select(&state, &[], hints.clone()).await.unwrap();
+                    let plan = source
+                        .select(&state, &matchers, hints.clone())
+                        .await
+                        .unwrap();
                     let tasks: Vec<_> = (0..plan.properties().partitioning.partition_count())
                         .map(|p| {
                             let mut stream = plan.execute(p, ctx.clone()).unwrap();
