@@ -470,6 +470,7 @@ fn register_range_function<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             ("avg_over_time", Func::AvgOverTime, false),
             ("min_over_time", Func::MinOverTime, false),
             ("max_over_time", Func::MaxOverTime, false),
+            ("first_over_time", Func::FirstOverTime, false),
             ("last_over_time", Func::LastOverTime, false),
             ("present_over_time", Func::PresentOverTime, false),
             ("stddev_over_time", Func::StddevOverTime, false),

@@ -22,6 +22,7 @@ pub enum Func {
     MinOverTime,
     MaxOverTime,
     CountOverTime,
+    FirstOverTime,
     LastOverTime,
     PresentOverTime,
     StddevOverTime,
@@ -44,6 +45,7 @@ impl Func {
             "min_over_time" => Func::MinOverTime,
             "max_over_time" => Func::MaxOverTime,
             "count_over_time" => Func::CountOverTime,
+            "first_over_time" => Func::FirstOverTime,
             "last_over_time" => Func::LastOverTime,
             "present_over_time" => Func::PresentOverTime,
             "stddev_over_time" => Func::StddevOverTime,
@@ -67,6 +69,7 @@ impl Func {
             Func::MinOverTime => "min_over_time",
             Func::MaxOverTime => "max_over_time",
             Func::CountOverTime => "count_over_time",
+            Func::FirstOverTime => "first_over_time",
             Func::LastOverTime => "last_over_time",
             Func::PresentOverTime => "present_over_time",
             Func::StddevOverTime => "stddev_over_time",
@@ -96,10 +99,10 @@ impl Func {
         }
     }
 
-    /// Every range function drops `__name__` except `last_over_time`,
-    /// which "acts like offset" (`dropName` in `evalCall`).
+    /// Every range function drops `__name__` except `first_over_time` and
+    /// `last_over_time`, which "act like offset" (`dropName` in `evalCall`).
     pub fn drops_metric_name(&self) -> bool {
-        !matches!(self, Func::LastOverTime)
+        !matches!(self, Func::FirstOverTime | Func::LastOverTime)
     }
 }
 
@@ -201,6 +204,9 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         Func::MinOverTime => math::min_of(w.vs),
         Func::MaxOverTime => math::max_of(w.vs),
         Func::CountOverTime => Some(w.vs.len() as f64),
+        // `funcFirstOverTime`: the oldest float in the window. Upstream
+        // weighs it against the oldest histogram; floats only here.
+        Func::FirstOverTime => Some(w.vs[0]),
         Func::LastOverTime => Some(w.vs[w.vs.len() - 1]),
         Func::PresentOverTime => Some(1.0),
         Func::StddevOverTime => Some(math::variance_of(w.vs).sqrt()),
@@ -1074,6 +1080,7 @@ mod tests {
         assert_eq!(one(Func::MinOverTime), 2.0);
         assert_eq!(one(Func::MaxOverTime), 11.0);
         assert_eq!(one(Func::CountOverTime), 10.0);
+        assert_eq!(one(Func::FirstOverTime), 2.0);
         assert_eq!(one(Func::LastOverTime), 11.0);
         assert_eq!(one(Func::Changes), 9.0);
         assert_eq!(one(Func::Resets), 0.0);
@@ -1082,6 +1089,20 @@ mod tests {
         // 2..=11 in steps of one: the variance of ten consecutive integers.
         assert_eq!(one(Func::StdvarOverTime), 8.25);
         assert_eq!(one(Func::StddevOverTime), 8.25f64.sqrt());
+    }
+
+    /// `counter()` is monotonic, so in the family above the first sample is
+    /// also the minimum. `funcFirstOverTime` takes `Floats[0]`: pin it on a
+    /// window whose oldest, smallest and last samples differ, and on a
+    /// leading NaN (a sample) and stale marker (not one).
+    #[test]
+    fn first_over_time_is_the_oldest_sample_not_the_smallest() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let ts = [60 * S, 120 * S, 180 * S, 240 * S];
+        let first = |vs: [f64; 4]| run(Func::FirstOverTime, &ts, &vs, at_5m())[0].1;
+        assert_eq!(first([5.0, 2.0, 9.0, 3.0]), 5.0);
+        assert!(first([f64::NAN, 2.0, 9.0, 3.0]).is_nan());
+        assert_eq!(first([stale, 2.0, 9.0, 3.0]), 2.0);
     }
 
     /// The window's edges decide what the variance sees: a single sample is
@@ -1170,7 +1191,7 @@ mod tests {
     /// recomputes both bounds per step with `partition_point`, so it
     /// pins each walk against an independent oracle rather than
     /// against itself.
-    const ALL: [Func; 17] = [
+    const ALL: [Func; 18] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -1181,6 +1202,7 @@ mod tests {
         Func::MinOverTime,
         Func::MaxOverTime,
         Func::CountOverTime,
+        Func::FirstOverTime,
         Func::LastOverTime,
         Func::PresentOverTime,
         Func::StddevOverTime,
