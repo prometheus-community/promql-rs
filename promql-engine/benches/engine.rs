@@ -985,8 +985,9 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
 /// every batch of the same select, in parallel per partition, and counts
 /// rows: the generator's own cost, to read next to each query's. A query
 /// case prepares (including the select) and drains the physical plan on a
-/// multi-threaded runtime; result finalization is skipped, which for these
-/// 1- and 16-series answers costs nothing measurable.
+/// runtime of two workers over two source partitions; result finalization
+/// is skipped, which for these 1- and 16-series answers costs nothing
+/// measurable.
 ///
 /// `MB/s` counts 16 bytes per ingested sample, so samples per second is
 /// `MB/s × 62_500`. After each run the case prints a `# … peak pool` comment
@@ -1033,10 +1034,16 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     }
     type DFResult<T> = datafusion::error::Result<T>;
 
+    /// Source partitions and runtime workers, fixed rather than taken from
+    /// the host so a case measures the same batch layout and parallelism on
+    /// any machine. `-cpu` does not reach either.
+    const PARALLELISM: usize = 2;
+
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(PARALLELISM)
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1068,13 +1075,11 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     static SOURCES: [OnceLock<scale::Scale>; 3] =
         [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     fn source(idx: usize, series: usize, grid: scale::Grid) -> &'static scale::Scale {
+        // About 425 MB of slabs, built once for every shape.
+        static TEMPLATES: OnceLock<Arc<scale::Templates>> = OnceLock::new();
         SOURCES[idx].get_or_init(|| {
-            scale::Scale::new(scale::Shape {
-                series,
-                group: 64,
-                partitions: std::thread::available_parallelism().map_or(1, |n| n.get()),
-                grid,
-            })
+            let templates = TEMPLATES.get_or_init(|| scale::Templates::new(grid, 64));
+            scale::Scale::new(templates, series, PARALLELISM)
         })
     }
 

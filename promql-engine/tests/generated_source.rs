@@ -126,12 +126,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         window_ms: 300_000,
         block_ms: 3_600_000,
     };
-    let source = scale::Scale::new(scale::Shape {
-        series: SERIES as usize,
-        group: 8,
-        partitions: 2,
-        grid,
-    });
+    let source = scale::Scale::new(&scale::Templates::new(grid, 8), SERIES as usize, 2);
     let memory = MemorySeriesSource::try_new(
         (0..SERIES)
             .map(|id| {

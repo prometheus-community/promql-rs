@@ -42,7 +42,7 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::series::{labels_type, sample_fields, sample_item, schema, Block, SERIES_ID};
 use promql_engine::{SelectHints, SeriesSource};
-use promql_parser::ast::LabelMatcher;
+use promql_parser::ast::{LabelMatcher, MatchOp};
 
 pub const METRIC: &str = "http_requests_total";
 pub const TEMPLATES: usize = 64;
@@ -61,15 +61,6 @@ pub struct Grid {
     pub end_ms: i64,
     pub window_ms: i64,
     pub block_ms: i64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Shape {
-    pub series: usize,
-    /// Series per batch, and copies per slab.
-    pub group: usize,
-    pub partitions: usize,
-    pub grid: Grid,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -188,36 +179,30 @@ impl Slab {
     }
 }
 
+/// Everything a batch shares that does not depend on the series count: the
+/// slabs, the constant label columns and the block columns. Every shape over
+/// the same grid shares one, so the opt-in shapes do not each hold their own
+/// copy of the same few hundred MB of slabs.
 #[derive(Debug)]
-struct Pool {
-    shape: Shape,
+pub struct Templates {
+    grid: Grid,
+    /// Series per batch, and copies per slab.
+    group: usize,
     schema: SchemaRef,
     label_fields: Fields,
     item: FieldRef,
     blocks: Vec<Block>,
     /// `[template][block]`.
     slabs: Vec<Vec<Slab>>,
-    /// `[partition][template]`: the IDs of that template in that partition.
-    ids: Vec<Vec<Vec<u64>>>,
-    /// Indexed by ID; every instance value fits a 12-byte inline view.
-    instance_views: Vec<u128>,
     names: StringViewArray,
     /// `[job]`.
     jobs: Vec<StringViewArray>,
     /// `[block]`: start and end columns.
     block_columns: Vec<[ArrayRef; 2]>,
-    rows: u64,
-    samples: u64,
 }
 
-/// The production-scale source. Construction builds everything a batch
-/// shares; `select` and execution only slice it.
-#[derive(Debug, Clone)]
-pub struct Scale(Arc<Pool>);
-
-impl Scale {
-    pub fn new(shape: Shape) -> Self {
-        let grid = shape.grid;
+impl Templates {
+    pub fn new(grid: Grid, group: usize) -> Arc<Self> {
         let names: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
         let base = schema(&names);
         let mut fields = base.fields().to_vec();
@@ -238,17 +223,58 @@ impl Scale {
                         let hi = (block.end_ms - 1).min(grid.end_ms);
                         let a = ts.partition_point(|&x| x < lo);
                         let b = ts.partition_point(|&x| x <= hi);
-                        Slab::new(&ts[a..b], &vs[a..b], a, shape.group)
+                        Slab::new(&ts[a..b], &vs[a..b], a, group)
                     })
                     .collect()
             })
             .collect();
 
-        let mut ids = vec![vec![Vec::new(); TEMPLATES]; shape.partitions];
-        for id in 0..shape.series as u64 {
-            ids[id as usize % shape.partitions][template_of(id)].push(id);
+        let max_rows = group * slabs.iter().flatten().map(|s| s.chunks).max().unwrap_or(0);
+        let names_column = StringViewArray::from(vec![METRIC; max_rows]);
+        let jobs = (0..JOBS)
+            .map(|j| StringViewArray::from(vec![job_of(j); max_rows]))
+            .collect();
+        let block_columns = blocks.iter().map(|b| b.columns(max_rows)).collect();
+
+        Arc::new(Self {
+            grid,
+            group,
+            schema,
+            label_fields,
+            item: sample_item(),
+            blocks,
+            slabs,
+            names: names_column,
+            jobs,
+            block_columns,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Pool {
+    t: Arc<Templates>,
+    /// `[partition][template]`: the IDs of that template in that partition.
+    ids: Vec<Vec<Vec<u64>>>,
+    /// Indexed by ID; every instance value fits a 12-byte inline view.
+    instance_views: Vec<u128>,
+    rows: u64,
+    samples: u64,
+}
+
+/// The production-scale source. Construction builds the per-series IDs and
+/// instance views over shared [`Templates`]; `select` and execution only
+/// slice them.
+#[derive(Debug, Clone)]
+pub struct Scale(Arc<Pool>);
+
+impl Scale {
+    pub fn new(templates: &Arc<Templates>, series: usize, partitions: usize) -> Self {
+        let mut ids = vec![vec![Vec::new(); TEMPLATES]; partitions];
+        for id in 0..series as u64 {
+            ids[id as usize % partitions][template_of(id)].push(id);
         }
-        let instance_views = (0..shape.series as u64)
+        let instance_views = (0..series as u64)
             .map(|id| {
                 let s = instance_of(id);
                 assert!(s.len() <= 12, "instance values stay inline");
@@ -256,33 +282,18 @@ impl Scale {
             })
             .collect();
 
-        let max_rows = shape.group * slabs.iter().flatten().map(|s| s.chunks).max().unwrap_or(0);
-        let names_column = StringViewArray::from(vec![METRIC; max_rows]);
-        let jobs = (0..JOBS)
-            .map(|j| StringViewArray::from(vec![job_of(j); max_rows]))
-            .collect();
-        let block_columns = blocks.iter().map(|b| b.columns(max_rows)).collect();
-
         let mut rows = 0u64;
         let mut samples = 0u64;
-        for (t, per_block) in slabs.iter().enumerate() {
+        for (t, per_block) in templates.slabs.iter().enumerate() {
             let count: u64 = ids.iter().map(|p| p[t].len() as u64).sum();
             rows += count * per_block.iter().map(|s| s.chunks as u64).sum::<u64>();
             samples += count * per_block.iter().map(|s| s.samples as u64).sum::<u64>();
         }
 
         Self(Arc::new(Pool {
-            shape,
-            schema,
-            label_fields,
-            item: sample_item(),
-            blocks,
-            slabs,
+            t: templates.clone(),
             ids,
             instance_views,
-            names: names_column,
-            jobs,
-            block_columns,
             rows,
             samples,
         }))
@@ -302,20 +313,27 @@ impl Scale {
 
 #[async_trait]
 impl SeriesSource for Scale {
-    /// Every series matches: the bench only asks for [`METRIC`].
+    /// Every series matches [`METRIC`], the only selector this source
+    /// answers; anything else would silently get the wrong data.
     async fn select(
         &self,
         _state: &dyn Session,
-        _matchers: &[LabelMatcher],
+        matchers: &[LabelMatcher],
         hints: SelectHints,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let grid = self.0.shape.grid;
+        assert!(
+            matchers
+                .iter()
+                .all(|m| m.name == "__name__" && m.op == MatchOp::Equal && m.value == METRIC),
+            "this source only answers {METRIC} without label matchers, got {matchers:?}"
+        );
+        let grid = self.0.t.grid;
         assert!(
             (hints.start_ms, hints.end_ms, hints.window_ms)
                 == (grid.start_ms, grid.end_ms, grid.window_ms),
             "the slabs are cut for one select: {grid:?}, got {hints:?}"
         );
-        let parts = (0..self.0.shape.partitions)
+        let parts = (0..self.0.ids.len())
             .map(|p| {
                 Arc::new(Partition {
                     pool: self.0.clone(),
@@ -324,7 +342,7 @@ impl SeriesSource for Scale {
             })
             .collect();
         Ok(Arc::new(StreamingTableExec::try_new(
-            self.0.schema.clone(),
+            self.0.t.schema.clone(),
             parts,
             None,
             [],
@@ -342,19 +360,19 @@ struct Partition {
 
 impl PartitionStream for Partition {
     fn schema(&self) -> &SchemaRef {
-        &self.pool.schema
+        &self.pool.t.schema
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let pool = self.pool.clone();
         let p = self.index;
-        let group = pool.shape.group;
+        let group = pool.t.group;
         // Block-major, then template, then groups of that template's IDs.
-        let batches = (0..pool.blocks.len()).flat_map(move |b| {
+        let batches = (0..pool.t.blocks.len()).flat_map(move |b| {
             let pool = pool.clone();
             (0..TEMPLATES).flat_map(move |t| {
                 let pool = pool.clone();
-                let groups = if pool.slabs[t][b].chunks == 0 {
+                let groups = if pool.t.slabs[t][b].chunks == 0 {
                     0
                 } else {
                     pool.ids[p][t].len().div_ceil(group)
@@ -366,7 +384,7 @@ impl PartitionStream for Partition {
             })
         });
         Box::pin(RecordBatchStreamAdapter::new(
-            self.pool.schema.clone(),
+            self.pool.t.schema.clone(),
             futures::stream::iter(batches),
         ))
     }
@@ -374,10 +392,10 @@ impl PartitionStream for Partition {
 
 impl Pool {
     fn batch(&self, b: usize, t: usize, ids: &[u64]) -> Result<RecordBatch> {
-        let slab = &self.slabs[t][b];
+        let slab = &self.t.slabs[t][b];
         let rows = ids.len() * slab.chunks;
         let samples = ListArray::try_new(
-            self.item.clone(),
+            self.t.item.clone(),
             slab.offsets.slice(0, rows),
             slab.entries.clone(),
             None,
@@ -393,17 +411,17 @@ impl Pool {
         let instance =
             StringViewArray::try_new(ScalarBuffer::from(views), Vec::<Buffer>::new(), None)?;
         let labels = StructArray::try_new(
-            self.label_fields.clone(),
+            self.t.label_fields.clone(),
             vec![
-                Arc::new(self.names.slice(0, rows)),
+                Arc::new(self.t.names.slice(0, rows)),
                 Arc::new(instance),
-                Arc::new(self.jobs[t % JOBS].slice(0, rows)),
+                Arc::new(self.t.jobs[t % JOBS].slice(0, rows)),
             ],
             None,
         )?;
-        let [start, end] = &self.block_columns[b];
+        let [start, end] = &self.t.block_columns[b];
         Ok(RecordBatch::try_new(
-            self.schema.clone(),
+            self.t.schema.clone(),
             vec![
                 Arc::new(labels),
                 Arc::new(samples),
