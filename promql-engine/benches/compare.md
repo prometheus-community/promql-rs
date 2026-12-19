@@ -36,8 +36,10 @@ AFTER_TARGET="$AFTER/target"
    [measurement boundaries](README.md#measurement-boundaries) before comparing.
    To measure kernels instead, use `--bench kernels` throughout this procedure.
 3. Set `BENCH_ID` to the chosen ID, such as
-   `EngineQuery/query=rate_5m/range=range_1h/shape=1000x1000`. Pass `--exact` so
-   substring matches do not run or profile unrelated cases.
+   `EngineQuery/query=rate/series=10k/range=24h/step=5m`. Pass `--exact` so
+   substring matches do not run or profile unrelated cases. An `EngineQuery`
+   case outside the default size needs its `-series`, `-range` and `-step`
+   flags next to `-bench`, or `mise run bench-engine` with the same values.
 4. Check the fixture and accounting helpers on both revisions:
 
 ```sh

@@ -12,17 +12,21 @@ The benchmark targets measure different parts of query evaluation:
   metric), with matching `benchfmt` names and `pkg` header so
   `benchstat go.txt rust.txt` compares both engines side-by-side
   (`promql-parser/benches/go_compare.rs` does the same for `BenchmarkParser`).
-- [`engine.rs`](engine.rs)'s `EngineScale` times 24h queries at a 5m step over
-  100k series, and over 500k and 2M with `PROMQL_BENCH_SCALE=500k,2M` (or
-  `all`), with input from the streaming source in
-  [`support/scale.rs`](support/scale.rs). Each shape has a `source=drain` case
-  that pulls the same batches without a query, so the generator's share of a
-  query's time reads off directly; it should stay near one percent. Run it
-  with `-benchtime 1x`: 2M takes minutes per iteration. `MB/s` counts 16 bytes
-  per ingested sample, and a `# … peak pool` line just above each query case's
-  result gives the DataFusion memory pool's high water. A duration
-  `-benchtime` prints extra peak lines during calibration. Partitions and
-  workers are fixed at 2, so results compare across machines.
+- [`engine.rs`](engine.rs)'s `EngineQuery` times the queries of
+  [`queries.toml`](queries.toml), one per evaluation path in the engine, with
+  input from the streaming source in [`support/scale.rs`](support/scale.rs).
+  `mise run bench-engine` runs every entry at 10k series over 24h at a 5m step;
+  name entries (`rate,sum_by_job`) or a one-off `name=expr` to run only those,
+  and `--series 10,100k,2M`, `--range` and `--step` to change the size. Each
+  series count has a `source=drain` case that pulls the batches of a `[5m]`
+  select without a query, so the generator's share of a query's time reads off
+  directly; it should stay near one percent. `MB/s` counts 16 bytes per sample
+  the query's selects hand over, and a `# … peak pool` line just above each
+  query case's result gives the DataFusion memory pool's high water. A
+  duration `-benchtime` prints extra peak lines during calibration.
+  Partitions and workers are fixed at 2, so results compare across machines.
+  A query path the catalog misses gets an entry there, with the plan text
+  that `tests/bench_queries.rs` checks it reaches.
 - [`memory.rs`](memory.rs) measures heap use for individual queries, not
   execution time.
 

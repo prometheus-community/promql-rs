@@ -128,7 +128,8 @@ test-binary or benchmark flags need two separators:
 mise run test -p promql-parser
 mise run test -p promql-parser -- -- --nocapture
 mise run bench -- -- -benchtime 1s -count 6 -cpu 2 -benchmem | tee bench.txt
-mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEngineScale' -benchtime 1x -count 3
+mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEnginePlan' -count 6
+mise run bench-engine rate,sum_by_job --series 100k   # see promql-engine/benches/README.md
 ```
 
 The [CI workflow](.github/workflows/ci.yml) defines the full checks and their
