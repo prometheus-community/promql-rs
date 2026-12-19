@@ -990,14 +990,17 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
 /// measurable.
 ///
 /// `MB/s` counts 16 bytes per ingested sample, so samples per second is
-/// `MB/s × 62_500`. After each run the case prints a `# … peak pool` comment
+/// `MB/s × 62_500`. Each run of a query case prints a `# … peak pool` comment
 /// line, which `benchstat` ignores: the high water of DataFusion memory
-/// reservations, not RSS.
+/// reservations, not RSS. benchfmt writes the result line after the run
+/// returns, so the comment comes just above the result it belongs to, and a
+/// duration `-benchtime` prints one more per calibration pass; use `-benchtime
+/// Nx`. Planning and execution are both fixed at `PARALLELISM` partitions.
 fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::SessionContext;
-    use promql_engine::SelectHints;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use promql_engine::{ExecutionOptions, SelectHints};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Unbounded, like DataFusion's default pool, but remembering its peak.
@@ -1056,7 +1059,31 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             .with_memory_pool(pool.clone())
             .build_arc()
             .unwrap();
-        (Arc::new(TaskContext::default().with_runtime(runtime)), pool)
+        // Execution reads the batch size and partition count from here, not
+        // from the engine that planned the query.
+        let config = SessionConfig::new().with_target_partitions(PARALLELISM);
+        let ctx = TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(runtime);
+        (Arc::new(ctx), pool)
+    }
+
+    /// `async_engine` plans upper aggregations as wide as the host has
+    /// cores; this one plans them `PARALLELISM` wide.
+    fn engine() -> &'static Engine {
+        static ENGINE: OnceLock<Engine> = OnceLock::new();
+        ENGINE.get_or_init(|| {
+            Engine::with_options(
+                EngineOptions::new()
+                    .with_parser_options(ParserOptions::all())
+                    .with_delayed_name_removal(true)
+                    .with_execution_options(
+                        ExecutionOptions::new().with_target_partitions(
+                            std::num::NonZeroUsize::new(PARALLELISM).unwrap(),
+                        ),
+                    ),
+            )
+        })
     }
 
     const MINUTE_MS: i64 = 60_000;
@@ -1100,7 +1127,7 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             let name = format!("EngineScale/query={qname}/series={sname}");
             let mut checked = false;
             suite = suite.bench(name.clone(), move |b| {
-                let engine = async_engine();
+                let engine = engine();
                 let rt = rt();
                 let source = source(idx, series, grid);
                 let run = |ctx: &Arc<TaskContext>| -> Vec<datafusion::arrow::array::RecordBatch> {
@@ -1140,10 +1167,11 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         }
 
         let name = format!("EngineScale/source=drain/series={sname}");
+        let state = SessionContext::new().state();
+        let mut checked = false;
         suite = suite.bench(name, move |b| {
             let rt = rt();
             let source = source(idx, series, grid);
-            let state = SessionContext::new().state();
             let hints =
                 SelectHints::range(grid.start_ms, grid.end_ms).with_window_ms(grid.window_ms);
             let ctx = task_ctx();
@@ -1169,7 +1197,10 @@ fn register_scale<'a>(mut suite: Suite<'a>) -> Suite<'a> {
                     rows
                 })
             };
-            assert_eq!(drain(), source.rows());
+            if !checked {
+                assert_eq!(drain(), source.rows());
+                checked = true;
+            }
             b.set_bytes(source.samples() * SAMPLE_BYTES);
             b.report_allocs();
             while b.keep_running() {

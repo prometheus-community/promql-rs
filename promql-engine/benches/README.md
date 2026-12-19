@@ -19,8 +19,10 @@ The benchmark targets measure different parts of query evaluation:
   that pulls the same batches without a query, so the generator's share of a
   query's time reads off directly; it should stay near one percent. Run it
   with `-benchtime 1x`: 2M takes minutes per iteration. `MB/s` counts 16 bytes
-  per ingested sample, and a `# … peak pool` line after each query case gives
-  the DataFusion memory pool's high water.
+  per ingested sample, and a `# … peak pool` line just above each query case's
+  result gives the DataFusion memory pool's high water. A duration
+  `-benchtime` prints extra peak lines during calibration. Partitions and
+  workers are fixed at 2, so results compare across machines.
 - [`memory.rs`](memory.rs) measures heap use for individual queries, not
   execution time.
 

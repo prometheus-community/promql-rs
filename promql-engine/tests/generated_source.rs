@@ -111,7 +111,7 @@ mod scale;
 /// sharing its sample buffers instead of building them per batch.
 #[tokio::test]
 async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::num::NonZeroU64;
 
     use datafusion::arrow::array::{Array, AsArray, RecordBatch};
@@ -126,7 +126,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         window_ms: 300_000,
         block_ms: 3_600_000,
     };
-    let source = scale::Scale::new(&scale::Templates::new(grid, 8), SERIES as usize, 2);
+    let source = scale::Scale::new(&scale::Templates::new(grid, 2), SERIES as usize, 2);
     let memory = MemorySeriesSource::try_new(
         (0..SERIES)
             .map(|id| {
@@ -152,15 +152,20 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
 
     let ctx = SessionContext::new();
     let hints = SelectHints::range(grid.start_ms, grid.end_ms).with_window_ms(grid.window_ms);
-    type Samples = BTreeMap<(i64, String), Vec<(i64, u64)>>;
-    // Rows by (block_start, instance), chunks appended in arrival order.
+    type Labels = Vec<(String, String)>;
+    type Samples = BTreeMap<(i64, i64, Labels), Vec<(i64, u64)>>;
+    // Rows by block edges and full label set, chunks in arrival order.
     fn gather(batches: &[RecordBatch], into: &mut Samples) {
         for batch in batches {
             for row in 0..batch.num_rows() {
                 let block = block_of(batch, row);
                 let decoded = series::decode(&[batch.slice(row, 1)]).unwrap();
                 let s = &decoded[0];
-                into.entry((block.start_ms, s.label("instance").to_owned()))
+                let labels = s
+                    .labels()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                into.entry((block.start_ms, block.end_ms, labels))
                     .or_default()
                     .extend(
                         s.timestamps()
@@ -181,7 +186,9 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
     let mut got = Samples::new();
     let (mut rows, mut samples) = (0u64, 0u64);
     let mut entries = HashSet::new();
-    for part in &parts {
+    // An identity stays in one partition throughout the selection.
+    let mut owner = HashMap::new();
+    for (p, part) in parts.iter().enumerate() {
         // Blocks ascend; within one, an ID's chunks are contiguous, never
         // reopened, chronological and at most one head chunk long.
         let mut block = i64::MIN;
@@ -203,6 +210,11 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
                 let chunk = &chunk[0];
                 assert!((1..=scale::CHUNK).contains(&chunk.timestamps().len()));
                 let id = ids.value(row);
+                assert_eq!(
+                    *owner.entry(id).or_insert(p),
+                    p,
+                    "ID {id} in two partitions"
+                );
                 assert_eq!(chunk.label("instance"), scale::instance_of(id));
                 let first = chunk.timestamps()[0];
                 match current {
