@@ -59,6 +59,11 @@ expr = "predict_linear(http_requests_total[5m] @ end(), 3600)"
 kernel = 'SeriesEval: predict_linear(samples[5m] @ '
 
 [[query]]
+name = "quantile_over_time"
+expr = "quantile_over_time(0.95, http_requests_total[5m])"
+kernel = 'SeriesEval: quantile_over_time(0.95, samples[5m], '
+
+[[query]]
 name = "rate_anchored"
 expr = "rate(http_requests_total[5m] anchored)"
 kernel = 'SeriesEval: rate(samples[5m] anchored, '

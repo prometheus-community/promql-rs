@@ -417,6 +417,48 @@ pub fn max_add_each(cur: &mut [f64], values: &[f64]) {
     }
 }
 
+/// Linearly interpolated `q`-quantile of `values`, `quantile` in Prometheus
+/// (`promql/quantile.go`).
+///
+/// Partitions `values` in place with `select_nth_unstable_by` under
+/// [`cmp_nan_first`] rather than sorting the whole slice. When both
+/// bracketing values have identical bits, returns `lower` directly so
+/// `lower * (1.0 - weight) + upper * weight` cannot round exact values
+/// (e.g. `1.1`, `±Inf`, `-0.0`, or subnormals) away from the sample bit pattern.
+pub fn quantile(q: f64, values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+
+    match q {
+        q if q.is_nan() => return f64::NAN,
+        q if q < 0.0 => return f64::NEG_INFINITY,
+        q if q > 1.0 => return f64::INFINITY,
+        _ => {}
+    }
+
+    let rank = q * (values.len() - 1) as f64;
+    let lower_idx = rank as usize;
+    let weight = rank.fract();
+
+    let (_, &mut lower, right) = values.select_nth_unstable_by(lower_idx, cmp_nan_first);
+    if weight == 0.0 {
+        return lower;
+    }
+    if lower.is_nan() {
+        return f64::NAN;
+    }
+
+    let Some(&upper) = right.iter().min_by(|a, b| cmp_nan_first(a, b)) else {
+        return lower;
+    };
+    if lower.to_bits() == upper.to_bits() {
+        return lower;
+    }
+
+    lower * (1.0 - weight) + upper * weight
+}
+
 /// One more value in each position's running variance.
 pub fn welford_add_each(means: &mut [f64], m2s: &mut [f64], counts: &mut [f64], values: &[f64]) {
     let n = values.len();
@@ -537,6 +579,18 @@ pub fn welford_merge_each(
         means[i] = w.mean;
         m2s[i] = w.m2;
         counts[i] = w.count;
+    }
+}
+
+/// Orders `f64` values like Prometheus's `quantile` (`promql/quantile.go`) and
+/// `vectorByValueHeap.Less` (`promql/engine.go`), where every `NaN` sorts
+/// before `-Inf`. Plain `f64::total_cmp` would place positive `NaN` after
+/// `+Inf`.
+#[inline]
+pub fn cmp_nan_first(a: &f64, b: &f64) -> std::cmp::Ordering {
+    match a.partial_cmp(b) {
+        Some(ord) => ord,
+        None => b.is_nan().cmp(&a.is_nan()),
     }
 }
 
@@ -1021,5 +1075,101 @@ mod tests {
         assert!(variance_of(&[1.0, f64::NAN, 3.0]).is_nan());
         assert!(variance_of(&[1.0, f64::INFINITY]).is_nan());
         assert!(variance_of(&[]).is_nan());
+    }
+
+    /// Ported from `functions.test` (`# Tests for quantile_over_time`) and
+    /// `aggregators.test` (`# Tests for quantile`).
+    #[test]
+    fn quantile_matches_upstream_corpus() {
+        let two = [0.0, 1.0];
+        let three = [2.0, 0.0, 1.0]; // unsorted to exercise sorting
+        let uneven = [4.0, 0.0, 1.0];
+
+        let cases: &[(f64, &[f64], f64)] = &[
+            (0.0, &two, 0.0),
+            (0.0, &three, 0.0),
+            (0.0, &uneven, 0.0),
+            (0.2, &two, 0.2),
+            (0.2, &three, 0.4),
+            (0.2, &uneven, 0.4),
+            (0.5, &two, 0.5),
+            (0.5, &three, 1.0),
+            (0.5, &uneven, 1.0),
+            (0.75, &two, 0.75),
+            (0.75, &three, 1.5),
+            (0.75, &uneven, 2.5),
+            (0.8, &two, 0.8),
+            (0.8, &three, 1.6),
+            (0.8, &uneven, 2.8),
+            (1.0, &two, 1.0),
+            (1.0, &three, 2.0),
+            (1.0, &uneven, 4.0),
+        ];
+
+        for &(q, input, want) in cases {
+            let mut buf = input.to_vec();
+            let got = quantile(q, &mut buf);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "quantile({q}, {input:?}) = {got}, want {want}"
+            );
+        }
+    }
+
+    /// `aggregators.test`: NaN sorts as the smallest value, below every finite
+    /// number and below `-Inf`, and interpolating with NaN yields NaN.
+    #[test]
+    fn quantile_sorts_nan_smallest() {
+        let mut buf = [0.0, 1.0, f64::NAN];
+        let got = quantile(0.8, &mut buf);
+        assert!((got - 0.6).abs() < 1e-12, "got {got}");
+
+        let mut buf = [0.0, 1.0, f64::NAN];
+        assert!(quantile(0.2, &mut buf).is_nan());
+
+        let mut buf = [0.0, 1.0, f64::NAN];
+        assert!(quantile(0.0, &mut buf).is_nan());
+
+        let mut buf = [0.0, 1.0, f64::NAN];
+        assert_eq!(quantile(1.0, &mut buf), 1.0);
+    }
+
+    /// `functions.test`: empty input, NaN / out-of-range `q`, exact-ranked and
+    /// mixed infinities, and bit-exact identical samples (including `-0.0`).
+    #[test]
+    fn quantile_edge_cases() {
+        assert!(quantile(0.5, &mut []).is_nan());
+        assert!(quantile(f64::NAN, &mut [0.0, 1.0]).is_nan());
+        assert_eq!(quantile(-1.0, &mut [0.0, 1.0]), f64::NEG_INFINITY);
+        assert_eq!(quantile(2.0, &mut [0.0, 1.0]), f64::INFINITY);
+
+        // Out-of-range and NaN quantiles still return ±Inf / NaN on a single-sample window.
+        assert_eq!(quantile(-1.0, &mut [7.0]), f64::NEG_INFINITY);
+        assert_eq!(quantile(2.0, &mut [7.0]), f64::INFINITY);
+        assert!(quantile(f64::NAN, &mut [7.0]).is_nan());
+        assert_eq!(quantile(0.5, &mut [7.0]), 7.0);
+
+        // Exact-ranked infinities must not become NaN.
+        assert_eq!(quantile(0.5, &mut [1.0, 2.0, f64::INFINITY]), 2.0);
+        assert_eq!(quantile(0.5, &mut [f64::NEG_INFINITY, 2.0, 3.0]), 2.0);
+        assert_eq!(quantile(0.5, &mut [1.0, f64::INFINITY]), f64::INFINITY);
+        assert_eq!(quantile(1.0, &mut [1.0, f64::INFINITY]), f64::INFINITY);
+        assert_eq!(quantile(0.5, &mut [f64::NEG_INFINITY]), f64::NEG_INFINITY);
+        assert_eq!(quantile(0.0, &mut [f64::NEG_INFINITY]), f64::NEG_INFINITY);
+        assert!(quantile(0.5, &mut [f64::NEG_INFINITY, f64::INFINITY]).is_nan());
+
+        // Identical samples avoid interpolation rounding, underflow, and preserve `-0.0`.
+        let same = 1.5990505637277868_f64;
+        assert_eq!(quantile(0.7, &mut [same; 3]).to_bits(), same.to_bits());
+        // Without the identical-bits shortcut, `1.1 * (1.0 - 0.3) + 1.1 * 0.3` rounds off by 1 ULP,
+        // and `tiny * 0.5 + tiny * 0.5` underflows to 0.0.
+        assert_eq!(quantile(0.3, &mut [1.1, 1.1]).to_bits(), 1.1_f64.to_bits());
+        let tiny = f64::from_bits(1);
+        assert_eq!(quantile(0.5, &mut [tiny, tiny]).to_bits(), tiny.to_bits());
+        assert_eq!(
+            quantile(0.5, &mut [-0.0, -0.0]).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(quantile(0.5, &mut [-0.0, 0.0]).to_bits(), 0.0_f64.to_bits());
     }
 }

@@ -201,6 +201,7 @@ extended_vectors = [
 ]
 fill-modifier = ["other + fill @ 0"]
 functions = [
+    "(quantile_over_time(2, (data[2m]))) @ 60000",
     "absent(a + b) @ 3000000",
     "absent(a and b) @ 3000000",
     "absent(http_requests) @ 3000000",
@@ -403,6 +404,16 @@ functions = [
     'present_over_time({job="grok"}[20m]) @ 1260000',
     'present_over_time({job="ingress"}[4m]) @ 300000',
     'present_over_time({job="ingress"}[4m]) @ 600000',
+    "quantile_over_time(-1, data[2m]) @ 60000",
+    "quantile_over_time(0, data[2m]) @ 60000",
+    'quantile_over_time(0, data{test="negative infinity"}[2m]) @ 60000',
+    "quantile_over_time(0.5, data[2m]) @ 60000",
+    "quantile_over_time(0.5, data[2m]) @ 60000 #2",
+    "quantile_over_time(0.75, data[2m]) @ 60000",
+    "quantile_over_time(0.8, data[2m]) @ 60000",
+    "quantile_over_time(1, data[2m]) @ 60000",
+    'quantile_over_time(1, data{test="positive infinity"}[2m]) @ 60000',
+    "quantile_over_time(2, data[2m]) @ 60000",
     "rate(calculate_rate_offset_total[10m] offset 5m) @ 3000000",
     "rate(calculate_rate_window_total[50m]) @ 3000000",
     'rate(http_requests_total{group="canary", instance="1", job="app-server"}[50m]) @ 3000000',
