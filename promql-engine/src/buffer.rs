@@ -26,7 +26,9 @@
 
 use crate::extended::advance_extended;
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, PureWindowOp, RangeOp, Sweep};
+use crate::range::{
+    advance_predict_linear, advance_quantile_over_time, advance_range, RangeOp, Sweep,
+};
 use crate::selector::{advance_selector, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
@@ -481,30 +483,18 @@ impl WindowBuffer {
     ) {
         match context.kernel() {
             Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
-            Kernel::Range(RangeOp::Func(func)) => advance_range(
-                self,
-                context,
-                ts,
-                vs,
-                PureWindowOp::Func(func),
-                budget,
-                emit,
-            ),
+            Kernel::Range(RangeOp::Func(func)) => {
+                advance_range(self, context, ts, vs, func, budget, emit)
+            }
             Kernel::Range(RangeOp::PredictLinear(seconds)) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
             }
             Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
                 advance_extended(self, context, ts, vs, op, budget, emit)
             }
-            Kernel::Range(RangeOp::QuantileOverTime(phi)) => advance_range(
-                self,
-                context,
-                ts,
-                vs,
-                PureWindowOp::QuantileOverTime(phi),
-                budget,
-                emit,
-            ),
+            Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+                advance_quantile_over_time(self, context, ts, vs, f64::from_bits(phi), budget, emit)
+            }
         }
     }
 
