@@ -17,7 +17,7 @@
 //!
 //! Recommended CLI invocation:
 //! ```sh
-//! cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 //!
 //! `EngineScale` takes seconds per iteration at 100k, so fix its iteration
@@ -25,7 +25,7 @@
 //! (`500k`, `2M`, a comma-separated list, or `all`); 2M takes minutes per
 //! iteration:
 //! ```sh
-//! PROMQL_BENCH_SCALE=all cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngineScale' -benchtime 1x -count 3 -cpu 2 -benchmem | tee ${bench}.txt
+//! PROMQL_BENCH_SCALE=all mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEngineScale' -benchtime 1x -count 3 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
 use std::hint::black_box;
