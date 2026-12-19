@@ -1,0 +1,155 @@
+# The queries `EngineQuery` times, one per evaluation path in the engine.
+#
+# A path is the code a query's time goes to: a range function that carries a
+# `Sweep` across steps (`rate`, `max_over_time`) costs differently from one
+# that refolds every window (`sum_over_time`), and an aggregation's lanes
+# differ by operator. Queries that share a path are listed under `covers`
+# rather than timed again. Wrapping operators read the bare selector, so an
+# operator's own cost is its case minus `selector`.
+#
+# `kernel` is text, or a list of texts, the query's logical plan
+# (`promql_engine::explain_plan`) must all contain; `tests/bench_queries.rs`
+# checks it, so a planner change cannot move an entry onto another path while
+# its benchmark keeps its name. Engine operators render as plan lines
+# (`SeriesEval: rate(…`), but elementwise, `label_replace` and binary
+# operators render as raw DataFusion calls, so their entries name the call
+# and its operator literals (`promql_binary(`, `Utf8("/")`) and leave out the
+# planner's generated aliases (`binary_0`), which can change without the
+# path changing. A short text such as `or` is a trap: `vector_selector`
+# contains it.
+#
+# The source answers only `http_requests_total` without label matchers. Its
+# series carry `instance` (one per series) and `job` (16 values). Every case
+# is a range query, whose plan drops `sort` and `sort_by_label` as Prometheus
+# does, so those have no entry.
+
+[[query]]
+name = "selector"
+expr = "http_requests_total"
+kernel = 'SeriesEval: vector_selector(samples, '
+covers = "timestamp"
+
+[[query]]
+name = "rate"
+expr = "rate(http_requests_total[5m])"
+kernel = 'SeriesEval: rate(samples[5m], '
+covers = "increase"
+
+[[query]]
+name = "max_over_time"
+expr = "max_over_time(http_requests_total[5m])"
+kernel = 'SeriesEval: max_over_time(samples[5m], '
+covers = "min_over_time"
+
+[[query]]
+name = "sum_over_time"
+expr = "sum_over_time(http_requests_total[5m])"
+kernel = 'SeriesEval: sum_over_time(samples[5m], '
+covers = "avg, count, last, present, stddev and stdvar _over_time; delta, irate, idelta, changes, resets"
+
+[[query]]
+name = "deriv"
+expr = "deriv(http_requests_total[5m])"
+kernel = 'SeriesEval: deriv(samples[5m], '
+covers = "predict_linear"
+
+[[query]]
+name = "predict_linear_at_end"
+expr = "predict_linear(http_requests_total[5m] @ end(), 3600)"
+kernel = 'SeriesEval: predict_linear(samples[5m] @ '
+
+[[query]]
+name = "rate_anchored"
+expr = "rate(http_requests_total[5m] anchored)"
+kernel = 'SeriesEval: rate(samples[5m] anchored, '
+covers = "increase, delta, changes, resets anchored or smoothed"
+
+[[query]]
+name = "selector_smoothed"
+expr = "http_requests_total smoothed"
+kernel = 'SeriesEval: vector_selector(samples smoothed, '
+
+[[query]]
+name = "sum_by_job"
+expr = "sum by (job) (http_requests_total)"
+kernel = "Aggregate: sum by (job)"
+
+[[query]]
+name = "avg_by_job"
+expr = "avg by (job) (http_requests_total)"
+kernel = "Aggregate: avg by (job)"
+
+[[query]]
+name = "stddev_by_job"
+expr = "stddev by (job) (http_requests_total)"
+kernel = "Aggregate: stddev by (job)"
+covers = "stdvar"
+
+[[query]]
+name = "max_by_job"
+expr = "max by (job) (http_requests_total)"
+kernel = "Aggregate: max by (job)"
+covers = "min, count, group"
+
+[[query]]
+name = "abs"
+expr = "abs(http_requests_total)"
+kernel = ['promql_elementwise(', 'Utf8("abs")']
+covers = "the other math functions, clamp"
+
+[[query]]
+name = "label_replace"
+expr = 'label_replace(http_requests_total, "host", "$1", "instance", "i-(.+)")'
+kernel = 'host: promql_label_replace('
+
+[[query]]
+name = "label_replace_name"
+expr = 'label_replace(http_requests_total, "__name__", "errors", "job", "job-0.")'
+kernel = '__name__: promql_label_replace('
+
+[[query]]
+name = "vector_scalar"
+expr = "http_requests_total * 2"
+kernel = ['promql_elementwise(', 'Utf8("*"), Float64(2)']
+covers = "the other arithmetic operators with a scalar"
+
+[[query]]
+name = "vector_scalar_filter"
+expr = "http_requests_total > 100"
+kernel = ['promql_elementwise(', 'Utf8(">"), Float64(100)']
+covers = "the other comparisons with a scalar"
+
+[[query]]
+name = "one_to_one"
+expr = "http_requests_total / http_requests_total"
+kernel = ['promql_binary(', 'Utf8("/"), Utf8("")']
+covers = "the other arithmetic and comparison operators between vectors"
+
+[[query]]
+name = "group_left"
+expr = "http_requests_total / on(job) group_left() sum by (job) (http_requests_total)"
+kernel = ['promql_binary(', 'Utf8("/"), Utf8("on(job) group_left()")']
+covers = "group_right"
+
+[[query]]
+name = "group_left_fill"
+expr = "http_requests_total / on(job) group_left() fill(0) sum by (job) (http_requests_total)"
+kernel = ['promql_binary(', 'Utf8("on(job) group_left() fill_left(0.0) fill_right(0.0)")']
+
+[[query]]
+name = "or"
+expr = "http_requests_total or on(job) sum by (job) (http_requests_total)"
+kernel = ['promql_binary(', 'Utf8("or"), Utf8("on(job)")']
+
+[[query]]
+name = "sum_by_name"
+expr = "sum by (__name__) (http_requests_total or rate(http_requests_total[5m]))"
+kernel = ['Aggregate: groupBy=[[', 'labels.__name__']
+# Grouping by __name__ under delayed name removal runs DataFusion's own
+# Aggregate rather than the native one.
+
+[[query]]
+name = "and"
+expr = "http_requests_total and on(job) sum by (job) (http_requests_total)"
+kernel = ['promql_binary(', 'Utf8("and"), Utf8("on(job)")']
+covers = "unless"

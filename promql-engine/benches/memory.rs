@@ -23,8 +23,8 @@
 //! different set of owners.
 //!
 //! ```sh
-//! cargo bench -p promql-engine --bench memory              # every case
-//! cargo bench -p promql-engine --bench memory -- streamed  # names containing "streamed"
+//! mise run bench -p promql-engine --bench memory                 # every case
+//! mise run bench -p promql-engine --bench memory -- -- streamed  # names containing "streamed"
 //! ```
 //!
 //! With `--features heap-profile` jemalloc sits under the counter with
@@ -527,7 +527,7 @@ fn mib(n: usize) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Skip when workspace-wide `cargo bench` passes benchfmt timing or listing
+    // Skip when `mise run bench` across the workspace passes benchfmt timing or listing
     // flags: this target prints a single-pass heap accounting table rather than
     // timed `Benchmark*` lines, and flag values like `1s` would otherwise be
     // parsed as case-name filters.

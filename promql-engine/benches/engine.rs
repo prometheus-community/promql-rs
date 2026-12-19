@@ -1,28 +1,40 @@
-//! End-to-end benchmarks: parse, plan, execute, and collect a query over
-//! the in-memory source, DataFusion included.
+//! End-to-end benchmarks: parse, plan, execute, and collect a query,
+//! DataFusion included.
 //!
-//! Engines and per-shape sources are initialized lazily outside the timed
-//! `keep_running` window so filtered runs do not construct unused datasets.
-//! `EngineInstantQuery` times full `instant_query` dispatch and `InstantResult`
-//! finalization across all four result arms. `EnginePlan` isolates parsing and
-//! logical planning (including the store's `select`) from execution, while
-//! `EngineExplain` formats prebuilt logical and physical plans without
-//! planning. `EngineExecutePreplanned` resets physical templates over
-//! preconstructed selected batches and drains DataFusion outputs without
-//! planning or API result collection. `EngineFocused*` covers adverse scaling
-//! shapes (see `benches/README.md`). All raw executions reset plan state
-//! before each run.
+//! `EngineQuery` times the queries of `queries.toml`, one per evaluation path
+//! in the engine, over the streaming source of `support/scale.rs` at any series
+//! count, range and step, next to a `source=drain` baseline of that source
+//! alone. Flags pick what runs; see `USAGE` below, or pass `-h`. The rest
+//! cover what one query shape cannot: `EngineInstantQuery` times full
+//! `instant_query` dispatch and `InstantResult` finalization across all four
+//! result arms. `EnginePlan` isolates parsing and logical planning (including
+//! the store's `select`) from execution, while `EngineExplain` formats
+//! prebuilt logical and physical plans without planning.
+//! `EngineExecutePreplanned` resets physical templates over preconstructed
+//! selected batches and drains DataFusion outputs without planning or API
+//! result collection. `EngineFocused*` covers adverse scaling shapes (see
+//! `benches/README.md`). All raw executions reset plan state before each run.
 //!
-//! Recommended CLI invocation:
+//! Recommended CLI invocation, through the `bench-engine` task of `mise.toml`:
 //! ```sh
-//! cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! mise run bench-engine                                   # every query at 10k series
+//! mise run bench-engine rate,sum_by_job --series 100k,2M  # two queries, larger
 //! ```
+//!
+//! or in full, which also reaches the other suites:
+//! ```sh
+//! mise run bench -p promql-engine --bench engine -- -- -query rate -series 10k -range 24h -step 5m -bench . -benchtime 1x -count 6 -cpu 4 -benchmem | tee ${bench}.txt
+//! ```
+//!
+//! An `EngineQuery` iteration takes a second or more at 100k series and
+//! minutes at 2M; a run whose first iteration outlasts `-benchtime` stops
+//! there, so a duration still bounds the large shapes.
 
 use std::hint::black_box;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
-use benchfmt::{ProcessAlloc, Suite};
+use benchfmt::{BenchConfig, ProcessAlloc, Suite};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{execute_stream, ExecutionPlan};
@@ -37,6 +49,8 @@ use promql_parser::ParserOptions;
 mod focused;
 #[path = "support/generated.rs"]
 mod generated;
+#[path = "support/scale.rs"]
+mod scale;
 
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
@@ -194,210 +208,6 @@ const QUERIES: [(&str, &str); 10] = [
     ),
     ("selector_smoothed", "http_requests_total smoothed"),
 ];
-
-/// Every query at every shape, over the last hour of data at 30s and as
-/// an instant query at the last sample.
-fn register_query<'a>(mut suite: Suite<'a>) -> Suite<'a> {
-    for (idx, shape) in SHAPES.iter().copied().enumerate() {
-        let end = shape.end_ms();
-        let ranges = [
-            ("range_1h", RangeQuery::new(end - HOUR_MS, end, STEP_MS)),
-            ("instant", RangeQuery::new(end, end, STEP_MS)),
-        ];
-        for (qname, q) in QUERIES {
-            for (rname, range) in ranges {
-                suite = suite.bench(
-                    format!(
-                        "EngineQuery/query={qname}/range={rname}/shape={}",
-                        shape.id()
-                    ),
-                    move |b| {
-                        let engine = blocking_engine();
-                        let source = shared_source(idx);
-                        b.set_bytes(shape.bytes());
-                        b.report_allocs();
-                        while b.keep_running() {
-                            black_box(
-                                engine
-                                    .range_query(source.as_ref(), black_box(q), &range)
-                                    .unwrap(),
-                            );
-                        }
-                    },
-                );
-            }
-        }
-    }
-    suite
-}
-
-/// The pinned five-minute window must be refit at every step because
-/// Prometheus anchors the regression intercept on evaluation time.
-fn register_linear_regression<'a>(mut suite: Suite<'a>) -> Suite<'a> {
-    let idx = 1usize;
-    let shape = SHAPES[idx];
-    let end = shape.end_ms();
-    let range = RangeQuery::new(end - HOUR_MS, end, STEP_MS);
-    let pinned = format!(
-        "predict_linear(http_requests_total[5m] @ {}, 3600)",
-        end / 1000
-    );
-    for (name, query) in [
-        ("deriv_5m", "deriv(http_requests_total[5m])".to_owned()),
-        (
-            "predict_linear_5m",
-            "predict_linear(http_requests_total[5m], 3600)".to_owned(),
-        ),
-        ("predict_linear_5m_at_pinned", pinned),
-    ] {
-        suite = suite.bench(
-            format!("EngineLinearRegression/query={name}/shape={}", shape.id()),
-            move |b| {
-                let engine = blocking_engine();
-                let source = shared_source(idx);
-                b.set_bytes(shape.bytes());
-                b.report_allocs();
-                while b.keep_running() {
-                    black_box(
-                        engine
-                            .range_query(source.as_ref(), black_box(query.as_str()), &range)
-                            .unwrap(),
-                    );
-                }
-            },
-        );
-    }
-    suite
-}
-
-/// The elementwise operator's own cost, over the last hour at 30s.
-fn register_elementwise<'a>(mut suite: Suite<'a>) -> Suite<'a> {
-    let idx = 2usize;
-    let shape = SHAPES[idx];
-    let end = shape.end_ms();
-    let range = RangeQuery::new(end - HOUR_MS, end, STEP_MS);
-    for (qname, q) in [
-        ("abs_selector", "abs(http_requests_total)"),
-        ("clamp_selector", "clamp(http_requests_total, 0, 1000)"),
-        ("abs_rate_5m", "abs(rate(http_requests_total[5m]))"),
-        // `rate` keeps the name for the rewrite, and the result drops it.
-        (
-            "label_replace_rate_5m",
-            r#"label_replace(rate(http_requests_total[5m]), "metric", "$1", "__name__", "(.+)")"#,
-        ),
-        // Writing the name where `code` matches: a mark per row, and the
-        // cleanup drops the name only where the regex missed.
-        (
-            "label_replace_name_rate_5m",
-            r#"label_replace(rate(http_requests_total[5m]), "__name__", "errors", "code", "5.+")"#,
-        ),
-    ] {
-        suite = suite.bench(
-            format!("EngineElementwise/query={qname}/shape={}", shape.id()),
-            move |b| {
-                let engine = blocking_engine();
-                let source = shared_source(idx);
-                b.set_bytes(shape.bytes());
-                b.report_allocs();
-                while b.keep_running() {
-                    black_box(
-                        engine
-                            .range_query(source.as_ref(), black_box(q), &range)
-                            .unwrap(),
-                    );
-                }
-            },
-        );
-    }
-    suite
-}
-
-/// The two shapes a binary operator takes, over the same source.
-fn register_binary<'a>(mut suite: Suite<'a>) -> Suite<'a> {
-    let idx = 2usize;
-    let shape = SHAPES[idx];
-    let end = shape.end_ms();
-    let range = RangeQuery::new(end - HOUR_MS, end, STEP_MS);
-    for (qname, q) in [
-        ("vector_scalar", "http_requests_total * 2"),
-        ("vector_scalar_compare", "http_requests_total > 100"),
-        ("vector_vector", "http_requests_total + http_requests_total"),
-        (
-            "group_left",
-            "http_requests_total / on(route) group_left() sum by (route) (http_requests_total)",
-        ),
-        (
-            "or",
-            "http_requests_total or on(route) sum by (route) (http_requests_total)",
-        ),
-        // Sides whose marks differ: a mark per row, and a group mark.
-        (
-            "or_marked",
-            "http_requests_total or on(route) rate(http_requests_total[5m])",
-        ),
-        (
-            "sum_by_name_or_marked",
-            "sum by (__name__) (http_requests_total{code=\"500\"} or rate(http_requests_total{code=\"200\"}[5m]))",
-        ),
-        (
-            "fill",
-            "http_requests_total / on(route) group_left() fill(0) sum by (route) (http_requests_total)",
-        ),
-    ] {
-        suite = suite.bench(
-            format!("EngineBinary/query={qname}/shape={}", shape.id()),
-            move |b| {
-                let engine = blocking_engine();
-                let source = shared_source(idx);
-                b.set_bytes(shape.bytes());
-                b.report_allocs();
-                while b.keep_running() {
-                    black_box(
-                        engine
-                            .range_query(source.as_ref(), black_box(q), &range)
-                            .unwrap(),
-                    );
-                }
-            },
-        );
-    }
-
-    // A day of a 15s scrape at a 60s step: 1440 steps per series instead of
-    // 121, where per-step pairing lanes and per-sample elementwise loops
-    // dominate fixed planning costs.
-    static DAY_SOURCE: OnceLock<Arc<dyn SeriesSource>> = OnceLock::new();
-    let day = Shape {
-        series: 1_000,
-        samples: 5_760,
-    };
-    let day_range = RangeQuery::new(0, day.end_ms(), 60_000);
-    for (qname, q) in [
-        (
-            "vector_vector_24h",
-            "http_requests_total / http_requests_total",
-        ),
-        ("vector_scalar_24h", "http_requests_total / 2"),
-        ("vector_scalar_compare_24h", "http_requests_total > 100"),
-    ] {
-        suite = suite.bench(
-            format!("EngineBinary/query={qname}/shape={}", day.id()),
-            move |b| {
-                let engine = blocking_engine();
-                let source = DAY_SOURCE.get_or_init(|| Arc::new(synthetic_memory(&day)));
-                b.set_bytes(day.bytes());
-                b.report_allocs();
-                while b.keep_running() {
-                    black_box(
-                        engine
-                            .range_query(source.as_ref(), black_box(q), &day_range)
-                            .unwrap(),
-                    );
-                }
-            },
-        );
-    }
-    suite
-}
 
 /// Parsing and logical planning alone, including the store's `select`.
 fn register_plan<'a>(mut suite: Suite<'a>) -> Suite<'a> {
@@ -965,13 +775,421 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     suite
 }
 
+/// Every query of `queries.toml` (or of `-query`) at every `-series` count,
+/// over one `-range` at one `-step`.
+///
+/// Input comes from `support/scale.rs`, which builds every shared buffer
+/// before the timed loop and only slices it per batch. A query case prepares
+/// (including the select) and drains the physical plan on a runtime of `-cpu`
+/// workers over `-cpu` source partitions; result finalization is skipped, which
+/// costs little next to evaluation for every entry of the catalog. Each
+/// series count's `source=drain` case pulls every batch of a `[5m]` select, in
+/// parallel per partition, and counts rows: the generator's own cost, to read
+/// next to each query's.
+///
+/// `MB/s` counts 16 bytes per sample the query's selects hand over, counted
+/// in a first untimed run, so a binary query's two selects both count. Each
+/// run of a query case prints a `# … peak pool` comment line, which
+/// `benchstat` ignores: the high water of DataFusion memory reservations, not
+/// RSS. benchfmt writes the result line after the run returns, so the comment
+/// comes just above the result it belongs to, and a duration `-benchtime`
+/// prints one more per calibration pass.
+///
+/// `-cpu` sets the width of everything a query case runs on: source
+/// partitions, runtime workers, and DataFusion's planning and execution
+/// partitions. Like GOMAXPROCS in Go, so the `-N` suffix names what ran; left
+/// to the host, two machines would report the same name for different plans.
+fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags, width: usize) -> Suite<'a> {
+    use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use promql_engine::{ExecutionOptions, SelectHints};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Unbounded, like DataFusion's default pool, but remembering its peak.
+    #[derive(Debug, Default)]
+    struct PeakPool {
+        used: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool")
+        }
+    }
+
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "peak"
+        }
+        fn grow(&self, _: &MemoryReservation, additional: usize) {
+            let now = self.used.fetch_add(additional, Ordering::Relaxed) + additional;
+            self.peak.fetch_max(now, Ordering::Relaxed);
+        }
+        fn shrink(&self, _: &MemoryReservation, shrink: usize) {
+            self.used.fetch_sub(shrink, Ordering::Relaxed);
+        }
+        fn try_grow(&self, r: &MemoryReservation, additional: usize) -> DFResult<()> {
+            self.grow(r, additional);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.used.load(Ordering::Relaxed)
+        }
+    }
+    type DFResult<T> = datafusion::error::Result<T>;
+
+    // `width` is one value per process, so the first call fixes these.
+    fn rt(width: usize) -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(width)
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+    }
+
+    fn tracked_ctx(width: usize) -> (Arc<TaskContext>, Arc<PeakPool>) {
+        let pool = Arc::new(PeakPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        // Execution reads the batch size and partition count from here, not
+        // from the engine that planned the query.
+        let config = SessionConfig::new().with_target_partitions(width);
+        let ctx = TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(runtime);
+        (Arc::new(ctx), pool)
+    }
+
+    /// `async_engine` plans upper aggregations as wide as the host has
+    /// cores; this one plans them `width` wide.
+    fn engine(width: usize) -> &'static Engine {
+        static ENGINE: OnceLock<Engine> = OnceLock::new();
+        ENGINE.get_or_init(|| {
+            Engine::with_options(
+                EngineOptions::new()
+                    .with_parser_options(ParserOptions::all())
+                    .with_delayed_name_removal(true)
+                    .with_execution_options(
+                        ExecutionOptions::new()
+                            .with_target_partitions(std::num::NonZeroUsize::new(width).unwrap()),
+                    ),
+            )
+        })
+    }
+
+    const MINUTE_MS: i64 = 60_000;
+    let (rname, range_ms) = flags.range.clone();
+    let (stname, step_ms) = flags.step.clone();
+    // `range / step` steps ending at `range`, so a 5m window over a 5m step
+    // selects from 0.
+    let range = RangeQuery::new(step_ms, range_ms, step_ms);
+    // Templates for every select of every series count; about 425 MB for
+    // each distinct select over 24h.
+    let library: &'static Arc<scale::Library> =
+        Box::leak(Box::new(scale::Library::new(64, 2 * HOUR_MS)));
+
+    for (sname, series) in flags.series.clone() {
+        let cell: &'static OnceLock<scale::Scale> = Box::leak(Box::new(OnceLock::new()));
+        let source = move || cell.get_or_init(|| scale::Scale::new(library, series, width));
+        let dims = format!("series={sname}/range={rname}/step={stname}");
+        for (qname, query) in flags.queries.clone() {
+            let name = format!("EngineQuery/query={qname}/{dims}");
+            let mut bytes = None;
+            suite = suite.bench(name.clone(), move |b| {
+                let engine = engine(width);
+                let rt = rt(width);
+                let source = source();
+                let run = |ctx: &Arc<TaskContext>| -> Vec<datafusion::arrow::array::RecordBatch> {
+                    rt.block_on(async {
+                        let prepared = engine.prepare_async(source, &query, &range).await.unwrap();
+                        let plan = reset_plan_states(prepared.physical_plan().clone()).unwrap();
+                        datafusion::physical_plan::collect(plan, ctx.clone())
+                            .await
+                            .unwrap()
+                    })
+                };
+                // The first run builds the templates this query's selects
+                // need, outside the timed loop, and fails a query that
+                // answers nothing before it is timed doing so.
+                let bytes = *bytes.get_or_insert_with(|| {
+                    let before = source.emitted();
+                    let out = rt
+                        .block_on(engine.range_query_async(source, &query, &range))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(points(&out) > 0, "{name}: no result");
+                    (source.emitted() - before) * SAMPLE_BYTES
+                });
+                let (ctx, pool) = tracked_ctx(width);
+                b.set_bytes(bytes);
+                b.report_allocs();
+                while b.keep_running() {
+                    black_box(run(black_box(&ctx)));
+                }
+                println!(
+                    "# {name} peak pool {:.1} MiB",
+                    pool.peak.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+                );
+            });
+        }
+
+        let name = format!("EngineQuery/source=drain/{dims}");
+        let state = SessionContext::new().state();
+        let hints = SelectHints::range(0, range_ms).with_window_ms(5 * MINUTE_MS);
+        let mut checked = false;
+        suite = suite.bench(name, move |b| {
+            let rt = rt(width);
+            let source = source();
+            let ctx = task_ctx();
+            let drain = || -> u64 {
+                rt.block_on(async {
+                    let plan = source.select(&state, &[], hints.clone()).await.unwrap();
+                    let tasks: Vec<_> = (0..plan.properties().partitioning.partition_count())
+                        .map(|p| {
+                            let mut stream = plan.execute(p, ctx.clone()).unwrap();
+                            tokio::spawn(async move {
+                                let mut rows = 0u64;
+                                while let Some(batch) = stream.next().await {
+                                    rows += batch.unwrap().num_rows() as u64;
+                                }
+                                rows
+                            })
+                        })
+                        .collect();
+                    let mut rows = 0;
+                    for task in tasks {
+                        rows += task.await.unwrap();
+                    }
+                    rows
+                })
+            };
+            let (rows, samples) = source.totals(&hints);
+            if !checked {
+                assert_eq!(drain(), rows);
+                checked = true;
+            }
+            b.set_bytes(samples * SAMPLE_BYTES);
+            b.report_allocs();
+            while b.keep_running() {
+                black_box(drain());
+            }
+        });
+    }
+    suite
+}
+
+/// One entry of `queries.toml`; `kernel` and `covers` are for
+/// `tests/bench_queries.rs` and readers.
+#[derive(serde::Deserialize)]
+struct Entry {
+    name: String,
+    expr: String,
+}
+
+fn catalog() -> Vec<Entry> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        query: Vec<Entry>,
+    }
+    toml::from_str::<Catalog>(include_str!("queries.toml"))
+        .expect("benches/queries.toml parses")
+        .query
+}
+
+const USAGE: &str = "\
+EngineQuery flags, given next to benchfmt's:
+  -query a,b,name=expr  entries of benches/queries.toml by name, or a named
+                        expression; every entry when absent
+  -series 10,10k,2M     series counts (default 10k)
+  -range 24h            query range (default 24h)
+  -step 5m              query step (default 5m)";
+
+/// What `EngineQuery` runs. `main` takes these flags out of the arguments
+/// before benchfmt parses the rest, because benchfmt rejects flags it does
+/// not know.
+struct Flags {
+    queries: Vec<(String, String)>,
+    series: Vec<(String, usize)>,
+    range: (String, i64),
+    step: (String, i64),
+}
+
+impl Flags {
+    fn take(args: Vec<String>) -> Result<(Self, Vec<String>), String> {
+        let (mut query, mut series, mut range, mut step) = (None, None, None, None);
+        let mut rest = Vec::new();
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) if f.starts_with('-') => (f.to_owned(), Some(v.to_owned())),
+                _ => (arg.clone(), None),
+            };
+            let slot = match flag.trim_start_matches('-') {
+                "query" if flag.starts_with('-') => &mut query,
+                "series" if flag.starts_with('-') => &mut series,
+                "range" if flag.starts_with('-') => &mut range,
+                "step" if flag.starts_with('-') => &mut step,
+                _ => {
+                    rest.push(arg);
+                    continue;
+                }
+            };
+            *slot = Some(match inline {
+                Some(v) => v,
+                None => it.next().ok_or_else(|| format!("{flag} needs a value"))?,
+            });
+        }
+
+        let catalog = catalog();
+        let queries = match query {
+            None => catalog.into_iter().map(|q| (q.name, q.expr)).collect(),
+            Some(list) => split_top(&list)
+                .into_iter()
+                .map(|item| match item.split_once('=') {
+                    Some((name, expr))
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        Ok((name.to_owned(), expr.to_owned()))
+                    }
+                    _ => catalog
+                        .iter()
+                        .find(|q| q.name == item)
+                        .map(|q| (q.name.clone(), q.expr.clone()))
+                        .ok_or_else(|| {
+                            let names: Vec<_> = catalog.iter().map(|q| q.name.as_str()).collect();
+                            format!(
+                                "-query: {item:?} is neither an entry of benches/queries.toml \
+                                 nor name=expr; the entries are {}",
+                                names.join(", ")
+                            )
+                        }),
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let series = series
+            .as_deref()
+            .unwrap_or("10k")
+            .split(',')
+            .map(|s| {
+                let n = count(s.trim()).ok_or_else(|| format!("-series: bad count {s:?}"))?;
+                Ok((short(n), n))
+            })
+            .collect::<Result<_, String>>()?;
+        let duration = |flag: &str, v: Option<String>, default: &str| {
+            let v = v.unwrap_or_else(|| default.to_owned());
+            let ms = duration_ms(&v).ok_or_else(|| format!("{flag}: bad duration {v:?}"))?;
+            Ok::<_, String>((v, ms))
+        };
+        let range = duration("-range", range, "24h")?;
+        let step = duration("-step", step, "5m")?;
+        if range.1 < step.1 || range.1 % step.1 != 0 {
+            return Err(format!(
+                "-range {} is not a multiple of -step {}",
+                range.0, step.0
+            ));
+        }
+        Ok((
+            Self {
+                queries,
+                series,
+                range,
+                step,
+            },
+            rest,
+        ))
+    }
+}
+
+/// Splits on commas outside parentheses, brackets, braces and quotes, so a
+/// named expression may carry its own commas.
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut quote, mut start) = (Vec::new(), 0i32, None, 0);
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+/// `10`, `10k`, `2M`.
+fn count(s: &str) -> Option<usize> {
+    let (digits, scale) = match s.as_bytes().last()? {
+        b'k' => (&s[..s.len() - 1], 1_000),
+        b'M' => (&s[..s.len() - 1], 1_000_000),
+        _ => (s, 1),
+    };
+    digits
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(scale)
+        .filter(|&n| n > 0)
+}
+
+/// The inverse of [`count`], so `10000` and `10k` name the same case.
+fn short(n: usize) -> String {
+    match n {
+        n if n % 1_000_000 == 0 => format!("{}M", n / 1_000_000),
+        n if n % 1_000 == 0 => format!("{}k", n / 1_000),
+        n => n.to_string(),
+    }
+}
+
+/// `30s`, `5m`, `24h`, `7d`.
+fn duration_ms(s: &str) -> Option<i64> {
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let unit = match &s[split..] {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    s[..split]
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(unit)
+        .filter(|&ms| ms > 0)
+}
+
 fn main() {
-    let mut suite = Suite::from_env("promql_engine/engine").with_alloc(&ALLOC);
-    suite = register_query(suite);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-test.h"))
+    {
+        eprintln!("{USAGE}\n");
+    }
+    let (flags, rest) = Flags::take(args).unwrap_or_else(|e| {
+        eprintln!("{e}\n\n{USAGE}");
+        std::process::exit(2);
+    });
+    let config = BenchConfig::from_args(rest).unwrap_or_else(|e| {
+        eprintln!("benchfmt argument error: {e}");
+        std::process::exit(2);
+    });
+    let width = config.cpu_procs;
+    let mut suite = Suite::with_config("promql_engine/engine", config).with_alloc(&ALLOC);
+    suite = register_queries(suite, &flags, width);
     suite = register_instant_query(suite);
-    suite = register_linear_regression(suite);
-    suite = register_elementwise(suite);
-    suite = register_binary(suite);
     suite = register_plan(suite);
     suite = register_explain(suite);
     suite = register_contiguous(suite);

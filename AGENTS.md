@@ -35,14 +35,24 @@ draft.
    evals the feature targets. A lower count is a regression to fix.
 3. **Plan pins.** `promql-engine/tests/plan.rs` pins the planner's output as insta
    snapshots in `promql-engine/tests/plan/snapshots/`. A changed pin is a design change:
-   re-bless it with `cargo insta review` (`INSTA_UPDATE=always cargo test` without
+   re-bless it with `cargo insta review` (`INSTA_UPDATE=always mise run test` without
    cargo-insta) in its own commit whose message says why the shape moved. Green: every
    changed pin is explained in that commit.
-4. **Benchmarks.** Timing suites (`promql-common`, `promql-parser`, and `promql-engine`'s
-   `kernels` and `engine`) plus peak-heap accounting (`promql-engine/benches/memory.rs`);
-   see `promql-engine/benches/compare.md` for baseline comparison with `benchstat`. Green:
-   no move beyond the five percent noise floor in the wrong direction, and the feature has
-   a bench at realistic size.
+4. **Benchmarks.** Two passes, each run on the base and the feature revision and compared
+   with `benchstat` (`promql-engine/benches/compare.md`).
+   - *Screen:* `mise run bench-engine | tee ${rev}.txt` runs every query of
+     `promql-engine/benches/queries.toml` at 10k series over 24h, six runs each, in about
+     a minute per revision on a laptop. Six runs is the floor: with fewer, `benchstat` cannot mark anything
+     significant. Also run the header invocation of any other suite whose code the change
+     touches (`kernels`, `promql-parser`, `promql-common`).
+   - *Confirm:* rerun each screened case that `benchstat` marks significant and that
+     moved beyond the five percent noise floor alone, larger and longer, in alternating
+     revision order: `mise run bench-engine <query> --series 10k,100k --count 10`, and
+     `--series 2M` or `--range 7d` when the path scales with them. A move that does not
+     reproduce is noise; one that does is a finding.
+   Green: no confirmed move beyond the noise floor in the wrong direction, and the
+   feature's path has an entry in `queries.toml`. Peak heap stays with
+   `promql-engine/benches/memory.rs`.
 5. **Profile.** Run the feature's bench with `-cpuprofile` and `-memprofile`
    (`promql-engine/benches/README.md`) and read the profile. Green: the hot path is the
    one `docs/engine.md` predicts. Anything else is a finding to fix or to write down.
@@ -59,12 +69,12 @@ draft.
   Criterion or custom timing output formats. Keep `promql-engine/benches/memory.rs` for
   single-pass peak-heap and retained-Arrow-buffer accounting.
 - Name benchmarks with `/key=value` sub-benchmark dimensions such as
-  `EngineQuery/query=rate_5m/range=range_1h/shape=1000x1000`, call `b.report_allocs()`
+  `EngineQuery/query=rate/series=10k/range=24h/step=5m`, call `b.report_allocs()`
   and `while b.keep_running()`, and include a `Recommended CLI invocation:` doc comment
   at the top of each benchmark file.
 - Performance improvements and hot-path changes require running benchmarks before and
-  after the change, for example `cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt`,
-  and comparing with `benchstat before.txt after.txt`.
+  after the change, screened and confirmed as gate 4 describes, and comparing with
+  `benchstat before.txt after.txt`.
 - Report benchmark results as a short verdict on the PR's own change, with the raw data
   collapsed beneath it. Read the `benchstat` output first and name only the actual
   changes: cases on a path the PR touches that `benchstat` marks significant (not `~`)

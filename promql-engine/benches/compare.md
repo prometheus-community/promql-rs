@@ -28,21 +28,23 @@ AFTER_TARGET="$AFTER/target"
 1. List the available timing benchmark IDs on each revision:
 
 ```sh
-(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" cargo bench -p promql-engine --bench engine -- --list)
-(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" cargo bench -p promql-engine --bench engine -- --list)
+(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" mise run bench -p promql-engine --bench engine -- -- --list)
+(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" mise run bench -p promql-engine --bench engine -- -- --list)
 ```
 
 2. Choose an ID present on both revisions. Check the fixture definitions and
    [measurement boundaries](README.md#measurement-boundaries) before comparing.
    To measure kernels instead, use `--bench kernels` throughout this procedure.
 3. Set `BENCH_ID` to the chosen ID, such as
-   `EngineQuery/query=rate_5m/range=range_1h/shape=1000x1000`. Pass `--exact` so
-   substring matches do not run or profile unrelated cases.
+   `EngineQuery/query=rate/series=10k/range=24h/step=5m`. Pass `--exact` so
+   substring matches do not run or profile unrelated cases. An `EngineQuery`
+   case outside the default size needs its `-series`, `-range` and `-step`
+   flags next to `-bench`, or `mise run bench-engine` with the same values.
 4. Check the fixture and accounting helpers on both revisions:
 
 ```sh
-(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" cargo test -p promql-engine --test benchmark_helpers)
-(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" cargo test -p promql-engine --test benchmark_helpers)
+(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" mise run test -p promql-engine --test benchmark_helpers)
+(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" mise run test -p promql-engine --test benchmark_helpers)
 ```
 
 ## Compare execution time and allocations
@@ -50,14 +52,14 @@ AFTER_TARGET="$AFTER/target"
 1. Run the selected benchmark on the base revision and save `benchfmt` output:
 
 ```sh
-(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" cargo bench -p promql-engine --bench engine -- \
+(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" mise run bench -p promql-engine --bench engine -- -- \
 	-bench "$BENCH_ID" --exact -benchtime 1s -count 6 -cpu 2 -benchmem) | tee /tmp/before.txt
 ```
 
 2. Run the same benchmark on the feature revision:
 
 ```sh
-(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" cargo bench -p promql-engine --bench engine -- \
+(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" mise run bench -p promql-engine --bench engine -- -- \
 	-bench "$BENCH_ID" --exact -benchtime 1s -count 6 -cpu 2 -benchmem) | tee /tmp/after.txt
 ```
 
@@ -79,8 +81,8 @@ benchstat /tmp/before.txt /tmp/after.txt
 2. Run the case on both revisions:
 
 ```sh
-(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" cargo bench -p promql-engine --bench memory -- "$MEMORY_CASE") > /tmp/memory-before.txt
-(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" cargo bench -p promql-engine --bench memory -- "$MEMORY_CASE") > /tmp/memory-after.txt
+(cd "$BEFORE" && CARGO_TARGET_DIR="$BEFORE_TARGET" mise run bench -p promql-engine --bench memory -- -- "$MEMORY_CASE") > /tmp/memory-before.txt
+(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" mise run bench -p promql-engine --bench memory -- -- "$MEMORY_CASE") > /tmp/memory-after.txt
 ```
 
 3. Compare each case with the same accounting code. Separate allocator traffic
@@ -92,7 +94,7 @@ benchstat /tmp/before.txt /tmp/after.txt
 1. Collect CPU and sampled allocation profiles on the selected timing benchmark:
 
 ```sh
-(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" cargo bench -p promql-engine --bench engine -- \
+(cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" mise run bench -p promql-engine --bench engine -- -- \
 	-bench "$BENCH_ID" --exact -benchtime 10s -count 1 -cpu 2 -benchmem \
 	-cpuprofile /tmp/cpu.pb.gz -memprofile /tmp/mem.pb.gz)
 ```
@@ -111,7 +113,7 @@ go tool pprof -sample_index=alloc_space -top -cum -nodecount=40 /tmp/mem.pb.gz
 
 ```sh
 (cd "$AFTER" && CARGO_TARGET_DIR="$AFTER_TARGET" MEMORY_HEAP_DIR=/tmp/heap \
-	cargo bench -p promql-engine --features heap-profile --bench memory -- "$MEMORY_CASE")
+	mise run bench -p promql-engine --features heap-profile --bench memory -- -- "$MEMORY_CASE")
 find /tmp/heap -name '*.pb' -print
 ```
 

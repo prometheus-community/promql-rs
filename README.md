@@ -88,7 +88,7 @@ records the pass counts, per-file results, and unsupported features.
 This command regenerates both files from an engine run:
 
 ```sh
-PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
+PROMQL_PROMQLTEST_BLESS=1 mise run test -p promql-conformance --test promqltest
 ```
 
 ## Build and test commands
@@ -112,8 +112,8 @@ The tasks in [`mise.toml`](mise.toml) compile through
 [mbx](https://mr-boxington.jdx.dev/), which caches compiler outputs across
 checkouts. Each checkout still needs its own target directory: do not point
 `CARGO_TARGET_DIR` at another worktree's directory, because conformance tests
-embed their fixture paths at compile time. Plain Cargo remains supported,
-but does not use mbx's shared cache.
+embed their fixture paths at compile time. Run builds, tests and benchmarks
+through these tasks rather than plain Cargo, which skips the shared cache.
 
 Use `mise tasks` to list tasks. `mise run lint`, `mise run fmt-check`,
 `mise run build-benches`, and `mise run check-upstream` run the corresponding
@@ -128,6 +128,8 @@ test-binary or benchmark flags need two separators:
 mise run test -p promql-parser
 mise run test -p promql-parser -- -- --nocapture
 mise run bench -- -- -benchtime 1s -count 6 -cpu 2 -benchmem | tee bench.txt
+mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEnginePlan' -count 6
+mise run bench-engine rate,sum_by_job --series 100k   # see promql-engine/benches/README.md
 ```
 
 The [CI workflow](.github/workflows/ci.yml) defines the full checks and their
