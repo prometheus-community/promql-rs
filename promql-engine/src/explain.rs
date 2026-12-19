@@ -5,11 +5,13 @@
 //! `LogicalPlan::display_indent()` prints every node exactly, but this
 //! engine's own scalar and aggregate functions carry their PromQL
 //! parameters as positional arguments rather than PromQL syntax. Typed
-//! `SeriesEval` already carries its kernel/grid; native aggregation and label
-//! functions still need their expressions decoded. This module recognizes
-//! those boundaries, `get_field`, and scans over [`SelectorTable`], rendering
-//! `rate(samples[5m], 600000..1200000 step 30s)` rather than implementation
-//! details wherever PromQL has syntax for them.
+//! `SeriesEval` already carries its kernel/grid; native aggregation, binary
+//! operators, elementwise and label functions still need their expressions
+//! decoded. This module recognizes those boundaries, `get_field`, and scans
+//! over [`SelectorTable`], rendering `rate(samples[5m], 600000..1200000 step
+//! 30s)`, `samples * 2` or `Binary: / on(job) group_left() (…)` rather than
+//! implementation details wherever PromQL has syntax for them. The plan text
+//! is also what `benches/queries.toml` matches a query's path by.
 //!
 //! # Fallthrough is what makes this safe to pin
 //!
@@ -51,7 +53,7 @@ use crate::matcher::METRIC_NAME;
 use crate::range::RangeOp;
 use crate::series_eval::SeriesEval;
 use crate::source::{SelectHints, SelectorTable, SeriesSetExec};
-use crate::{absent, aggregate, labels, selector, series, to_scalar};
+use crate::{absent, aggregate, binary, elementwise, labels, relabel, selector, series, to_scalar};
 
 /// Renders `plan` the way `tests/plan/snapshots/` pins it. See the module doc
 /// comment for what "readable" means and why it is safe to pin.
@@ -397,6 +399,111 @@ fn render_scalar_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> Opti
     match name {
         labels::NAME => render_labels(args, single_scan),
         "get_field" => render_get_field(args, single_scan),
+        elementwise::NAME => render_elementwise(args, single_scan),
+        relabel::NAME => render_label_replace(args, single_scan),
+        // Only restores non-nullability after `Unnest`; the column is the value.
+        binary::UNNESTED => match args {
+            [column] => Some(column.render(single_scan)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `promql_elementwise(samples, '<func>', a, b)` as the PromQL it came from:
+/// `abs(samples)`, `clamp(samples, 0, 1)`, and for a vector-scalar operator
+/// `samples * 2`, or `600 / samples` when the scalar was written on the
+/// left, which the planner says by passing it as `b` rather than `a`.
+fn render_elementwise<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
+    let [samples, func, a, b] = args else {
+        return None;
+    };
+    let name = utf8_literal(func)?;
+    let (a, b) = (f64_literal(a)?, f64_literal(b)?);
+    let samples = samples.render(single_scan);
+    Some(match elementwise::Func::parse(name)? {
+        elementwise::Func::Binary { .. } => match (a, b) {
+            (Some(a), None) => format!("{samples} {name} {}", promql_float(a)),
+            (None, Some(b)) => format!("{} {name} {samples}", promql_float(b)),
+            _ => return None,
+        },
+        elementwise::Func::Neg => format!("-{samples}"),
+        _ => {
+            let mut call = format!("{name}({samples}");
+            for v in [a, b].into_iter().flatten() {
+                call.push_str(&format!(", {}", promql_float(v)));
+            }
+            call.push(')');
+            call
+        }
+    })
+}
+
+/// `promql_label_replace(src, dst, '^(?s:<regex>)$', '<replacement>')` as
+/// `label_replace(labels.src, "<regex>", "<replacement>")`, the pattern as the
+/// query wrote it. `dst` is the value kept when nothing matches; it only
+/// prints, as `else <dst>`, when the destination label already had one.
+fn render_label_replace<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
+    let [src, dst, regex, replacement] = args else {
+        return None;
+    };
+    let regex = utf8_literal(regex)?;
+    let regex = regex
+        .strip_prefix("^(?s:")
+        .and_then(|r| r.strip_suffix(")$"))
+        .unwrap_or(regex);
+    let mut call = format!(
+        "label_replace({}, {regex:?}, {:?}",
+        src.render(single_scan),
+        utf8_literal(replacement)?
+    );
+    if utf8_literal(dst) != Some("") {
+        call.push_str(&format!(", else {}", dst.render(single_scan)));
+    }
+    call.push(')');
+    Some(call)
+}
+
+/// `promql_binary(samples, __rhs, labels, '<op>', '<matching>', start, end,
+/// step, <delayed>)` as `/ on(job) group_left() (samples, START..END step
+/// STEP)`. The side flag and the input labels are fixed inputs of every
+/// call, and delayed name removal is an engine option whose effect the plan
+/// shows where `__name__` is dropped, so none of the three prints.
+fn render_binary_call<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
+    let [samples, side, labels, op, matching, start, end, step, delayed] = args else {
+        return None;
+    };
+    if side.column_name() != Some(binary::SIDE)
+        || labels.column_name() != Some(series::LABELS)
+        || !matches!(delayed.literal()?, ScalarValue::Boolean(Some(_)))
+    {
+        return None;
+    }
+    let op = utf8_literal(op)?;
+    let matching = utf8_literal(matching)?;
+    let (start, end) = (require_i64(start)?, require_i64(end)?);
+    let step = Duration::from_millis(require_i64(step)?).ok()?;
+    let samples = samples.render(single_scan);
+    Some(if matching.is_empty() {
+        format!("{op} ({samples}, {start}..{end} step {step})")
+    } else {
+        format!("{op} {matching} ({samples}, {start}..{end} step {step})")
+    })
+}
+
+/// A float as PromQL prints one: `2`, `0.5`, `+Inf`, `NaN`.
+fn promql_float(v: f64) -> String {
+    match v {
+        f64::INFINITY => "+Inf".to_string(),
+        f64::NEG_INFINITY => "-Inf".to_string(),
+        v => v.to_string(),
+    }
+}
+
+/// A `Float64` literal, NULL included as `Some(None)`.
+fn f64_literal<A: Arg>(e: &A) -> Option<Option<f64>> {
+    match e.literal()? {
+        ScalarValue::Float64(v) => Some(*v),
         _ => None,
     }
 }
@@ -405,6 +512,7 @@ fn render_aggregate_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> O
     match name {
         aggregate::NAME => render_aggregate_op(args, single_scan),
         absent::NAME => render_absent_call("absent", args, single_scan),
+        binary::NAME => render_binary_call(args, single_scan),
         to_scalar::NAME => render_absent_call("scalar", args, single_scan),
         _ => None,
     }
@@ -713,14 +821,27 @@ fn render_aggregate_node(agg: &Aggregate, single_scan: bool) -> Option<String> {
     let Expr::Alias(alias) = &agg.aggr_expr[0] else {
         return None;
     };
-    if alias.name != series::SAMPLES {
-        return None;
-    }
     let Expr::AggregateFunction(f) = alias.expr.as_ref() else {
         return None;
     };
     let p = &f.params;
     if p.distinct || p.filter.is_some() || !p.order_by.is_empty() || p.null_treatment.is_some() {
+        return None;
+    }
+
+    // A binary operator groups by its match signature alone: its output
+    // is one list of pairs per group, split into blocks only after the
+    // `Unnest` above it.
+    if f.func.name() == binary::NAME {
+        let call = render_binary_call(&p.args, single_scan)?;
+        let keys = group_keys(&agg.group_expr, single_scan)?;
+        return Some(if keys.is_empty() {
+            format!("Binary: {call}")
+        } else {
+            format!("Binary: {call} by ({})", keys.join(", "))
+        });
+    }
+    if alias.name != series::SAMPLES {
         return None;
     }
 
@@ -754,22 +875,7 @@ fn render_aggregate_node(agg: &Aggregate, single_scan: bool) -> Option<String> {
             let end = require_i64(&args[3])?;
             let step = require_i64(&args[4])?;
 
-            let mut keys = Vec::with_capacity(rest.len());
-            for e in rest {
-                let Expr::Alias(a) = e else { return None };
-                let Expr::ScalarFunction(gf) = a.expr.as_ref() else {
-                    return None;
-                };
-                if gf.name() != "get_field" || gf.args.len() != 2 {
-                    return None;
-                }
-                labels_column_text(&gf.args[0], single_scan)?;
-                let key = utf8_literal(&gf.args[1])?;
-                if a.name != labels::group_alias(key) {
-                    return None;
-                }
-                keys.push(key);
-            }
+            let keys = group_keys(rest, single_scan)?;
 
             let step_text = Duration::from_millis(step).ok()?;
             Some(if keys.is_empty() {
@@ -783,6 +889,26 @@ fn render_aggregate_node(agg: &Aggregate, single_scan: bool) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Group keys of the shape `labels::group_exprs` builds, `get_field(labels,
+/// 'job') AS __group__job`, as their label names; `None` for any other key.
+fn group_keys(exprs: &[Expr], single_scan: bool) -> Option<Vec<&str>> {
+    exprs
+        .iter()
+        .map(|e| {
+            let Expr::Alias(a) = e else { return None };
+            let Expr::ScalarFunction(gf) = a.expr.as_ref() else {
+                return None;
+            };
+            if gf.name() != "get_field" || gf.args.len() != 2 {
+                return None;
+            }
+            labels_column_text(&gf.args[0], single_scan)?;
+            let key = utf8_literal(&gf.args[1])?;
+            (a.name == labels::group_alias(key)).then_some(key)
+        })
+        .collect()
 }
 
 /// Native aggregate grid arguments are non-null Int64 literals.
@@ -1661,6 +1787,85 @@ mod tests {
         // Well short of upper aggregation's five arguments.
         let call = aggregate::udaf().call(vec![col("samples"), lit(0i64)]);
         assert_eq!(render_expr(&call, true), call.to_string());
+    }
+
+    #[test]
+    fn elementwise_reads_like_the_promql_call() {
+        use elementwise::Func;
+        let gtr_bool = Func::parse("> bool").unwrap();
+        for (func, a, b, expected) in [
+            (Func::Abs, None, None, "abs(samples)"),
+            (Func::Round, Some(0.5), None, "round(samples, 0.5)"),
+            (Func::Clamp, Some(0.0), Some(1.0), "clamp(samples, 0, 1)"),
+            (Func::Neg, None, None, "-samples"),
+            (gtr_bool, Some(100.0), None, "samples > bool 100"),
+            (
+                Func::parse("-").unwrap(),
+                None,
+                Some(f64::INFINITY),
+                "+Inf - samples",
+            ),
+        ] {
+            let call = elementwise::call(col("samples"), func, a, b);
+            assert_eq!(render_expr(&call, true), expected);
+        }
+    }
+
+    #[test]
+    fn elementwise_falls_through_on_an_operator_with_no_scalar() {
+        let star = elementwise::Func::parse("*").unwrap();
+        let call = elementwise::call(col("samples"), star, None, None);
+        assert_eq!(render_expr(&call, true), call.to_string());
+    }
+
+    #[test]
+    fn label_replace_prints_the_written_regex_and_a_kept_value() {
+        let regex = relabel::compile("(.*)").unwrap();
+        let fresh = relabel::call(get_field_of("city"), lit(""), regex.clone(), "$1");
+        assert_eq!(
+            render_expr(&fresh, true),
+            r#"label_replace(labels.city, "(.*)", "$1")"#
+        );
+        let kept = relabel::call(get_field_of("city"), get_field_of("region"), regex, "$1");
+        assert_eq!(
+            render_expr(&kept, true),
+            r#"label_replace(labels.city, "(.*)", "$1", else labels.region)"#
+        );
+    }
+
+    fn binary_call(side: &str) -> Expr {
+        binary::call(
+            col("samples"),
+            col(side),
+            col("labels"),
+            binary::parse_literal("/").unwrap().0,
+            false,
+            &binary::Matching::parse("on(job) group_left()").unwrap(),
+            600_000,
+            1_200_000,
+            30_000,
+            true,
+        )
+    }
+
+    #[test]
+    fn binary_reads_its_operator_matching_and_grid() {
+        assert_eq!(
+            render_expr(&binary_call(binary::SIDE), true),
+            "/ on(job) group_left() (samples, 600000..1200000 step 30s)"
+        );
+    }
+
+    #[test]
+    fn binary_falls_through_when_the_side_is_another_column() {
+        let call = binary_call("other");
+        assert_eq!(render_expr(&call, true), call.to_string());
+    }
+
+    #[test]
+    fn unnested_prints_the_column_it_wraps() {
+        let call = binary::unnested_udf().call(vec![col("labels")]);
+        assert_eq!(render_expr(&call, true), "labels");
     }
 
     #[test]
