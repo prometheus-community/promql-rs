@@ -499,8 +499,13 @@ impl ExecutionPlan for SeriesSetExec {
             self.input.clone(),
             &projection.schema(),
         )?;
-        let Some(input) = self.input.try_swapping_with_projection(&private)? else {
-            return Ok(None);
+        // Prototype: a store that cannot narrow `labels` still gets the
+        // projection, applied inside the leaf. It shares the struct's
+        // children, and the evaluator then copies only the labels the plan
+        // reads, once per series per block, instead of all of them.
+        let input = match self.input.try_swapping_with_projection(&private)? {
+            Some(input) => input,
+            None => Arc::new(private),
         };
         self.try_wrap_projection(input, projection)
     }
