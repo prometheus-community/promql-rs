@@ -299,3 +299,18 @@ fn quantile_over_time() {
     let query = "quantile_over_time(0.95, http_requests_total[5m])";
     assert_snapshot!("quantile_over_time", case.plan(query), query);
 }
+
+/// first_over_time evaluates per series per block and preserves `__name__`,
+/// matching upstream `dropName` in `evalCall`.
+#[test]
+fn first_over_time() {
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"http_requests_total{job="api", pod="api-1"} 0"#,
+            r#"http_requests_total{job="web", pod="web-1"} 0"#,
+        ],
+    );
+    let query = "first_over_time(http_requests_total[5m])";
+    assert_snapshot!("first_over_time", case.plan(query), query);
+}

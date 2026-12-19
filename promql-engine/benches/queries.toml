@@ -45,7 +45,7 @@ covers = "min_over_time"
 name = "sum_over_time"
 expr = "sum_over_time(http_requests_total[5m])"
 kernel = 'SeriesEval: sum_over_time(samples[5m], '
-covers = "avg, count, last, present, stddev and stdvar _over_time; delta, irate, idelta, changes, resets"
+covers = "avg, count, first, last, present, stddev and stdvar _over_time; delta, irate, idelta, changes, resets"
 
 [[query]]
 name = "deriv"

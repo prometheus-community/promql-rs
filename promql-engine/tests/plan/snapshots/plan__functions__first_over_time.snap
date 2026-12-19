@@ -1,0 +1,7 @@
+---
+source: promql-engine/tests/plan/functions.rs
+expression: "first_over_time(http_requests_total[5m])"
+---
+Projection: labels, samples, block_start, block_end
+  SeriesEval: first_over_time(samples[5m], 600000..1200000 step 30s) per series per block
+    TableScan: http_requests_total

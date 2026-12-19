@@ -681,7 +681,7 @@ async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
-const KERNEL_NAMES: [&str; 18] = [
+const KERNEL_NAMES: [&str; 19] = [
     "selector",
     "timestamp",
     "rate",
@@ -694,6 +694,7 @@ const KERNEL_NAMES: [&str; 18] = [
     "min_over_time",
     "max_over_time",
     "count_over_time",
+    "first_over_time",
     "last_over_time",
     "present_over_time",
     "stddev_over_time",
@@ -825,7 +826,7 @@ async fn all_kernels_and_modifiers_have_independent_nonempty_literal_answers() {
                 let query = kernel_query(name, modifier);
                 let value: f64 = match name {
                     "selector" | "avg_over_time" | "min_over_time" | "max_over_time"
-                    | "last_over_time" => 4.,
+                    | "first_over_time" | "last_over_time" => 4.,
                     "timestamp" => (600 + shift) as f64 / 1000.,
                     "sum_over_time" => 12.,
                     "count_over_time" => 3.,

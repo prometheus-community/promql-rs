@@ -22,6 +22,7 @@ pub enum Func {
     MinOverTime,
     MaxOverTime,
     CountOverTime,
+    FirstOverTime,
     LastOverTime,
     PresentOverTime,
     StddevOverTime,
@@ -44,6 +45,7 @@ impl Func {
             "min_over_time" => Func::MinOverTime,
             "max_over_time" => Func::MaxOverTime,
             "count_over_time" => Func::CountOverTime,
+            "first_over_time" => Func::FirstOverTime,
             "last_over_time" => Func::LastOverTime,
             "present_over_time" => Func::PresentOverTime,
             "stddev_over_time" => Func::StddevOverTime,
@@ -67,6 +69,7 @@ impl Func {
             Func::MinOverTime => "min_over_time",
             Func::MaxOverTime => "max_over_time",
             Func::CountOverTime => "count_over_time",
+            Func::FirstOverTime => "first_over_time",
             Func::LastOverTime => "last_over_time",
             Func::PresentOverTime => "present_over_time",
             Func::StddevOverTime => "stddev_over_time",
@@ -96,10 +99,10 @@ impl Func {
         }
     }
 
-    /// Every range function drops `__name__` except `last_over_time`,
-    /// which "acts like offset" (`dropName` in `evalCall`).
+    /// Every range function drops `__name__` except `last_over_time` and
+    /// `first_over_time`, which "act like offset" (`dropName` in `evalCall`).
     pub fn drops_metric_name(&self) -> bool {
-        !matches!(self, Func::LastOverTime)
+        !matches!(self, Func::LastOverTime | Func::FirstOverTime)
     }
 }
 
@@ -233,6 +236,7 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         Func::MinOverTime => math::min_of(w.vs),
         Func::MaxOverTime => math::max_of(w.vs),
         Func::CountOverTime => Some(w.vs.len() as f64),
+        Func::FirstOverTime => Some(w.vs[0]),
         Func::LastOverTime => Some(w.vs[w.vs.len() - 1]),
         Func::PresentOverTime => Some(1.0),
         Func::StddevOverTime => Some(math::variance_of(w.vs).sqrt()),
@@ -1121,6 +1125,7 @@ mod tests {
         assert_eq!(one(Func::MinOverTime), 2.0);
         assert_eq!(one(Func::MaxOverTime), 11.0);
         assert_eq!(one(Func::CountOverTime), 10.0);
+        assert_eq!(one(Func::FirstOverTime), 2.0);
         assert_eq!(one(Func::LastOverTime), 11.0);
         assert_eq!(one(Func::Changes), 9.0);
         assert_eq!(one(Func::Resets), 0.0);
@@ -1217,7 +1222,7 @@ mod tests {
     /// recomputes both bounds per step with `partition_point`, so it
     /// pins each walk against an independent oracle rather than
     /// against itself.
-    const ALL: [Func; 17] = [
+    const ALL: [Func; 18] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -1228,6 +1233,7 @@ mod tests {
         Func::MinOverTime,
         Func::MaxOverTime,
         Func::CountOverTime,
+        Func::FirstOverTime,
         Func::LastOverTime,
         Func::PresentOverTime,
         Func::StddevOverTime,

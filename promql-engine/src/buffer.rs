@@ -849,7 +849,7 @@ mod tests {
 
     const S: i64 = 1000;
 
-    const FUNCS: [Func; 17] = [
+    const FUNCS: [Func; 18] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -860,6 +860,7 @@ mod tests {
         Func::MinOverTime,
         Func::MaxOverTime,
         Func::CountOverTime,
+        Func::FirstOverTime,
         Func::LastOverTime,
         Func::PresentOverTime,
         Func::StddevOverTime,
@@ -1609,6 +1610,7 @@ mod tests {
             Func::Rate,
             Func::MinOverTime,
             Func::MaxOverTime,
+            Func::FirstOverTime,
             Func::LastOverTime,
         ] {
             let context = EvalContext::new(Kernel::Range(RangeOp::Func(func)), params());

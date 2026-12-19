@@ -64,12 +64,27 @@ fn increase_and_the_over_time_family_at_one_step() {
     assert_eq!(one("min_over_time(http_requests_total[5m])"), 2.0);
     assert_eq!(one("max_over_time(http_requests_total[5m])"), 11.0);
     assert_eq!(one("count_over_time(http_requests_total[5m])"), 10.0);
+    assert_eq!(one("first_over_time(http_requests_total[5m])"), 2.0);
     assert_eq!(one("last_over_time(http_requests_total[5m])"), 11.0);
     assert_eq!(one("present_over_time(http_requests_total[5m])"), 1.0);
     assert_eq!(one("changes(http_requests_total[5m])"), 9.0);
     assert_eq!(one("resets(http_requests_total[5m])"), 0.0);
     assert!(close(one("irate(http_requests_total[5m])"), 1.0 / 30.0));
     assert_eq!(one("idelta(http_requests_total[5m])"), 1.0);
+}
+
+#[test]
+fn first_over_time_keeps_the_metric_name() {
+    let out = query(
+        "first_over_time(http_requests_total[5m])",
+        RangeQuery::new(300_000, 300_000, 30_000),
+    );
+    assert_eq!(
+        out[0].labels().collect::<Vec<_>>(),
+        vec![("__name__", "http_requests_total"), ("pod", "envoy-1")]
+    );
+    assert_eq!(out[0].timestamps(), [300_000]);
+    assert_eq!(out[0].values(), [2.0]);
 }
 
 #[test]
@@ -159,9 +174,9 @@ fn what_is_still_unsupported_is_named() {
             "a subquery",
         ),
         (
-            "first_over_time(http_requests_total[5m])",
+            "histogram_quantile(0.95, http_requests_total)",
             RangeQuery::new(0, 0, 30_000),
-            "the first_over_time function",
+            "the histogram_quantile function",
         ),
         (
             "quantile_over_time(time(), http_requests_total[5m])",
