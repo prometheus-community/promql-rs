@@ -19,9 +19,31 @@ struct Catalog {
 struct Query {
     name: String,
     expr: String,
-    kernel: String,
+    kernel: Kernel,
     #[allow(dead_code)]
     covers: Option<String>,
+}
+
+/// One text, or several that must all appear.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Kernel {
+    One(String),
+    All(Vec<String>),
+}
+
+impl Kernel {
+    fn missing<'a>(&'a self, plan: &str) -> Vec<&'a str> {
+        let texts = match self {
+            Kernel::One(t) => std::slice::from_ref(t),
+            Kernel::All(ts) => ts.as_slice(),
+        };
+        texts
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !plan.contains(t))
+            .collect()
+    }
 }
 
 #[tokio::test]
@@ -48,8 +70,9 @@ async fn every_bench_query_reaches_its_kernel_and_answers() {
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", q.name));
         let text = explain_plan(&plan);
-        if !text.contains(&q.kernel) {
-            wrong.push(format!("{}: no {:?} in\n{text}", q.name, q.kernel));
+        let missing = q.kernel.missing(&text);
+        if !missing.is_empty() {
+            wrong.push(format!("{}: no {missing:?} in\n{text}", q.name));
         }
         let out = engine
             .range_query_async(&source, &q.expr, &range)
