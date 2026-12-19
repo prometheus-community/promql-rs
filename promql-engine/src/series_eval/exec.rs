@@ -309,7 +309,7 @@ impl ExecutionPlan for SeriesEvalExec {
 }
 
 // None requires the whole struct; an empty set requires no labels.
-fn required_labels(expressions: &[ProjectionExpr], schema: &Schema) -> Option<BTreeSet<String>> {
+pub(crate) fn required_labels(expressions: &[ProjectionExpr], schema: &Schema) -> Option<BTreeSet<String>> {
     fn static_field(expr: &Arc<dyn PhysicalExpr>, labels: usize) -> Option<&str> {
         let function = expr.downcast_ref::<ScalarFunctionExpr>()?;
         if !function.fun().inner().is::<GetFieldFunc>() {

@@ -265,7 +265,7 @@ impl SelectorTable {
         hints: SelectHints,
     ) -> std::result::Result<Self, EngineError> {
         let selection = crate::explain::render_selection(name, matchers, &hints);
-        let plan = source.select(state, matchers, hints).await?;
+        let plan = crate::name_column::fold(source.select(state, matchers, hints).await?)?;
         let schema = plan.schema();
         Ok(Self {
             plan,

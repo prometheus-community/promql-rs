@@ -45,6 +45,7 @@ mod matcher;
 pub mod math; // benches/kernels.rs
 pub(crate) mod matrix;
 pub(crate) mod memory;
+pub(crate) mod name_column;
 pub(crate) mod params;
 pub(crate) mod plan;
 pub mod range; // benches/kernels.rs
