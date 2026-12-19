@@ -101,3 +101,189 @@ async fn streamed_and_resident_benchmark_sources_keep_ids_and_chronology_across_
         }
     }
 }
+
+#[allow(dead_code)] // The bench reads accessors this test does not.
+#[path = "../benches/support/scale.rs"]
+mod scale;
+
+/// The scale source hands over exactly what `MemorySeriesSource`, cut into
+/// the same blocks, does for the same timelines, in contract order, while
+/// sharing its sample buffers instead of building them per batch.
+#[tokio::test]
+async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::num::NonZeroU64;
+
+    use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+    use datafusion::physical_plan::collect_partitioned;
+    use promql_engine::series::{block_of, SAMPLES};
+    use promql_engine::{MemorySeriesSource, Series};
+
+    const SERIES: u64 = 300;
+    let grid = scale::Grid {
+        start_ms: 0,
+        end_ms: 4 * 3_600_000,
+        window_ms: 300_000,
+        block_ms: 3_600_000,
+    };
+    let source = scale::Scale::new(&scale::Templates::new(grid, 2), SERIES as usize, 2);
+    let memory = MemorySeriesSource::try_new(
+        (0..SERIES)
+            .map(|id| {
+                let t = scale::template_of(id);
+                let (ts, vs) = scale::timeline(t, &grid);
+                let instance = scale::instance_of(id);
+                let job = scale::job_of(t);
+                Series::new(
+                    &[
+                        ("__name__", scale::METRIC),
+                        ("instance", &instance),
+                        ("job", &job),
+                    ],
+                    ts,
+                    vs,
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap()
+    .blocks(NonZeroU64::new(grid.block_ms as u64).unwrap());
+
+    let ctx = SessionContext::new();
+    let hints = SelectHints::range(grid.start_ms, grid.end_ms).with_window_ms(grid.window_ms);
+    type Labels = Vec<(String, String)>;
+    type Samples = BTreeMap<(i64, i64, Labels), Vec<(i64, u64)>>;
+    // Rows by block edges and full label set, chunks in arrival order.
+    fn gather(batches: &[RecordBatch], into: &mut Samples) {
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                let block = block_of(batch, row);
+                let decoded = series::decode(&[batch.slice(row, 1)]).unwrap();
+                let s = &decoded[0];
+                let labels = s
+                    .labels()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                into.entry((block.start_ms, block.end_ms, labels))
+                    .or_default()
+                    .extend(
+                        s.timestamps()
+                            .iter()
+                            .zip(s.values())
+                            .map(|(&t, v)| (t, v.to_bits())),
+                    );
+            }
+        }
+    }
+
+    let plan = source
+        .select(&ctx.state(), &[], hints.clone())
+        .await
+        .unwrap();
+    let parts = collect_partitioned(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(parts.len(), 2);
+    let mut got = Samples::new();
+    let (mut rows, mut samples) = (0u64, 0u64);
+    let mut entries = HashSet::new();
+    // An identity stays in one partition throughout the selection.
+    let mut owner = HashMap::new();
+    for (p, part) in parts.iter().enumerate() {
+        // Blocks ascend; within one, an ID's chunks are contiguous, never
+        // reopened, chronological and at most one head chunk long.
+        let mut block = i64::MIN;
+        let mut closed = HashSet::new();
+        let mut current: Option<(u64, i64)> = None;
+        for batch in part {
+            let ids = batch.column_by_name(SERIES_ID).unwrap();
+            let ids = ids.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let list = batch.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            entries.insert(list.values().to_data().child_data()[0].buffers()[0].as_ptr());
+            for row in 0..batch.num_rows() {
+                let start = block_of(batch, row).start_ms;
+                assert!(start >= block);
+                if start > block {
+                    (block, current) = (start, None);
+                    closed.clear();
+                }
+                let chunk = series::decode(&[batch.slice(row, 1)]).unwrap();
+                let chunk = &chunk[0];
+                assert!((1..=scale::CHUNK).contains(&chunk.timestamps().len()));
+                let id = ids.value(row);
+                assert_eq!(
+                    *owner.entry(id).or_insert(p),
+                    p,
+                    "ID {id} in two partitions"
+                );
+                assert_eq!(chunk.label("instance"), scale::instance_of(id));
+                let first = chunk.timestamps()[0];
+                match current {
+                    Some((cur, last)) if cur == id => assert!(first > last),
+                    Some((cur, _)) => {
+                        closed.insert(cur);
+                        assert!(!closed.contains(&id), "ID {id} reopened in block {block}");
+                    }
+                    None => {}
+                }
+                current = Some((id, *chunk.timestamps().last().unwrap()));
+                rows += 1;
+                samples += chunk.timestamps().len() as u64;
+            }
+        }
+        gather(part, &mut got);
+    }
+    assert_eq!((rows, samples), (source.rows(), source.samples()));
+    // One sample buffer per template and block, however many batches.
+    let blocks = scale::blocks(&grid).len();
+    assert!(
+        entries.len() <= scale::TEMPLATES * blocks,
+        "{}",
+        entries.len()
+    );
+
+    let plan = memory.select(&ctx.state(), &[], hints).await.unwrap();
+    let mut want = Samples::new();
+    gather(&collect(plan, ctx.task_ctx()).await.unwrap(), &mut want);
+    assert_eq!(got.len(), want.len());
+    assert!(
+        got == want,
+        "the scale source's samples differ from the memory source's"
+    );
+
+    let engine = Engine::new();
+    let range = RangeQuery::new(grid.window_ms, grid.end_ms, grid.window_ms);
+    for query in [
+        "sum(rate(http_requests_total[5m]))",
+        "sum by (job) (rate(http_requests_total[5m]))",
+        "sum by (job) (max_over_time(http_requests_total[5m]))",
+    ] {
+        // A range result leaves as one row per block; join each series.
+        let answer =
+            |out: Vec<RecordBatch>| series::coalesce(series::decode(&out).unwrap()).unwrap();
+        let a = answer(
+            engine
+                .range_query_async(&source, query, &range)
+                .await
+                .unwrap(),
+        );
+        let b = answer(
+            engine
+                .range_query_async(&memory, query, &range)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(a.len(), b.len(), "{query}");
+        for (a, b) in a.iter().zip(&b) {
+            assert!(a.labels().eq(b.labels()), "{query}");
+            assert_eq!(a.timestamps(), b.timestamps(), "{query}");
+            assert_eq!(a.timestamps().len(), 48, "{query}: every step answers");
+            // Partitions sum in a different order than one memory partition.
+            for (x, y) in a.values().iter().zip(b.values()) {
+                assert!(
+                    (x - y).abs() <= 1e-9 * y.abs().max(1.0),
+                    "{query}: {x} vs {y}"
+                );
+            }
+        }
+    }
+}

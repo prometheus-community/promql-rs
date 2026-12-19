@@ -12,7 +12,7 @@
 //!
 //! Recommended CLI invocation:
 //! ```sh
-//! cargo bench -p promql-engine --bench kernels -- -bench '^Benchmark' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! mise run bench -p promql-engine --bench kernels -- -- -bench '^Benchmark' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
 use std::hint::black_box;

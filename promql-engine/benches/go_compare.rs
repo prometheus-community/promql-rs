@@ -31,7 +31,7 @@
 //!
 //! Recommended CLI invocation:
 //! ```sh
-//! cargo bench -p promql-engine --bench go_compare -- -bench '^BenchmarkJoinQuery/' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! mise run bench -p promql-engine --bench go_compare -- -- -bench '^BenchmarkJoinQuery/' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt
 //! ```
 
 use std::hint::black_box;

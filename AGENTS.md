@@ -35,7 +35,7 @@ draft.
    evals the feature targets. A lower count is a regression to fix.
 3. **Plan pins.** `promql-engine/tests/plan.rs` pins the planner's output as insta
    snapshots in `promql-engine/tests/plan/snapshots/`. A changed pin is a design change:
-   re-bless it with `cargo insta review` (`INSTA_UPDATE=always cargo test` without
+   re-bless it with `cargo insta review` (`INSTA_UPDATE=always mise run test` without
    cargo-insta) in its own commit whose message says why the shape moved. Green: every
    changed pin is explained in that commit.
 4. **Benchmarks.** Timing suites (`promql-common`, `promql-parser`, and `promql-engine`'s
@@ -63,7 +63,7 @@ draft.
   and `while b.keep_running()`, and include a `Recommended CLI invocation:` doc comment
   at the top of each benchmark file.
 - Performance improvements and hot-path changes require running benchmarks before and
-  after the change, for example `cargo bench -p promql-engine --bench engine -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt`,
+  after the change, for example `mise run bench -p promql-engine --bench engine -- -- -bench '^BenchmarkEngine' -benchtime 1s -count 6 -cpu 2 -benchmem | tee ${bench}.txt`,
   and comparing with `benchstat before.txt after.txt`.
 - Report benchmark results as a short verdict on the PR's own change, with the raw data
   collapsed beneath it. Read the `benchstat` output first and name only the actual

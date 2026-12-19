@@ -32,8 +32,11 @@ description = "Compile benchmarks without running them"
 run = "mbx build --locked --workspace --benches"
 
 [tasks.bench]
-description = "Run workspace benchmarks"
-run = "mbx bench --locked --workspace --benches"
+description = "Run workspace benchmarks; extra arguments go to cargo"
+# Every lib and bin sets `bench = false`, so the default selection is exactly
+# the benchfmt targets. Hard-coding `--workspace --benches` here made cargo
+# ignore `-p` and `--bench`, so one target could not be run alone.
+run = "mbx bench --locked"
 
 [tasks.check-upstream]
 description = "Verify vendored upstream hashes without network access"
