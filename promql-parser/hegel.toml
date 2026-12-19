@@ -1,0 +1,9 @@
+# Settings for the Hegel property tests in tests/properties.rs. Kept here,
+# not in #[hegel::test(...)], because a compiled-in setting beats the
+# HEGEL_TEST_CASES override a longer local search uses.
+[profiles.development]
+test_cases = 1000
+
+# Merges onto Hegel's shipped ci profile: derandomized, no database.
+[profiles.ci]
+test_cases = 1000

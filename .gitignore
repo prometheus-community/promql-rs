@@ -1,3 +1,5 @@
 /target
 scripts/gen-conformance/gen-conformance
 .DS_Store
+# Hegel property-test failure database
+.hegel/
