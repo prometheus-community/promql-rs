@@ -24,7 +24,9 @@ The benchmark targets measure different parts of query evaluation:
   the query's selects hand over, and a `# … peak pool` line just above each
   query case's result gives the DataFusion memory pool's high water. A
   duration `-benchtime` prints extra peak lines during calibration.
-  Partitions and workers are fixed at 2, so results compare across machines.
+  `--cpu` sets source partitions, runtime workers and DataFusion partitions
+  alike, half the cores by default; the `-N` suffix records it, and benchstat
+  only compares cases of equal width.
   A query path the catalog misses gets an entry there, with the plan text
   that `tests/bench_queries.rs` checks it reaches.
 - [`memory.rs`](memory.rs) measures heap use for individual queries, not

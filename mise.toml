@@ -40,7 +40,10 @@ run = "mbx bench --locked"
 
 # One iteration per run by default: at 10k series one takes 0.1s to 0.8s, long
 # enough to time alone, and a duration -benchtime would spend most of the run
-# calibrating. Gate 4 in AGENTS.md screens with these defaults.
+# calibrating. Half the cores by default, at least two: all of them would put
+# the screen on efficiency cores and in contention with the rest of the
+# machine, which shows up as run-to-run spread. Gate 4 in AGENTS.md screens
+# with these defaults.
 [tasks.bench-engine]
 description = "Run EngineQuery: every query of promql-engine/benches/queries.toml, or the named ones"
 usage = '''
@@ -50,12 +53,15 @@ flag "--range <range>" help="Query range" default="24h"
 flag "--step <step>" help="Query step" default="5m"
 flag "--count <count>" help="Runs per case, for benchstat" default="6"
 flag "--benchtime <benchtime>" help="Time or iterations (Nx) per run" default="1x"
+flag "--cpu <cpu>" help="Partitions and workers each query runs on; half the cores when absent" default=""
 '''
 run = '''
+cores=$(getconf _NPROCESSORS_ONLN)
+cpu=${usage_cpu:-$(( cores / 2 > 2 ? cores / 2 : 2 ))}
 mbx bench --locked -p promql-engine --bench engine -- \
   ${usage_queries:+-query "$usage_queries"} \
   -series "$usage_series" -range "$usage_range" -step "$usage_step" \
-  -bench '^BenchmarkEngineQuery/' -benchtime "$usage_benchtime" -count "$usage_count" -cpu 2 -benchmem
+  -bench '^BenchmarkEngineQuery/' -benchtime "$usage_benchtime" -count "$usage_count" -cpu "$cpu" -benchmem
 '''
 
 [tasks.check-upstream]

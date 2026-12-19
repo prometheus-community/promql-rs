@@ -23,7 +23,7 @@
 //!
 //! or in full, which also reaches the other suites:
 //! ```sh
-//! mise run bench -p promql-engine --bench engine -- -- -query rate -series 10k -range 24h -step 5m -bench . -benchtime 1x -count 6 -cpu 2 -benchmem | tee ${bench}.txt
+//! mise run bench -p promql-engine --bench engine -- -- -query rate -series 10k -range 24h -step 5m -bench . -benchtime 1x -count 6 -cpu 4 -benchmem | tee ${bench}.txt
 //! ```
 //!
 //! An `EngineQuery` iteration takes a second or more at 100k series and
@@ -780,8 +780,8 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
 ///
 /// Input comes from `support/scale.rs`, which builds every shared buffer
 /// before the timed loop and only slices it per batch. A query case prepares
-/// (including the select) and drains the physical plan on a runtime of two
-/// workers over two source partitions; result finalization is skipped, which
+/// (including the select) and drains the physical plan on a runtime of `-cpu`
+/// workers over `-cpu` source partitions; result finalization is skipped, which
 /// costs little next to evaluation for every entry of the catalog. Each
 /// series count's `source=drain` case pulls every batch of a `[5m]` select, in
 /// parallel per partition, and counts rows: the generator's own cost, to read
@@ -793,9 +793,13 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
 /// `benchstat` ignores: the high water of DataFusion memory reservations, not
 /// RSS. benchfmt writes the result line after the run returns, so the comment
 /// comes just above the result it belongs to, and a duration `-benchtime`
-/// prints one more per calibration pass. Planning and execution are both
-/// fixed at `PARALLELISM` partitions.
-fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
+/// prints one more per calibration pass.
+///
+/// `-cpu` sets the width of everything a query case runs on: source
+/// partitions, runtime workers, and DataFusion's planning and execution
+/// partitions. Like GOMAXPROCS in Go, so the `-N` suffix names what ran; left
+/// to the host, two machines would report the same name for different plans.
+fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags, width: usize) -> Suite<'a> {
     use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -836,23 +840,19 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
     }
     type DFResult<T> = datafusion::error::Result<T>;
 
-    /// Source partitions and runtime workers, fixed rather than taken from
-    /// the host so a case measures the same batch layout and parallelism on
-    /// any machine. `-cpu` does not reach either.
-    const PARALLELISM: usize = 2;
-
-    fn rt() -> &'static tokio::runtime::Runtime {
+    // `width` is one value per process, so the first call fixes these.
+    fn rt(width: usize) -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(PARALLELISM)
+                .worker_threads(width)
                 .enable_all()
                 .build()
                 .unwrap()
         })
     }
 
-    fn tracked_ctx() -> (Arc<TaskContext>, Arc<PeakPool>) {
+    fn tracked_ctx(width: usize) -> (Arc<TaskContext>, Arc<PeakPool>) {
         let pool = Arc::new(PeakPool::default());
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
@@ -860,7 +860,7 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
             .unwrap();
         // Execution reads the batch size and partition count from here, not
         // from the engine that planned the query.
-        let config = SessionConfig::new().with_target_partitions(PARALLELISM);
+        let config = SessionConfig::new().with_target_partitions(width);
         let ctx = TaskContext::default()
             .with_session_config(config)
             .with_runtime(runtime);
@@ -868,8 +868,8 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
     }
 
     /// `async_engine` plans upper aggregations as wide as the host has
-    /// cores; this one plans them `PARALLELISM` wide.
-    fn engine() -> &'static Engine {
+    /// cores; this one plans them `width` wide.
+    fn engine(width: usize) -> &'static Engine {
         static ENGINE: OnceLock<Engine> = OnceLock::new();
         ENGINE.get_or_init(|| {
             Engine::with_options(
@@ -877,9 +877,8 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
                     .with_parser_options(ParserOptions::all())
                     .with_delayed_name_removal(true)
                     .with_execution_options(
-                        ExecutionOptions::new().with_target_partitions(
-                            std::num::NonZeroUsize::new(PARALLELISM).unwrap(),
-                        ),
+                        ExecutionOptions::new()
+                            .with_target_partitions(std::num::NonZeroUsize::new(width).unwrap()),
                     ),
             )
         })
@@ -898,14 +897,14 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
 
     for (sname, series) in flags.series.clone() {
         let cell: &'static OnceLock<scale::Scale> = Box::leak(Box::new(OnceLock::new()));
-        let source = move || cell.get_or_init(|| scale::Scale::new(library, series, PARALLELISM));
+        let source = move || cell.get_or_init(|| scale::Scale::new(library, series, width));
         let dims = format!("series={sname}/range={rname}/step={stname}");
         for (qname, query) in flags.queries.clone() {
             let name = format!("EngineQuery/query={qname}/{dims}");
             let mut bytes = None;
             suite = suite.bench(name.clone(), move |b| {
-                let engine = engine();
-                let rt = rt();
+                let engine = engine(width);
+                let rt = rt(width);
                 let source = source();
                 let run = |ctx: &Arc<TaskContext>| -> Vec<datafusion::arrow::array::RecordBatch> {
                     rt.block_on(async {
@@ -927,7 +926,7 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
                     assert!(points(&out) > 0, "{name}: no result");
                     (source.emitted() - before) * SAMPLE_BYTES
                 });
-                let (ctx, pool) = tracked_ctx();
+                let (ctx, pool) = tracked_ctx(width);
                 b.set_bytes(bytes);
                 b.report_allocs();
                 while b.keep_running() {
@@ -945,7 +944,7 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags) -> Suite<'a> {
         let hints = SelectHints::range(0, range_ms).with_window_ms(5 * MINUTE_MS);
         let mut checked = false;
         suite = suite.bench(name, move |b| {
-            let rt = rt();
+            let rt = rt(width);
             let source = source();
             let ctx = task_ctx();
             let drain = || -> u64 {
@@ -1187,8 +1186,9 @@ fn main() {
         eprintln!("benchfmt argument error: {e}");
         std::process::exit(2);
     });
+    let width = config.cpu_procs;
     let mut suite = Suite::with_config("promql_engine/engine", config).with_alloc(&ALLOC);
-    suite = register_queries(suite, &flags);
+    suite = register_queries(suite, &flags, width);
     suite = register_instant_query(suite);
     suite = register_plan(suite);
     suite = register_explain(suite);
