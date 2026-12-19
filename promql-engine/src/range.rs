@@ -1138,6 +1138,20 @@ mod tests {
         assert_eq!(one(Func::StddevOverTime), 8.25f64.sqrt());
     }
 
+    /// `counter()` is monotonic, so in the family above the first sample is
+    /// also the minimum. `funcFirstOverTime` takes `Floats[0]`: pin it on a
+    /// window whose oldest, smallest and last samples differ, and on a
+    /// leading NaN (a sample) and stale marker (not one).
+    #[test]
+    fn first_over_time_is_the_oldest_sample_not_the_smallest() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let ts = [60 * S, 120 * S, 180 * S, 240 * S];
+        let first = |vs: [f64; 4]| run(Func::FirstOverTime, &ts, &vs, at_5m())[0].1;
+        assert_eq!(first([5.0, 2.0, 9.0, 3.0]), 5.0);
+        assert!(first([f64::NAN, 2.0, 9.0, 3.0]).is_nan());
+        assert_eq!(first([stale, 2.0, 9.0, 3.0]), 2.0);
+    }
+
     /// The window's edges decide what the variance sees: a single sample is
     /// exactly 0, not "no sample", and a step with an empty window answers
     /// nothing rather than NaN.
