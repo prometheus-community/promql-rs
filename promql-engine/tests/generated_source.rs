@@ -126,7 +126,8 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         window_ms: 300_000,
         block_ms: 3_600_000,
     };
-    let source = scale::Scale::new(&scale::Templates::new(grid, 2), SERIES as usize, 2);
+    let library = scale::Library::new(2, grid.block_ms);
+    let source = scale::Scale::new(&library, SERIES as usize, 2);
     let memory = MemorySeriesSource::try_new(
         (0..SERIES)
             .map(|id| {
@@ -232,7 +233,8 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         }
         gather(part, &mut got);
     }
-    assert_eq!((rows, samples), (source.rows(), source.samples()));
+    assert_eq!((rows, samples), source.totals(&hints));
+    assert_eq!(source.emitted(), samples);
     // One sample buffer per template and block, however many batches.
     let blocks = scale::blocks(&grid).len();
     assert!(

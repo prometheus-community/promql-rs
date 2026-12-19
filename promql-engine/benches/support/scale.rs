@@ -25,7 +25,9 @@
 //! Within a block a series' chunks are contiguous; between series the order
 //! follows templates, not labels or IDs.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
@@ -53,8 +55,8 @@ pub const SCRAPE_MS: i64 = 15_000;
 pub const CHUNK: usize = 120;
 const NAMES: [&str; 3] = ["__name__", "instance", "job"];
 
-/// The one select this source answers: the query planner widens a range
-/// query's start by the window, so `start_ms` is the first step minus it.
+/// One select's span: the query planner widens a range query's start by the
+/// window, so `start_ms` is the first step minus it.
 #[derive(Debug, Clone, Copy)]
 pub struct Grid {
     pub start_ms: i64,
@@ -179,13 +181,10 @@ impl Slab {
     }
 }
 
-/// Everything a batch shares that does not depend on the series count: the
-/// slabs, the constant label columns and the block columns. Every shape over
-/// the same grid shares one, so the opt-in shapes do not each hold their own
-/// copy of the same few hundred MB of slabs.
+/// Everything a batch of one select shares that does not depend on the
+/// series count: the slabs, the constant label columns and the block columns.
 #[derive(Debug)]
 pub struct Templates {
-    grid: Grid,
     /// Series per batch, and copies per slab.
     group: usize,
     schema: SchemaRef,
@@ -237,7 +236,6 @@ impl Templates {
         let block_columns = blocks.iter().map(|b| b.columns(max_rows)).collect();
 
         Arc::new(Self {
-            grid,
             group,
             schema,
             label_fields,
@@ -251,25 +249,68 @@ impl Templates {
     }
 }
 
+/// Templates per select span, built on a select's first use. Queries whose
+/// selectors read the same span and window share one; a selector that reads
+/// another (a `[1m]` window, `@`, `offset`) gets its own rather than samples
+/// cut for someone else's window. Every series count shares the library, so
+/// the large shapes do not each hold a copy of the same few hundred MB.
+#[derive(Debug)]
+pub struct Library {
+    group: usize,
+    block_ms: i64,
+    grids: Mutex<HashMap<(i64, i64, i64), Arc<Templates>>>,
+}
+
+impl Library {
+    pub fn new(group: usize, block_ms: i64) -> Arc<Self> {
+        Arc::new(Self {
+            group,
+            block_ms,
+            grids: Mutex::default(),
+        })
+    }
+
+    pub fn grid(&self, hints: &SelectHints) -> Grid {
+        Grid {
+            start_ms: hints.start_ms,
+            end_ms: hints.end_ms,
+            window_ms: hints.window_ms,
+            block_ms: self.block_ms,
+        }
+    }
+
+    /// Built under the lock, so a binary query's two selects wait for one
+    /// build instead of racing two.
+    pub fn templates(&self, hints: &SelectHints) -> Arc<Templates> {
+        let key = (hints.start_ms, hints.end_ms, hints.window_ms);
+        let mut grids = self.grids.lock().unwrap();
+        grids
+            .entry(key)
+            .or_insert_with(|| Templates::new(self.grid(hints), self.group))
+            .clone()
+    }
+}
+
 #[derive(Debug)]
 struct Pool {
-    t: Arc<Templates>,
+    library: Arc<Library>,
     /// `[partition][template]`: the IDs of that template in that partition.
     ids: Vec<Vec<Vec<u64>>>,
     /// Indexed by ID; every instance value fits a 12-byte inline view.
     instance_views: Vec<u128>,
-    rows: u64,
-    samples: u64,
+    /// Samples handed out so far, reach-back repeats included: what the
+    /// engine ingested, whatever the query's selects were.
+    emitted: AtomicU64,
 }
 
 /// The production-scale source. Construction builds the per-series IDs and
-/// instance views over shared [`Templates`]; `select` and execution only
-/// slice them.
+/// instance views; `select` and execution only slice them and the shared
+/// [`Templates`].
 #[derive(Debug, Clone)]
 pub struct Scale(Arc<Pool>);
 
 impl Scale {
-    pub fn new(templates: &Arc<Templates>, series: usize, partitions: usize) -> Self {
+    pub fn new(library: &Arc<Library>, series: usize, partitions: usize) -> Self {
         let mut ids = vec![vec![Vec::new(); TEMPLATES]; partitions];
         for id in 0..series as u64 {
             ids[id as usize % partitions][template_of(id)].push(id);
@@ -281,33 +322,29 @@ impl Scale {
                 make_view(s.as_bytes(), 0, 0)
             })
             .collect();
-
-        let mut rows = 0u64;
-        let mut samples = 0u64;
-        for (t, per_block) in templates.slabs.iter().enumerate() {
-            let count: u64 = ids.iter().map(|p| p[t].len() as u64).sum();
-            rows += count * per_block.iter().map(|s| s.chunks as u64).sum::<u64>();
-            samples += count * per_block.iter().map(|s| s.samples as u64).sum::<u64>();
-        }
-
         Self(Arc::new(Pool {
-            t: templates.clone(),
+            library: library.clone(),
             ids,
             instance_views,
-            rows,
-            samples,
+            emitted: AtomicU64::new(0),
         }))
     }
 
-    /// Rows one full select emits.
-    pub fn rows(&self) -> u64 {
-        self.0.rows
+    /// Rows and samples one full select with these hints emits.
+    pub fn totals(&self, hints: &SelectHints) -> (u64, u64) {
+        let templates = self.0.library.templates(hints);
+        let (mut rows, mut samples) = (0u64, 0u64);
+        for (t, per_block) in templates.slabs.iter().enumerate() {
+            let count: u64 = self.0.ids.iter().map(|p| p[t].len() as u64).sum();
+            rows += count * per_block.iter().map(|s| s.chunks as u64).sum::<u64>();
+            samples += count * per_block.iter().map(|s| s.samples as u64).sum::<u64>();
+        }
+        (rows, samples)
     }
 
-    /// Samples one full select emits, reach-back repeats included: what the
-    /// engine ingests.
-    pub fn samples(&self) -> u64 {
-        self.0.samples
+    /// Samples emitted since construction, over every select.
+    pub fn emitted(&self) -> u64 {
+        self.0.emitted.load(Ordering::Relaxed)
     }
 }
 
@@ -327,22 +364,18 @@ impl SeriesSource for Scale {
                 .all(|m| m.name == "__name__" && m.op == MatchOp::Equal && m.value == METRIC),
             "this source only answers {METRIC} without label matchers, got {matchers:?}"
         );
-        let grid = self.0.t.grid;
-        assert!(
-            (hints.start_ms, hints.end_ms, hints.window_ms)
-                == (grid.start_ms, grid.end_ms, grid.window_ms),
-            "the slabs are cut for one select: {grid:?}, got {hints:?}"
-        );
+        let t = self.0.library.templates(&hints);
         let parts = (0..self.0.ids.len())
             .map(|p| {
                 Arc::new(Partition {
                     pool: self.0.clone(),
+                    t: t.clone(),
                     index: p,
                 }) as Arc<dyn PartitionStream>
             })
             .collect();
         Ok(Arc::new(StreamingTableExec::try_new(
-            self.0.t.schema.clone(),
+            t.schema.clone(),
             parts,
             None,
             [],
@@ -355,47 +388,51 @@ impl SeriesSource for Scale {
 #[derive(Debug)]
 struct Partition {
     pool: Arc<Pool>,
+    t: Arc<Templates>,
     index: usize,
 }
 
 impl PartitionStream for Partition {
     fn schema(&self) -> &SchemaRef {
-        &self.pool.t.schema
+        &self.t.schema
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let pool = self.pool.clone();
+        let t = self.t.clone();
         let p = self.index;
-        let group = pool.t.group;
+        let group = t.group;
         // Block-major, then template, then groups of that template's IDs.
-        let batches = (0..pool.t.blocks.len()).flat_map(move |b| {
-            let pool = pool.clone();
-            (0..TEMPLATES).flat_map(move |t| {
-                let pool = pool.clone();
-                let groups = if pool.t.slabs[t][b].chunks == 0 {
+        let batches = (0..t.blocks.len()).flat_map(move |b| {
+            let (pool, t) = (pool.clone(), t.clone());
+            (0..TEMPLATES).flat_map(move |k| {
+                let (pool, t) = (pool.clone(), t.clone());
+                let groups = if t.slabs[k][b].chunks == 0 {
                     0
                 } else {
-                    pool.ids[p][t].len().div_ceil(group)
+                    pool.ids[p][k].len().div_ceil(group)
                 };
                 (0..groups).map(move |g| {
-                    let ids = &pool.ids[p][t];
-                    pool.batch(b, t, &ids[g * group..((g + 1) * group).min(ids.len())])
+                    let ids = &pool.ids[p][k];
+                    pool.batch(&t, b, k, &ids[g * group..((g + 1) * group).min(ids.len())])
                 })
             })
         });
         Box::pin(RecordBatchStreamAdapter::new(
-            self.pool.t.schema.clone(),
+            self.t.schema.clone(),
             futures::stream::iter(batches),
         ))
     }
 }
 
 impl Pool {
-    fn batch(&self, b: usize, t: usize, ids: &[u64]) -> Result<RecordBatch> {
-        let slab = &self.t.slabs[t][b];
+    fn batch(&self, tm: &Templates, b: usize, t: usize, ids: &[u64]) -> Result<RecordBatch> {
+        let slab = &tm.slabs[t][b];
         let rows = ids.len() * slab.chunks;
+        self.emitted
+            .fetch_add((ids.len() * slab.samples) as u64, Ordering::Relaxed);
         let samples = ListArray::try_new(
-            self.t.item.clone(),
+            tm.item.clone(),
             slab.offsets.slice(0, rows),
             slab.entries.clone(),
             None,
@@ -411,17 +448,17 @@ impl Pool {
         let instance =
             StringViewArray::try_new(ScalarBuffer::from(views), Vec::<Buffer>::new(), None)?;
         let labels = StructArray::try_new(
-            self.t.label_fields.clone(),
+            tm.label_fields.clone(),
             vec![
-                Arc::new(self.t.names.slice(0, rows)),
+                Arc::new(tm.names.slice(0, rows)),
                 Arc::new(instance),
-                Arc::new(self.t.jobs[t % JOBS].slice(0, rows)),
+                Arc::new(tm.jobs[t % JOBS].slice(0, rows)),
             ],
             None,
         )?;
-        let [start, end] = &self.t.block_columns[b];
+        let [start, end] = &tm.block_columns[b];
         Ok(RecordBatch::try_new(
-            self.t.schema.clone(),
+            tm.schema.clone(),
             vec![
                 Arc::new(labels),
                 Arc::new(samples),

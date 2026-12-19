@@ -38,6 +38,26 @@ description = "Run workspace benchmarks; extra arguments go to cargo"
 # ignore `-p` and `--bench`, so one target could not be run alone.
 run = "mbx bench --locked"
 
+# One iteration per run by default: at 10k series one takes 0.1s to 0.8s, long
+# enough to time alone, and a duration -benchtime would spend most of the run
+# calibrating. Gate 4 in AGENTS.md screens with these defaults.
+[tasks.bench-engine]
+description = "Run EngineQuery: every query of promql-engine/benches/queries.toml, or the named ones"
+usage = '''
+arg "[queries]" help="Comma-separated entry names or name=expr; every entry when absent" default=""
+flag "--series <series>" help="Comma-separated series counts such as 10,10k,2M" default="10k"
+flag "--range <range>" help="Query range" default="24h"
+flag "--step <step>" help="Query step" default="5m"
+flag "--count <count>" help="Runs per case, for benchstat" default="6"
+flag "--benchtime <benchtime>" help="Time or iterations (Nx) per run" default="1x"
+'''
+run = '''
+mbx bench --locked -p promql-engine --bench engine -- \
+  ${usage_queries:+-query "$usage_queries"} \
+  -series "$usage_series" -range "$usage_range" -step "$usage_step" \
+  -bench '^BenchmarkEngineQuery/' -benchtime "$usage_benchtime" -count "$usage_count" -cpu 2 -benchmem
+'''
+
 [tasks.check-upstream]
 description = "Verify vendored upstream hashes without network access"
 run = "mbx run --locked -p promql-sync -- check"
