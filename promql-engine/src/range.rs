@@ -598,77 +598,48 @@ pub(crate) fn advance_range(
         return;
     }
 
-    let WindowBuffer {
-        sweep,
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        ..
-    } = it;
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
     let steps = context.steps();
-
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut cursor = it.work_cursor();
+    if p.window_ms <= 0 || cursor.is_done(steps) {
         return;
     }
     // A window ending after this may still gain a sample.
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
     };
-    let base = *base;
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
-    };
-    let Some(sweep) = sweep.as_mut() else {
+    let base = it.base;
+    let Some(sweep) = it.sweep.as_mut() else {
         unreachable!("checked sweep.is_none() above");
     };
 
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = (i128::from(p.start_ms) + next * i128::from(p.step_ms)) as i64;
-    'steps: while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end > ready {
+    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
+    while !cursor.is_done(steps) {
+        let b = p.window_bounds(step);
+        if !b.is_ready(ready)
+            || !cursor.advance_left(ts, b.start, budget, |ord| sweep.leave(ord))
+            || !cursor.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
+                sweep.enter(ord, lo_ord, base, vs, budget)
+            })
+        {
             break;
-        }
-        let range_start = range_end - p.window_ms;
-        while l < ts.len() && ts[l] <= range_start {
-            if !budget.take() {
-                break 'steps;
-            }
-            if l < h {
-                sweep.leave(base + l);
-            }
-            l += 1;
-        }
-        // A gap wider than the window leaves `h` behind `l`; the
-        // samples it skips never entered, and the state is empty.
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end {
-            if !sweep.enter(base + h, base + l, base, vs, budget) {
-                break 'steps;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
-        if let Some(v) = sweep.value(&window(l, h, range_end), base + l) {
+        let range = cursor.range();
+        if let Some(v) = sweep.value(
+            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
+            cursor.first_ord(),
+        ) {
             emit(step, v);
         }
         budget.account_kernel(sweep.value_work());
-        next += 1;
+        cursor.advance_step();
         step = step.wrapping_add(p.step_ms);
     }
-    // A suspended left-edge walk can pass the previous right edge before
-    // reaching h.max(l) above. No skipped sample entered the sweep.
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    cursor.commit(it);
 }
 
 pub(crate) fn advance_quantile_over_time(
@@ -706,91 +677,66 @@ fn advance_refold(
     mut eval: impl FnMut(&Window, &mut Vec<f64>) -> Option<f64>,
     work: impl Fn(usize) -> usize,
 ) {
-    let WindowBuffer {
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        pinned_value,
-        scratch,
-        ..
-    } = it;
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
     let steps = context.steps();
-
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut cursor = it.work_cursor();
+    if p.window_ms <= 0 || cursor.is_done(steps) {
         return;
     }
     // A window ending after this may still gain a sample.
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
-    };
-    let base = *base;
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
     };
 
     // `@` pins the window: it is evaluated once, when it is ready, and
     // repeated across the whole grid.
     if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end > ready || budget.exhausted() {
+        let b = p.window_bounds(at);
+        if !b.is_ready(ready) || budget.exhausted() {
             return;
         }
-        let value = *pinned_value.get_or_insert_with(|| {
-            let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
-            let h = ts.partition_point(|t| *t <= range_end);
-            let value = eval(&window(l, h, range_end), scratch);
+        let value = *it.pinned_value.get_or_insert_with(|| {
+            let l = ts.partition_point(|t| *t <= b.start);
+            let h = ts.partition_point(|t| *t <= b.end);
+            let value = eval(
+                &b.window(&ts[l..h], &vs[l..h], p.window_ms),
+                &mut it.scratch,
+            );
             budget.account_kernel(work(h - l));
             value
         });
-        while *next_step < steps && budget.take() {
+        while !cursor.is_done(steps) && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
+                emit(context.step_at(cursor.step()), v);
             }
-            *next_step += 1;
+            cursor.advance_step();
         }
+        cursor.commit(it);
         return;
     }
 
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = (i128::from(p.start_ms) + next * i128::from(p.step_ms)) as i64;
-    'steps: while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end > ready {
+    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
+    while !cursor.is_done(steps) {
+        let b = p.window_bounds(step);
+        if !b.is_ready(ready) || !cursor.advance_to(ts, b.start, b.end, budget) {
             break;
-        }
-        let range_start = range_end - p.window_ms;
-        while l < ts.len() && ts[l] <= range_start {
-            if !budget.take() {
-                break 'steps;
-            }
-            l += 1;
-        }
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end {
-            if !budget.take() {
-                break 'steps;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
-        if let Some(v) = eval(&window(l, h, range_end), scratch) {
+        let range = cursor.range();
+        if let Some(v) = eval(
+            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
+            &mut it.scratch,
+        ) {
             emit(step, v);
         }
-        budget.account_kernel(work(h - l));
-        next += 1;
+        budget.account_kernel(work(cursor.len()));
+        cursor.advance_step();
         step = step.wrapping_add(p.step_ms);
     }
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    cursor.commit(it);
 }
 
 /// `predict_linear` walks the same sample window as an ordinary range
@@ -806,91 +752,66 @@ pub(crate) fn advance_predict_linear(
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    let WindowBuffer {
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        ..
-    } = it;
     let p = context.params();
     let steps = context.steps();
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut cursor = it.work_cursor();
+    if p.window_ms <= 0 || cursor.is_done(steps) {
         return;
     }
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
     };
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
-    };
     if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end > ready {
+        let b = p.window_bounds(at);
+        if !b.is_ready(ready) {
             return;
         }
-        let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
-        let h = ts.partition_point(|t| *t <= range_end);
-        let w = window(l, h, range_end);
-        while *next_step < steps {
+        let l = ts.partition_point(|t| *t <= b.start);
+        let h = ts.partition_point(|t| *t <= b.end);
+        let w = b.window(&ts[l..h], &vs[l..h], p.window_ms);
+        while !cursor.is_done(steps) {
             if budget.exhausted() {
+                cursor.commit(it);
                 return;
             }
-            let step = context.step_at(*next_step);
+            let step = context.step_at(cursor.step());
             if !budget.take() {
+                cursor.commit(it);
                 return;
             }
             if let Some(value) = predict_linear(&w, seconds, step) {
                 emit(step, value);
             }
             budget.account_kernel(h - l);
-            *next_step += 1;
+            cursor.advance_step();
         }
+        cursor.commit(it);
         return;
     }
-    let base = *base;
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = (i128::from(p.start_ms) + next * i128::from(p.step_ms)) as i64;
-    while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end > ready {
+    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
+    while !cursor.is_done(steps) {
+        let b = p.window_bounds(step);
+        if !b.is_ready(ready) || !cursor.advance_to(ts, b.start, b.end, budget) {
             break;
-        }
-        let range_start = range_end - p.window_ms;
-        while l < ts.len() && ts[l] <= range_start {
-            if !budget.take() {
-                break;
-            }
-            l += 1;
-        }
-        if budget.exhausted() {
-            break;
-        }
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end {
-            if !budget.take() {
-                break;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
         // Intercept is the evaluation step, not `range_end`: with an
         // offset those differ, and upstream still passes `enh.Ts`.
-        if let Some(value) = predict_linear(&window(l, h, range_end), seconds, step) {
+        let range = cursor.range();
+        if let Some(value) = predict_linear(
+            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
+            seconds,
+            step,
+        ) {
             emit(step, value);
         }
-        budget.account_kernel(h - l);
-        next += 1;
+        budget.account_kernel(cursor.len());
+        cursor.advance_step();
         step = step.wrapping_add(p.step_ms);
     }
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    cursor.commit(it);
 }
 
 #[cfg(test)]

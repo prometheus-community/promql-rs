@@ -64,6 +64,70 @@ impl Reach {
     }
 }
 
+/// Resolved logical window bounds `[start, end]` for one step (or `@`),
+/// without [`Reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowBounds {
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+}
+
+impl WindowBounds {
+    /// True once no future chunk can land inside this window.
+    #[inline]
+    pub(crate) fn is_ready(self, ready: i64) -> bool {
+        self.end <= ready
+    }
+
+    /// Build a [`crate::range::Window`] over the borrowed slice `ts`/`vs`.
+    #[inline]
+    pub(crate) fn window<'a>(
+        self,
+        ts: &'a [i64],
+        vs: &'a [f64],
+        range_ms: i64,
+    ) -> crate::range::Window<'a> {
+        crate::range::Window {
+            ts,
+            vs,
+            range_start: self.start,
+            range_end: self.end,
+            range_ms,
+        }
+    }
+}
+
+/// Resolved read and logical window bounds for one step (or `@`) of a range
+/// selector with [`Reach`] (`anchored` / `smoothed`).
+///
+/// The samples read are the half-open slice `(read_start, read_end]`, while
+/// `window` holds the logical bounds without `reach`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadBounds {
+    pub(crate) read_start: i64,
+    pub(crate) window: WindowBounds,
+    pub(crate) read_end: i64,
+}
+
+impl ReadBounds {
+    /// True once no future chunk can land inside this step's read window.
+    #[inline]
+    pub(crate) fn is_ready(self, ready: i64) -> bool {
+        self.read_end <= ready
+    }
+
+    /// Build a [`crate::range::Window`] over the borrowed slice `ts`/`vs`.
+    #[inline]
+    pub(crate) fn window<'a>(
+        self,
+        ts: &'a [i64],
+        vs: &'a [f64],
+        range_ms: i64,
+    ) -> crate::range::Window<'a> {
+        self.window.window(ts, vs, range_ms)
+    }
+}
+
 /// The derived output, except that a zero reach is left out: every plan
 /// pin prints `Params`, and a selector without `anchored` or `smoothed`
 /// should read as it did before the field existed. `RangeOp`'s `Debug`
@@ -129,6 +193,29 @@ impl Params {
     /// window start, moved back by the reach.
     pub(crate) fn read_start(&self, t: i64) -> i64 {
         self.read_end(t).saturating_sub(self.read_ms())
+    }
+
+    /// Resolved logical window bounds for evaluation timestamp `t` (or `@`),
+    /// ignoring [`Reach`].
+    #[inline]
+    pub(crate) fn window_bounds(&self, t: i64) -> WindowBounds {
+        let end = t - self.offset_ms;
+        WindowBounds {
+            start: end - self.window_ms,
+            end,
+        }
+    }
+
+    /// Resolved read and logical window bounds for evaluation timestamp `t`
+    /// (or `@`), widened by [`Reach`].
+    #[inline]
+    pub(crate) fn read_bounds(&self, t: i64) -> ReadBounds {
+        let window = self.window_bounds(t);
+        ReadBounds {
+            read_start: window.start - self.reach.before_ms,
+            window,
+            read_end: window.end + self.reach.after_ms,
+        }
     }
 
     /// The first and last window end before the offset: `@` pins both.

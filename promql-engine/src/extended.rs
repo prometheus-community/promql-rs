@@ -19,15 +19,7 @@
 use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
 use crate::range::{Boundary, Func, RangeOp};
 
-/// One step's samples: the window `(range_start, range_end]` widened by
-/// the reach, StaleNaN removed.
-pub struct Window<'a> {
-    pub ts: &'a [i64],
-    pub vs: &'a [f64],
-    pub range_start: i64,
-    pub range_end: i64,
-    pub range_ms: i64,
-}
+pub use crate::range::Window;
 
 /// One step of `op`, which is one of the [`RangeOp`]s this module owns.
 /// `emit` gets the step's value at `step`, or, for [`RangeOp::Extend`],
@@ -302,95 +294,72 @@ pub(crate) fn advance_extended(
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    let WindowBuffer {
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        pinned_value,
-        ..
-    } = it;
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
     let steps = context.steps();
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut cursor = it.work_cursor();
+    if p.window_ms <= 0 || cursor.is_done(steps) {
         return;
     }
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
-    };
-    let (behind, ahead) = (p.window_ms + p.reach.before_ms, p.reach.after_ms);
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
     };
 
     // `@` pins the window: evaluate it once, then repeat the value across
     // the grid. `Extend` only runs in an instant query, so its points are
     // emitted at the one step there is.
     if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end + ahead > ready || budget.exhausted() {
+        let sb = p.read_bounds(at);
+        if !sb.is_ready(ready) || budget.exhausted() {
             return;
         }
-        let l = ts.partition_point(|t| *t <= range_end - behind);
-        let h = ts.partition_point(|t| *t <= range_end + ahead);
-        let w = window(l, h, range_end);
+        let l = ts.partition_point(|t| *t <= sb.read_start);
+        let h = ts.partition_point(|t| *t <= sb.read_end);
+        let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
         if let RangeOp::Extend(_) = op {
             evaluate(op, &w, at, &mut emit);
             budget.account_kernel(h - l);
-            *next_step = steps;
+            cursor.finish(steps);
+            cursor.commit(it);
             return;
         }
-        let value = *pinned_value.get_or_insert_with(|| {
+        let value = *it.pinned_value.get_or_insert_with(|| {
             let mut value = None;
             evaluate(op, &w, at, &mut |_, v| value = Some(v));
             budget.account_kernel(h - l);
             value
         });
-        while *next_step < steps && budget.take() {
+        while !cursor.is_done(steps) && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
+                emit(context.step_at(cursor.step()), v);
             }
-            *next_step += 1;
+            cursor.advance_step();
         }
+        cursor.commit(it);
         return;
     }
 
-    let base = *base;
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = context.step_at(next);
-    'steps: while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end + ahead > ready {
+    let mut step = context.step_at(cursor.step());
+    while !cursor.is_done(steps) {
+        let sb = p.read_bounds(step);
+        if !sb.is_ready(ready) || !cursor.advance_to(ts, sb.read_start, sb.read_end, budget) {
             break;
-        }
-        while l < ts.len() && ts[l] <= range_end - behind {
-            if !budget.take() {
-                break 'steps;
-            }
-            l += 1;
-        }
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end + ahead {
-            if !budget.take() {
-                break 'steps;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
-        evaluate(op, &window(l, h, range_end), step, &mut emit);
-        budget.account_kernel(h - l);
-        next += 1;
+        let range = cursor.range();
+        evaluate(
+            op,
+            &sb.window(&ts[range.clone()], &vs[range], p.window_ms),
+            step,
+            &mut emit,
+        );
+        budget.account_kernel(cursor.len());
+        cursor.advance_step();
         step = step.wrapping_add(p.step_ms);
     }
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    cursor.commit(it);
 }
 
 #[cfg(test)]

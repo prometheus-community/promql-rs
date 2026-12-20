@@ -79,6 +79,128 @@ pub(crate) struct PushCursor {
     started: bool,
 }
 
+/// Local sliding-slice cursor over one series' samples from ordinal `base` on.
+///
+/// Holds `l`/`h` as locals relative to the current slice (not `&mut usize`
+/// into `WindowBuffer`) so LLVM keeps them in registers across `budget.take()`,
+/// and guarantees `h >= l` both between edges and when committed back.
+pub(crate) struct WorkCursor {
+    base: usize,
+    l: usize,
+    h: usize,
+    next: i128,
+}
+
+impl WorkCursor {
+    #[inline]
+    pub(crate) fn commit(self, it: &mut WindowBuffer) {
+        (it.lo, it.hi, it.next_step) = (
+            self.base + self.l,
+            self.base + self.h.max(self.l),
+            self.next,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn is_done(&self, steps: i128) -> bool {
+        self.next >= steps
+    }
+
+    #[inline]
+    pub(crate) fn step(&self) -> i128 {
+        self.next
+    }
+
+    #[inline]
+    pub(crate) fn advance_step(&mut self) {
+        self.next += 1;
+    }
+
+    #[inline]
+    pub(crate) fn finish(&mut self, steps: i128) {
+        self.next = steps;
+    }
+
+    #[inline]
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
+        self.l..self.h
+    }
+
+    /// Slide `(l, h)` forward to the half-open slice `(start, end]`, spending
+    /// one budget unit per sample step. Returns `false` if the budget ran out.
+    #[inline]
+    pub(crate) fn advance_to(
+        &mut self,
+        ts: &[i64],
+        start: i64,
+        end: i64,
+        budget: &mut WorkBudget,
+    ) -> bool {
+        self.advance_left(ts, start, budget, |_| {})
+            && self.advance_right(ts, end, budget, |_, _, budget| budget.take())
+    }
+
+    /// Advance the left edge past `start` (`ts[l] <= start`), invoking
+    /// `on_leave` for each sample that was inside `[l, h)`.
+    #[inline]
+    pub(crate) fn advance_left(
+        &mut self,
+        ts: &[i64],
+        start: i64,
+        budget: &mut WorkBudget,
+        mut on_leave: impl FnMut(usize),
+    ) -> bool {
+        let (base, mut l, h) = (self.base, self.l, self.h);
+        while l < ts.len() && ts[l] <= start {
+            if !budget.take() {
+                self.l = l;
+                return false;
+            }
+            if l < h {
+                on_leave(base + l);
+            }
+            l += 1;
+        }
+        // A gap wider than the window leaves `h` behind `l`; skipped samples
+        // never entered, and the sweep state is empty.
+        self.l = l;
+        self.h = h.max(l);
+        true
+    }
+
+    /// Advance the right edge up to `end` (`ts[h] <= end`), delegating entry
+    /// and budget consumption to `on_enter`.
+    #[inline]
+    pub(crate) fn advance_right(
+        &mut self,
+        ts: &[i64],
+        end: i64,
+        budget: &mut WorkBudget,
+        mut on_enter: impl FnMut(usize, usize, &mut WorkBudget) -> bool,
+    ) -> bool {
+        let (base, l, mut h) = (self.base, self.l, self.h);
+        while h < ts.len() && ts[h] <= end {
+            if !on_enter(base + h, base + l, budget) {
+                self.h = h;
+                return false;
+            }
+            h += 1;
+        }
+        self.h = h;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.h - self.l
+    }
+
+    #[inline]
+    pub(crate) fn first_ord(&self) -> usize {
+        self.base + self.l
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub(crate) enum Kernel {
     Selector(Pick),
@@ -295,6 +417,16 @@ impl BufferedSeriesIterator {
 }
 
 impl WindowBuffer {
+    #[inline]
+    pub(crate) fn work_cursor(&self) -> WorkCursor {
+        WorkCursor {
+            base: self.base,
+            l: self.lo - self.base,
+            h: self.hi - self.base,
+            next: self.next_step,
+        }
+    }
+
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
