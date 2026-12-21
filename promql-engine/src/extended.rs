@@ -16,7 +16,7 @@
 //! `isStartTimestampReset*` check is false, and what is left is the path
 //! below. A series that carries start timestamps needs that port.
 
-use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::buffer::{replay_pinned, EvalContext, WindowBuffer, WorkBudget};
 use crate::range::{Boundary, Func, RangeOp};
 
 pub use crate::range::Window;
@@ -277,6 +277,80 @@ fn extend_floats(w: &Window, smoothed: bool) -> Vec<(i64, f64)> {
     out
 }
 
+/// `@` variant for [`RangeOp::Extend`]: emits the framed window points at
+/// their own timestamps in one shot, consuming the single-step instant grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_extend_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    boundary: Boundary,
+    at: i64,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let sb = p.read_bounds(at);
+    if !sb.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= sb.read_start);
+    let h = ts.partition_point(|t| *t <= sb.read_end);
+    let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
+    evaluate(RangeOp::Extend(boundary), &w, at, &mut emit);
+    budget.account_kernel(h - l);
+    grid.consume_all();
+    grid.commit(it);
+}
+
+/// `@` variant of [`advance_extended`]: evaluates the pinned read window at
+/// `at` once when ready, then replays the cached value across the grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_extended_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    op: RangeOp,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let sb = p.read_bounds(at);
+    if !sb.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= sb.read_start);
+    let h = ts.partition_point(|t| *t <= sb.read_end);
+    let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
+    let value = *it.pinned_value.get_or_insert_with(|| {
+        let mut value = None;
+        evaluate(op, &w, at, &mut |_, v| value = Some(v));
+        budget.account_kernel(h - l);
+        value
+    });
+    replay_pinned(&mut grid, value, budget, emit);
+    grid.commit(it);
+}
+
 /// Evaluate the ready steps of an anchored or smoothed kernel: the
 /// refolding half of [`crate::range::advance_range`], with the edges
 /// moved to the read window.
@@ -303,40 +377,6 @@ pub(crate) fn advance_extended(
     let Some(ready) = it.last_t else {
         return;
     };
-
-    // `@` pins the window: evaluate it once, then repeat the value across
-    // the grid. `Extend` only runs in an instant query, so its points are
-    // emitted at the one step there is.
-    if let Some(at) = p.at_ms {
-        let sb = p.read_bounds(at);
-        if !sb.is_ready(ready) || budget.exhausted() {
-            return;
-        }
-        let l = ts.partition_point(|t| *t <= sb.read_start);
-        let h = ts.partition_point(|t| *t <= sb.read_end);
-        let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
-        if let RangeOp::Extend(_) = op {
-            evaluate(op, &w, at, &mut emit);
-            budget.account_kernel(h - l);
-            grid.finish();
-            grid.commit(it);
-            return;
-        }
-        let value = *it.pinned_value.get_or_insert_with(|| {
-            let mut value = None;
-            evaluate(op, &w, at, &mut |_, v| value = Some(v));
-            budget.account_kernel(h - l);
-            value
-        });
-        while !grid.is_done() && budget.take() {
-            if let Some(v) = value {
-                emit(grid.ts(), v);
-            }
-            grid.advance();
-        }
-        grid.commit(it);
-        return;
-    }
 
     let mut samples = it.sample_cursor();
     while !grid.is_done() {

@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::buffer::{replay_pinned, EvalContext, WindowBuffer, WorkBudget};
 use crate::math;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
@@ -584,7 +584,7 @@ pub(crate) fn advance_range(
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    if it.sweep.is_none() || context.params().at_ms.is_some() {
+    if it.sweep.is_none() {
         advance_refold(
             it,
             context,
@@ -641,6 +641,54 @@ pub(crate) fn advance_range(
     grid.commit(it);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_range_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    func: Func,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    advance_refold_at(
+        it,
+        context,
+        ts,
+        vs,
+        at,
+        budget,
+        emit,
+        |w, _| evaluate(func, w),
+        |n| func.value_work(n),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_quantile_over_time_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    phi: f64,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    advance_refold_at(
+        it,
+        context,
+        ts,
+        vs,
+        at,
+        budget,
+        emit,
+        |w, scratch| quantile_over_time(w, phi, scratch),
+        |n| n,
+    );
+}
+
 pub(crate) fn advance_quantile_over_time(
     it: &mut WindowBuffer,
     context: &EvalContext,
@@ -662,10 +710,50 @@ pub(crate) fn advance_quantile_over_time(
     );
 }
 
+/// `@` variant of [`advance_refold`]: evaluates the pinned window at `at`
+/// once when ready, then replays the cached value across the grid.
+#[allow(clippy::too_many_arguments)]
+fn advance_refold_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+    mut eval: impl FnMut(&Window, &mut Vec<f64>) -> Option<f64>,
+    work: impl Fn(usize) -> usize,
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let b = p.window_bounds(at);
+    if !b.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let value = *it.pinned_value.get_or_insert_with(|| {
+        let l = ts.partition_point(|t| *t <= b.start);
+        let h = ts.partition_point(|t| *t <= b.end);
+        let value = eval(
+            &b.window(&ts[l..h], &vs[l..h], p.window_ms),
+            &mut it.scratch,
+        );
+        budget.account_kernel(work(h - l));
+        value
+    });
+    replay_pinned(&mut grid, value, budget, emit);
+    grid.commit(it);
+}
+
 /// Shared step-window loop for step-invariant refolding kernels (ordinary
-/// non-swept range functions, swept range functions under `@`, and
-/// `quantile_over_time`), specialized per kernel via monomorphization so the
-/// step loop pays no outer dispatch.
+/// non-swept range functions and `quantile_over_time`), specialized per
+/// kernel via monomorphization so the step loop pays no outer dispatch.
 #[allow(clippy::too_many_arguments)]
 fn advance_refold(
     it: &mut WindowBuffer,
@@ -687,33 +775,6 @@ fn advance_refold(
     let Some(ready) = it.last_t else {
         return;
     };
-
-    // `@` pins the window: it is evaluated once, when it is ready, and
-    // repeated across the whole grid.
-    if let Some(at) = p.at_ms {
-        let b = p.window_bounds(at);
-        if !b.is_ready(ready) || budget.exhausted() {
-            return;
-        }
-        let value = *it.pinned_value.get_or_insert_with(|| {
-            let l = ts.partition_point(|t| *t <= b.start);
-            let h = ts.partition_point(|t| *t <= b.end);
-            let value = eval(
-                &b.window(&ts[l..h], &vs[l..h], p.window_ms),
-                &mut it.scratch,
-            );
-            budget.account_kernel(work(h - l));
-            value
-        });
-        while !grid.is_done() && budget.take() {
-            if let Some(v) = value {
-                emit(grid.ts(), v);
-            }
-            grid.advance();
-        }
-        grid.commit(it);
-        return;
-    }
 
     let mut samples = it.sample_cursor();
     while !grid.is_done() {
@@ -738,6 +799,44 @@ fn advance_refold(
     grid.commit(it);
 }
 
+/// `@` variant of [`advance_predict_linear`]: pins the sample window at `at`
+/// while re-evaluating the regression intercept at each step's timestamp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_predict_linear_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    seconds: f64,
+    at: i64,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let b = p.window_bounds(at);
+    if !b.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= b.start);
+    let h = ts.partition_point(|t| *t <= b.end);
+    let w = b.window(&ts[l..h], &vs[l..h], p.window_ms);
+    while !grid.is_done() && budget.take() {
+        if let Some(value) = predict_linear(&w, seconds, grid.ts()) {
+            emit(grid.ts(), value);
+        }
+        budget.account_kernel(h - l);
+        grid.advance();
+    }
+    grid.commit(it);
+}
+
 /// `predict_linear` walks the same sample window as an ordinary range
 /// function, but folds with the step timestamp as the regression
 /// intercept (`enh.Ts`). Under `@` the samples stay pinned while each
@@ -759,32 +858,6 @@ pub(crate) fn advance_predict_linear(
     let Some(ready) = it.last_t else {
         return;
     };
-    if let Some(at) = p.at_ms {
-        let b = p.window_bounds(at);
-        if !b.is_ready(ready) {
-            return;
-        }
-        let l = ts.partition_point(|t| *t <= b.start);
-        let h = ts.partition_point(|t| *t <= b.end);
-        let w = b.window(&ts[l..h], &vs[l..h], p.window_ms);
-        while !grid.is_done() {
-            if budget.exhausted() {
-                grid.commit(it);
-                return;
-            }
-            if !budget.take() {
-                grid.commit(it);
-                return;
-            }
-            if let Some(value) = predict_linear(&w, seconds, grid.ts()) {
-                emit(grid.ts(), value);
-            }
-            budget.account_kernel(h - l);
-            grid.advance();
-        }
-        grid.commit(it);
-        return;
-    }
     let mut samples = it.sample_cursor();
     while !grid.is_done() {
         let b = p.window_bounds(grid.ts());
@@ -1398,6 +1471,20 @@ mod tests {
         let context = EvalContext::new(Kernel::Range(RangeOp::Func(func)), p);
         let mut it = WindowBuffer::new(&context);
         (it.base, it.lo, it.hi) = (base, base, base);
+        let dispatch =
+            |it: &mut WindowBuffer, bts: &[i64], bvs: &[f64], out: &mut Vec<(i64, f64)>| {
+                let mut budget = WorkBudget::new(usize::MAX);
+                match p.at_ms {
+                    Some(at) => {
+                        advance_range_at(it, &context, bts, bvs, func, at, &mut budget, |t, v| {
+                            out.push((t, v))
+                        })
+                    }
+                    None => advance_range(it, &context, bts, bvs, func, &mut budget, |t, v| {
+                        out.push((t, v))
+                    }),
+                }
+            };
         let mut out = Vec::new();
         for (cts, cvs) in ts.chunks(k).zip(vs.chunks(k)) {
             for (t, v) in cts.iter().zip(cvs) {
@@ -1408,15 +1495,7 @@ mod tests {
             }
             it.last_t = cts.last().copied();
             let (bts, bvs) = (it.ts.clone(), it.vs.clone());
-            advance_range(
-                &mut it,
-                &context,
-                &bts,
-                &bvs,
-                func,
-                &mut WorkBudget::new(usize::MAX),
-                |t, v| out.push((t, v)),
-            );
+            dispatch(&mut it, &bts, &bvs, &mut out);
             let dead = it.lo - it.base;
             it.ts.drain(..dead);
             it.vs.drain(..dead);
@@ -1424,15 +1503,7 @@ mod tests {
         }
         let (bts, bvs) = (it.ts.clone(), it.vs.clone());
         it.last_t = Some(i64::MAX);
-        advance_range(
-            &mut it,
-            &context,
-            &bts,
-            &bvs,
-            func,
-            &mut WorkBudget::new(usize::MAX),
-            |t, v| out.push((t, v)),
-        );
+        dispatch(&mut it, &bts, &bvs, &mut out);
         out
     }
 

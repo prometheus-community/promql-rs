@@ -2,7 +2,7 @@
 //! 83962c35. [`crate::series_eval`] is the sole raw-source driver; this module
 //! owns only the per-series numerical walk and its timestamp/staleness rules.
 
-use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::buffer::{replay_pinned, EvalContext, WindowBuffer, WorkBudget};
 
 /// Prometheus's staleness marker: a NaN with this exact payload. It must
 /// be compared by bits, since every NaN compares unequal to everything.
@@ -43,6 +43,37 @@ impl Pick {
 /// the series, which dropping it would undo.
 ///
 /// `ts`/`vs` are the series' samples from ordinal `it.base` on.
+/// `@` variant of [`advance_selector`]: pins the lookup at `at` and replays
+/// the single cached value across the grid. The buffer holds only the pinned
+/// window's latest sample.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_selector_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    pick: Pick,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    let Some(last_t) = it.last_t else {
+        return;
+    };
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if grid.is_done() || at - p.offset_ms > last_t || budget.exhausted() {
+        return;
+    }
+    let value = *it.pinned_value.get_or_insert_with(|| {
+        ts.last()
+            .zip(vs.last())
+            .and_then(|(&t, &v)| (!is_stale(v)).then(|| pick.of(t, v)))
+    });
+    replay_pinned(&mut grid, value, budget, emit);
+    grid.commit(it);
+}
+
 pub(crate) fn advance_selector(
     it: &mut WindowBuffer,
     context: &EvalContext,
@@ -57,27 +88,6 @@ pub(crate) fn advance_selector(
     };
     let p = context.params();
     let mut grid = context.grid_cursor(it.next_step);
-
-    // `@` pins the lookup, so the answer is one value repeated across the
-    // grid. The buffer holds only the pinned window's latest sample.
-    if let Some(at) = p.at_ms {
-        if grid.is_done() || at - p.offset_ms > last_t || budget.exhausted() {
-            return;
-        }
-        let value = *it.pinned_value.get_or_insert_with(|| {
-            ts.last()
-                .zip(vs.last())
-                .and_then(|(&t, &v)| (!is_stale(v)).then(|| pick.of(t, v)))
-        });
-        while !grid.is_done() && budget.take() {
-            if let Some(v) = value {
-                emit(grid.ts(), v);
-            }
-            grid.advance();
-        }
-        grid.commit(it);
-        return;
-    }
 
     // The walk keeps its cursor in locals, relative to the slice, and moves
     // the step by addition. Through `it` every advance is a store the

@@ -24,12 +24,13 @@
 //! answers, and `close` at the block edge leaves nothing of the series
 //! behind, so the reach-back a block repeats is folded afresh.
 
-use crate::extended::advance_extended;
+use crate::extended::{advance_extend_at, advance_extended, advance_extended_at};
 use crate::params::{step_count, Params};
 use crate::range::{
-    advance_predict_linear, advance_quantile_over_time, advance_range, RangeOp, Sweep,
+    advance_predict_linear, advance_predict_linear_at, advance_quantile_over_time,
+    advance_quantile_over_time_at, advance_range, advance_range_at, RangeOp, Sweep,
 };
-use crate::selector::{advance_selector, is_stale, Pick};
+use crate::selector::{advance_selector, advance_selector_at, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
 /// the raw row size. This is an ingestion allowance, not a window-size cap.
@@ -206,13 +207,29 @@ impl GridCursor {
     }
 
     #[inline]
-    pub(crate) fn finish(&mut self) {
+    pub(crate) fn consume_all(&mut self) {
         self.next = self.steps;
     }
 
     #[inline]
     pub(crate) fn commit(self, it: &mut WindowBuffer) {
         it.next_step = self.next;
+    }
+}
+
+/// Replay a cached `@` value across the remaining steps of `grid`.
+#[inline]
+pub(crate) fn replay_pinned(
+    grid: &mut GridCursor,
+    value: Option<f64>,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    while !grid.is_done() && budget.take() {
+        if let Some(v) = value {
+            emit(grid.ts(), v);
+        }
+        grid.advance();
     }
 }
 
@@ -643,18 +660,57 @@ impl WindowBuffer {
         budget: &mut WorkBudget,
         emit: &mut impl FnMut(i64, f64),
     ) {
-        match context.kernel() {
-            Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
-            Kernel::Range(RangeOp::Func(func)) => {
+        match (context.kernel(), context.params().at_ms) {
+            (Kernel::Selector(pick), Some(at)) => {
+                advance_selector_at(self, context, ts, vs, pick, at, budget, emit)
+            }
+            (Kernel::Selector(pick), None) => {
+                advance_selector(self, context, ts, vs, pick, budget, emit)
+            }
+            (Kernel::Range(RangeOp::Func(func)), Some(at)) => {
+                advance_range_at(self, context, ts, vs, func, at, budget, emit)
+            }
+            (Kernel::Range(RangeOp::Func(func)), None) => {
                 advance_range(self, context, ts, vs, func, budget, emit)
             }
-            Kernel::Range(RangeOp::PredictLinear(seconds)) => {
+            (Kernel::Range(RangeOp::PredictLinear(seconds)), Some(at)) => {
+                advance_predict_linear_at(
+                    self,
+                    context,
+                    ts,
+                    vs,
+                    f64::from_bits(seconds),
+                    at,
+                    budget,
+                    emit,
+                )
+            }
+            (Kernel::Range(RangeOp::PredictLinear(seconds)), None) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
             }
-            Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
-                advance_extended(self, context, ts, vs, op, budget, emit)
+            (Kernel::Range(RangeOp::Extend(boundary)), Some(at)) => {
+                advance_extend_at(self, context, ts, vs, boundary, at, budget, emit)
             }
-            Kernel::Range(RangeOp::QuantileOverTime(phi)) => {
+            (Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth)), Some(at)) => {
+                advance_extended_at(self, context, ts, vs, op, at, budget, emit)
+            }
+            (
+                Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))),
+                None,
+            ) => advance_extended(self, context, ts, vs, op, budget, emit),
+            (Kernel::Range(RangeOp::QuantileOverTime(phi)), Some(at)) => {
+                advance_quantile_over_time_at(
+                    self,
+                    context,
+                    ts,
+                    vs,
+                    f64::from_bits(phi),
+                    at,
+                    budget,
+                    emit,
+                )
+            }
+            (Kernel::Range(RangeOp::QuantileOverTime(phi)), None) => {
                 advance_quantile_over_time(self, context, ts, vs, f64::from_bits(phi), budget, emit)
             }
         }
