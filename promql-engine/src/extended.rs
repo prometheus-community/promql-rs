@@ -38,7 +38,7 @@ pub(crate) fn evaluate(op: RangeOp, w: &Window, step: i64, emit: &mut impl FnMut
             return;
         }
         RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_) => {
-            unreachable!("advance_range evaluates {op:?}")
+            unreachable!("not handled by advance_extended: {op:?}")
         }
     };
     if let Some(v) = value {

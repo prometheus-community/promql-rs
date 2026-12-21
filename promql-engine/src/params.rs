@@ -64,7 +64,7 @@ impl Reach {
     }
 }
 
-/// Resolved logical window bounds `[start, end]` for one step (or `@`),
+/// Resolved logical window bounds `(start, end]` for one step (or `@`),
 /// without [`Reach`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowBounds {
@@ -97,8 +97,8 @@ impl WindowBounds {
     }
 }
 
-/// Resolved read and logical window bounds for one step (or `@`) of a range
-/// selector with [`Reach`] (`anchored` / `smoothed`).
+/// Resolved read and logical window bounds for one step (or `@`) with
+/// [`Reach`] (`anchored` / `smoothed` selectors, including `Smooth`).
 ///
 /// The samples read are the half-open slice `(read_start, read_end]`, while
 /// `window` holds the logical bounds without `reach`.
@@ -197,6 +197,10 @@ impl Params {
 
     /// Resolved logical window bounds for evaluation timestamp `t` (or `@`),
     /// ignoring [`Reach`].
+    ///
+    /// Uses unchecked arithmetic on the hot path; callers must keep `t`,
+    /// `offset_ms`, and `window_ms` within the planner's `MAX_TIME_MS` bound
+    /// (unlike [`Self::read_start`]/[`Self::read_end`], which saturate).
     #[inline]
     pub(crate) fn window_bounds(&self, t: i64) -> WindowBounds {
         let end = t - self.offset_ms;
@@ -208,6 +212,11 @@ impl Params {
 
     /// Resolved read and logical window bounds for evaluation timestamp `t`
     /// (or `@`), widened by [`Reach`].
+    ///
+    /// Uses unchecked arithmetic on the hot path; callers must keep `t`,
+    /// `offset_ms`, `window_ms`, and `reach` within the planner's
+    /// `MAX_TIME_MS` bound (unlike [`Self::read_start`]/[`Self::read_end`],
+    /// which saturate).
     #[inline]
     pub(crate) fn read_bounds(&self, t: i64) -> ReadBounds {
         let window = self.window_bounds(t);

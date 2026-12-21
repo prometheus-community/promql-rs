@@ -663,8 +663,9 @@ pub(crate) fn advance_quantile_over_time(
 }
 
 /// Shared step-window loop for step-invariant refolding kernels (ordinary
-/// non-swept range functions and `quantile_over_time`), specialized per
-/// kernel via monomorphization so the step loop pays no outer dispatch.
+/// non-swept range functions, swept range functions under `@`, and
+/// `quantile_over_time`), specialized per kernel via monomorphization so the
+/// step loop pays no outer dispatch.
 #[allow(clippy::too_many_arguments)]
 fn advance_refold(
     it: &mut WindowBuffer,
