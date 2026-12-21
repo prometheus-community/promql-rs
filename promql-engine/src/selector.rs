@@ -56,15 +56,12 @@ pub(crate) fn advance_selector(
         return;
     };
     let p = context.params();
-    let steps = context.steps();
+    let mut grid = context.grid_cursor(it.next_step);
 
     // `@` pins the lookup, so the answer is one value repeated across the
     // grid. The buffer holds only the pinned window's latest sample.
     if let Some(at) = p.at_ms {
-        if it.next_step >= steps || at - p.offset_ms > last_t {
-            return;
-        }
-        if budget.exhausted() {
+        if grid.is_done() || at - p.offset_ms > last_t || budget.exhausted() {
             return;
         }
         let value = *it.pinned_value.get_or_insert_with(|| {
@@ -72,24 +69,23 @@ pub(crate) fn advance_selector(
                 .zip(vs.last())
                 .and_then(|(&t, &v)| (!is_stale(v)).then(|| pick.of(t, v)))
         });
-        while it.next_step < steps && budget.take() {
+        while !grid.is_done() && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(it.next_step), v);
+                emit(grid.ts(), v);
             }
-            it.next_step += 1;
+            grid.advance();
         }
+        grid.commit(it);
         return;
     }
 
     // The walk keeps its cursor in locals, relative to the slice, and moves
     // the step by addition. Through `it` every advance is a store the
     // compiler must keep, and `step_at` is an i128 multiply per step, which
-    // together cost the 30-day selector 7%. The addition past the last step
-    // may wrap near `i64::MAX`; that value is never read.
-    let (mut next, mut h) = (it.next_step, it.hi - it.base);
-    let mut step = context.step_at(next);
-    'steps: while next < steps {
-        let ref_time = step - p.offset_ms;
+    // together cost the 30-day selector 7%.
+    let mut h = it.hi - it.base;
+    'steps: while !grid.is_done() {
+        let ref_time = grid.ts() - p.offset_ms;
         if ref_time > last_t {
             break;
         }
@@ -105,13 +101,12 @@ pub(crate) fn advance_selector(
         if h > 0 {
             let (t, v) = (ts[h - 1], vs[h - 1]);
             if t > ref_time - p.window_ms && !is_stale(v) {
-                emit(step, pick.of(t, v));
+                emit(grid.ts(), pick.of(t, v));
             }
         }
-        next += 1;
-        step = step.wrapping_add(p.step_ms);
+        grid.advance();
     }
-    it.next_step = next;
+    grid.commit(it);
     it.hi = it.base + h;
     // The candidate for the next step is the last sample read, or a later one.
     it.lo = it.hi.saturating_sub(1).max(it.base);
