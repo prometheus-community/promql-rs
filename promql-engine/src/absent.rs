@@ -45,17 +45,18 @@ use datafusion::physical_expr::expressions::Literal;
 use promql_parser::ast::{Expr, MatchOp};
 
 use crate::aggregate::Grid;
-use crate::matcher::METRIC_NAME;
+use crate::drop_name;
 use crate::series;
 
 pub const NAME: &str = "promql_absent";
 
 /// Port of `createLabelsForAbsentFunction` (`promql/functions.go` at
-/// 83962c35): the output series' labels, from the argument expression
+/// ccdfcea8): the output series' labels, from the argument expression
 /// alone, sorted by name.
 ///
-/// Only a selector's equality matchers survive, `__name__` excluded, and
-/// a name any later matcher touches again is dropped. Upstream's `has`
+/// Only a selector's equality matchers survive, the metadata labels
+/// (`__name__`, `__type__`, `__unit__`) excluded, and a name any later
+/// matcher touches again is dropped. Upstream's `has`
 /// map records the names an equality matcher has set, never a deletion,
 /// so a second `job="…"` falls to the delete branch exactly as a regex
 /// would, and order decides: `job=~"a",job="a"` keeps `job`. Upstream
@@ -80,7 +81,7 @@ pub fn labels_for(arg: &Expr) -> Vec<(String, String)> {
     let mut out = BTreeMap::new();
     let mut has = HashSet::new();
     for m in &vs.label_matchers {
-        if m.name == METRIC_NAME {
+        if drop_name::is_metadata(&m.name) {
             continue;
         }
         if m.op == MatchOp::Equal && has.insert(m.name.as_str()) {
@@ -300,6 +301,22 @@ mod tests {
         // `__name__` never comes out, written explicitly or not.
         assert_eq!(
             labels(r#"absent({__name__="up", job="a"})"#),
+            pairs(&[("job", "a")])
+        );
+    }
+
+    #[test]
+    fn metadata_labels_never_name_the_output() {
+        assert_eq!(
+            labels(r#"absent(x{__type__="counter", __unit__="request", job="a"})"#),
+            pairs(&[("job", "a")])
+        );
+        assert_eq!(
+            labels(r#"absent(x{__type__=~"counter|gauge", __type__="counter", job="a"})"#),
+            pairs(&[("job", "a")])
+        );
+        assert_eq!(
+            labels(r#"absent_over_time(x{__unit__="seconds", job="a"}[5m])"#),
             pairs(&[("job", "a")])
         );
     }

@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 830 of 1056 evals pass (78.6%).**
+**Core: 831 of 1056 evals pass (78.7%).**
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 94 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
-All but the flag-gated: **832 of 2011 evals pass** (41.4%).
+All but the flag-gated: **833 of 2011 evals pass** (41.4%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 830 |
-| not passing | 226 |
+| passing | 831 |
+| not passing | 225 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -37,8 +37,8 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 | failing evals | reason |
 |---:|---|
 | 134 | missing features |
-| 92 | unattributed |
-| 226 | **total** |
+| 91 | unattributed |
+| 225 | **total** |
 
 ## Missing features
 
@@ -158,10 +158,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `rate(counter_total{type="overlap"}[3m]) @ 240000`
 - `rate(counter_total[3m]) @ 240000`
 
-### type_and_unit (1)
-
-- `absent(http_requests_total{__type__="counter", __unit__="request", job="nonexistent"}) @ 3000000`
-
 ## By file
 
 | file | evals | native histograms | subquery | flag-gated | passing | passing core | |
@@ -179,7 +175,7 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | subquery | 41 | 2 | 37 | 0 | 2 (5%) | 2 of 2 (100%) | core green |
 | fill-modifier | 1 | 0 | 0 | 49 | 1 (100%) | 1 of 1 (100%) | core green |
 | functions | 399 | 107 | 8 | 142 | 281 (70%) | 281 of 284 (99%) |  |
-| type_and_unit | 65 | 0 | 0 | 0 | 62 (95%) | 62 of 65 (95%) |  |
+| type_and_unit | 65 | 0 | 0 | 0 | 63 (97%) | 63 of 65 (97%) |  |
 | name_label_dropping | 30 | 0 | 1 | 0 | 27 (90%) | 27 of 29 (93%) |  |
 | at_modifier | 77 | 0 | 31 | 1 | 38 (49%) | 38 of 46 (83%) |  |
 | aggregators | 165 | 35 | 0 | 2 | 93 (56%) | 93 of 130 (72%) |  |
