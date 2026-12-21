@@ -98,6 +98,9 @@ pub enum Op {
     Mod,
     Pow,
     Atan2,
+    Bitand,
+    Bitor,
+    Bitxor,
     Eql,
     Neq,
     Gtr,
@@ -111,7 +114,7 @@ pub enum Op {
 
 impl Op {
     /// Every operator, for the round trips that have to name them all.
-    pub const ALL: [Op; 16] = [
+    pub const ALL: [Op; 19] = [
         Op::Add,
         Op::Sub,
         Op::Mul,
@@ -119,6 +122,9 @@ impl Op {
         Op::Mod,
         Op::Pow,
         Op::Atan2,
+        Op::Bitand,
+        Op::Bitor,
+        Op::Bitxor,
         Op::Eql,
         Op::Neq,
         Op::Gtr,
@@ -139,6 +145,9 @@ impl Op {
             ItemType::Mod => Op::Mod,
             ItemType::Pow => Op::Pow,
             ItemType::Atan2 => Op::Atan2,
+            ItemType::Bitand => Op::Bitand,
+            ItemType::Bitor => Op::Bitor,
+            ItemType::Bitxor => Op::Bitxor,
             ItemType::EqlC => Op::Eql,
             ItemType::Neq => Op::Neq,
             ItemType::Gtr => Op::Gtr,
@@ -161,6 +170,9 @@ impl Op {
             Op::Mod => "%",
             Op::Pow => "^",
             Op::Atan2 => "atan2",
+            Op::Bitand => "bitand",
+            Op::Bitor => "bitor",
+            Op::Bitxor => "bitxor",
             Op::Eql => "==",
             Op::Neq => "!=",
             Op::Gtr => ">",
@@ -229,6 +241,9 @@ impl Op {
                 Op::Mod => lhs % rhs,
                 Op::Pow => lhs.powf(rhs),
                 Op::Atan2 => lhs.atan2(rhs),
+                Op::Bitand => bitand(lhs, rhs),
+                Op::Bitor => bitor(lhs, rhs),
+                Op::Bitxor => bitxor(lhs, rhs),
                 _ => unreachable!("every comparison is handled below, every set operator above"),
             });
         }
@@ -284,6 +299,9 @@ impl Op {
             Op::Mod => return arithmetic(numeric::rem, lhs, rhs),
             Op::Pow => return native(lhs, rhs, f64::powf),
             Op::Atan2 => return native(lhs, rhs, f64::atan2),
+            Op::Bitand => return native(lhs, rhs, bitand),
+            Op::Bitor => return native(lhs, rhs, bitor),
+            Op::Bitxor => return native(lhs, rhs, bitxor),
             // Not `arrow::compute::kernels::cmp`: it orders floats by
             // `total_cmp`, so there NaN == NaN and -0 < +0. Go's `==`
             // and `<`, like Rust's, have a NaN compare false to
@@ -351,6 +369,38 @@ fn native(lhs: Operand, rhs: Operand, f: impl Fn(f64, f64) -> f64) -> Result<Com
         (Operand::Scalar(l), Operand::Lane(r)) => r.unary::<_, Float64Type>(|r| f(l, r)),
         (Operand::Scalar(l), Operand::Scalar(r)) => Float64Array::from_value(f(l, r), 1),
     }))
+}
+
+/// Upstream's `bitwiseBinop`: the operators work on the nonnegative
+/// integers a float holds exactly, so an operand that is negative, past
+/// 2^53 - 1, NaN or fractional answers NaN rather than being truncated
+/// or rounded to an integer.
+fn bitwise(lhs: f64, rhs: f64, op: impl Fn(u64, u64) -> u64) -> f64 {
+    const MAX_SAFE_INTEGER: f64 = ((1u64 << 53) - 1) as f64;
+    if lhs < 0.0
+        || rhs < 0.0
+        || lhs > MAX_SAFE_INTEGER
+        || rhs > MAX_SAFE_INTEGER
+        || lhs.is_nan()
+        || rhs.is_nan()
+        || lhs.trunc() != lhs
+        || rhs.trunc() != rhs
+    {
+        return f64::NAN;
+    }
+    op(lhs as u64, rhs as u64) as f64
+}
+
+fn bitand(lhs: f64, rhs: f64) -> f64 {
+    bitwise(lhs, rhs, |l, r| l & r)
+}
+
+fn bitor(lhs: f64, rhs: f64) -> f64 {
+    bitwise(lhs, rhs, |l, r| l | r)
+}
+
+fn bitxor(lhs: f64, rhs: f64) -> f64 {
+    bitwise(lhs, rhs, |l, r| l ^ r)
 }
 
 /// Where `f` holds, 64 positions to a word, which is the shape LLVM
@@ -3124,6 +3174,32 @@ mod tests {
         assert!(v(Op::Div, 0.0, 0.0).is_nan());
     }
 
+    /// Upstream's `bitwiseBinop`. Each case tells it from a plausible
+    /// wrong port: 6 and 3 answer differently for `&`, `|` and `^`;
+    /// 2^32 + 1 does not fit a `u32`; 2^53 - 1 is the last integer an
+    /// `f64` holds exactly; and a port through `i64`, or a cast that
+    /// truncates or saturates, answers a number where Go answers NaN.
+    #[test]
+    fn bitwise_is_upstreams_bitwise_binop() {
+        let v = |op: Op, l, r| op.value(l, r, false).expect("bitwise always keeps");
+        assert_eq!(v(Op::Bitand, 6.0, 3.0), 2.0);
+        assert_eq!(v(Op::Bitor, 6.0, 3.0), 7.0);
+        assert_eq!(v(Op::Bitxor, 6.0, 3.0), 5.0);
+
+        let wide = 4_294_967_297.0; // 2^32 + 1
+        assert_eq!(v(Op::Bitand, wide, 4_294_967_296.0), 4_294_967_296.0);
+        let max = 9_007_199_254_740_991.0; // 2^53 - 1
+        assert_eq!(v(Op::Bitxor, max, 1.0), max - 1.0);
+        assert_eq!(v(Op::Bitor, -0.0, 1.0), 1.0);
+
+        for op in [Op::Bitand, Op::Bitor, Op::Bitxor] {
+            for bad in [-1.0, 1.5, max + 1.0, f64::NAN, f64::INFINITY] {
+                assert!(v(op, bad, 1.0).is_nan(), "{bad} {} 1", op.as_str());
+                assert!(v(op, 1.0, bad).is_nan(), "1 {} {bad}", op.as_str());
+            }
+        }
+    }
+
     /// A comparison answers with the sample it was given or with
     /// nothing at all; `bool` turns that into a 1 or a 0 and always
     /// answers.
@@ -3155,6 +3231,7 @@ mod tests {
     fn what_drops_the_metric_name_is_changes_metric_schema_plus_bool() {
         assert!(Op::Add.drops_metric_name(false));
         assert!(Op::Atan2.drops_metric_name(false));
+        assert!(Op::Bitand.drops_metric_name(false));
         assert!(!Op::Gtr.drops_metric_name(false));
         assert!(Op::Gtr.drops_metric_name(true));
         // A set operator hands the sample back as it came, name and all.

@@ -905,6 +905,7 @@ fn register_binary_pairing<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             ("div", BinOp::Div, false),
             ("gtr", BinOp::Gtr, false),
             ("gtr_bool", BinOp::Gtr, true),
+            ("bitand", BinOp::Bitand, false),
         ] {
             suite = suite.bench(
                 format!("BinaryPairing/op={name}/shape={groups}x{steps}"),
@@ -936,6 +937,7 @@ fn register_elementwise_binary<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         ("mul", "*", 2.0),
         ("gtr", ">", 100.0),
         ("gtr_bool", "> bool", 100.0),
+        ("bitand", "bitand", 7.0),
     ] {
         suite = suite.bench(
             format!("ElementwiseBinary/op={name}/shape={rows}x{samples}"),

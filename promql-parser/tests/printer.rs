@@ -681,7 +681,7 @@ fn every_promqltest_query_round_trips() {
         "only {evals} evals found in {}",
         dir.display()
     );
-    // The rest use grammar this parser lacks: `bitand`, the trim operators,
+    // The rest use grammar this parser lacks: the trim operators,
     // `@ 100s`, `step()`. A drop here means the eval lines were misread.
     assert!(
         checked * 100 >= evals * 85,

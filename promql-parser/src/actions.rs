@@ -235,6 +235,9 @@ fn op_item_type_from_lex<'l, 'i: 'l>(lexer: &'l L<'l, 'i>, lx: Lx) -> Result<Ite
         w if w.eq_ignore_ascii_case("or") => ItemType::Lor,
         w if w.eq_ignore_ascii_case("unless") => ItemType::Lunless,
         w if w.eq_ignore_ascii_case("atan2") => ItemType::Atan2,
+        w if w.eq_ignore_ascii_case("bitand") => ItemType::Bitand,
+        w if w.eq_ignore_ascii_case("bitor") => ItemType::Bitor,
+        w if w.eq_ignore_ascii_case("bitxor") => ItemType::Bitxor,
         _ => return Err(()),
     };
     Ok(ty)
