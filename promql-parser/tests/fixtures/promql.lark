@@ -1,0 +1,124 @@
+// PromQL as a Lark grammar, for drawing queries in tests/properties.rs.
+//
+// It over-generates on purpose: an unknown function, a modifier where
+// upstream forbids one, a duration with its units out of order. The parser
+// rejects those, and the properties only need most draws to parse. It is
+// layered by binding power so the Earley parser Hegel replays drawn strings
+// through stays unambiguous: an ambiguous grammar parses in cubic time, and
+// Hegel gives up on a string past its parse budget.
+//
+// Not yet covered: duration expressions (`foo[5m+1s]`, `step()`), the
+// `fill` binop modifiers, and `anchored` / `smoothed`.
+
+?start: expr
+
+?expr: or_expr
+?or_expr: and_expr | or_expr OR matching and_expr
+?and_expr: cmp_expr | and_expr SET_OP matching cmp_expr
+?cmp_expr: add_expr | cmp_expr (CMP_OP | NEQ) BOOL? matching add_expr
+?add_expr: mul_expr | add_expr ADD_OP matching mul_expr
+?mul_expr: unary_expr | mul_expr MUL_OP matching unary_expr
+// Upstream binds unary minus looser than `^`: `-2 ^ 2` is `-(2 ^ 2)`.
+?unary_expr: pow_expr | ADD_OP unary_expr
+// `^` is right-associative, and its right side may carry a sign.
+?pow_expr: postfix | postfix "^" matching unary_expr
+
+?postfix: primary modifiers
+        | selector "[" range "]" modifiers
+        | sub_base "[" range ":" step "]" modifiers
+// Not a bare number: `Inf[5m:]` prints `+Inf[5m:]`, which reads back as a
+// unary plus on the subquery and so gains a `+` each round. Upstream
+// rejects a subquery of a scalar in checkAST, which this parser leaves to
+// the engine.
+?sub_base: selector | STRING | paren | call | aggregate
+         | sub_base "[" range ":" step "]" modifiers
+// Not `range?`: hegeltest 0.54.8 never draws an optional terminal whose
+// regex varies in length (`INT?` with INT /[0-9]{1,4}/ is always empty),
+// while an empty alternative works.
+step: range |
+
+?primary: selector | number | STRING | paren | call | aggregate
+paren: "(" expr ")"
+call: FUNC "(" [expr ("," expr)*] ")"
+aggregate: AGG_OP grouping? "(" expr ")" | AGG_OP "(" expr ")" grouping
+         | PARAM_AGG_OP grouping? "(" expr "," expr ")"
+         | PARAM_AGG_OP "(" expr "," expr ")" grouping
+
+grouping: GROUP_KW "(" [label ("," label)* ","?] ")"
+matching: [MATCH_KW "(" [label ("," label)*] ")" [GROUP_SIDE ["(" [label ("," label)*] ")"]]]
+
+// `{}` parses here but prints as nothing: upstream rejects it in checkAST,
+// which this parser leaves to the engine, so a nameless selector gets a matcher.
+selector: metric_name braces? | "{" matcher ("," matcher)* ","? "}"
+braces: "{" [matcher ("," matcher)* ","?] "}"
+matcher: label (MATCH_OP | NEQ) STRING | STRING
+metric_name: NAME | COLON_NAME
+label: NAME | STRING
+
+modifiers: offset? at? | at offset
+// ADD_OP, not "-": a literal "-" would collide with it, and Hegel avoids
+// drawing strings whose terminals collide. The parser rejects `offset +5m`.
+offset: OFFSET ADD_OP? range
+// Not a duration: upstream reads `@ 5m` as `@ 300`, and this parser's
+// `number: DURATION` action is still a placeholder that rejects it.
+at: "@" (INT | FLOAT | HEX | INF | NAN | AT_FN "(" ")")
+range: DURATION | INT
+
+OR: "or"i
+SET_OP: "and"i | "unless"i
+BOOL: "bool"i
+CMP_OP: "==" | "<=" | "<" | ">=" | ">"
+// Its own terminal: comparison and matcher both use it.
+NEQ: "!="
+ADD_OP: "+" | "-"
+MUL_OP: "*" | "/" | "%" | "atan2"i
+MATCH_OP: "=" | "=~" | "!~"
+GROUP_KW: "by"i | "without"i
+MATCH_KW: "on"i | "ignoring"i
+GROUP_SIDE: "group_left"i | "group_right"i
+OFFSET: "offset"i
+AT_FN: "start"i | "end"i
+AGG_OP: "sum"i | "avg"i | "count"i | "min"i | "max"i | "group"i | "stddev"i
+      | "stdvar"i
+PARAM_AGG_OP: "topk"i | "bottomk"i | "quantile"i | "count_values"i
+            | "limitk"i | "limit_ratio"i
+// A few names in several arities: the parser leaves arity to the engine.
+FUNC: "rate" | "abs" | "vector" | "time" | "label_replace" | "clamp"
+    | "histogram_quantile" | "sort_by_label" | "round" | "foo"
+
+// Names: legacy, with dots and letters past ASCII, and (metric names only)
+// with a colon. The two terminals are disjoint so a name has one derivation.
+NAME: /[a-zA-Zé_][a-zA-Z0-9é_.]{0,6}/
+// Not starting with a colon: upstream reads `:foo` and `::` as metric
+// names, `lexer.l` rejects them.
+COLON_NAME: /[a-zA-Z_][a-zA-Z0-9_:]{0,3}:[a-zA-Z0-9_:]{0,3}/
+// Short text, in each of the three quotings, with the escapes Go's
+// strconv.Unquote reads in each. Short so the size cap goes on structure.
+// `\x` stays ASCII, so a string unquotes to valid UTF-8, and `\u` reaches
+// only Latin-1 (but the soft hyphen, a format character) and CJK, which
+// every Unicode version assigns: the printer
+// tells printable from not by Rust's tables, not Go's `strconv.IsPrint`, so
+// an unassigned or format character prints raw here and escaped in Go.
+STRING: /"([^"\\\n]|\\[abfnrtv\\"]|\\x[0-7][0-9a-f]|\\u00[0-9c-f][0-9a-f]|\\u4e[0-9a-f]{2}){0,6}"/
+      | /'([^'\\\n]|\\[abfnrtv\\']){0,6}'/
+      | /`[^`]{0,6}`/
+// Disjoint number terminals: Hegel avoids drawing a string Lark's basic
+// lexer would split into other terminals, so overlapping ones (`5` as both
+// an integer and a float) all but stop ranges and offsets being drawn.
+number: INT | FLOAT | HEX | INF | NAN | DURATION
+INT: /[0-9]{1,4}/
+FLOAT: /[0-9]{1,4}\.[0-9]{0,3}([eE][+-]?[0-9]{1,3})?/ | /[0-9]{1,4}[eE][+-]?[0-9]{1,3}/ | /\.[0-9]{1,3}/
+HEX: /0x[0-9a-fA-F]{1,4}/
+INF: "Inf"i
+NAN: "NaN"i
+// Units in order and once each, as upstream requires.
+DURATION: /[0-9]{1,3}(ms|[smhdwy])/ | /[0-9]{1,2}h[0-9]{1,2}m/
+        | /[0-9]{1,2}m[0-9]{1,2}s/ | /[0-9]{1,2}s[0-9]{1,3}ms/
+
+WS: /[ \t\n]{1,2}/
+// No `\r` in a comment: upstream ends a comment there (`isEndOfLine`),
+// `lexer.l` only at `\n`, so `0/#\r0\n0` is `0 / 0` here and an error
+// upstream. The differential property finds it at once while that stands.
+COMMENT: /#[^\r\n]{0,4}\n/
+%ignore WS
+%ignore COMMENT
