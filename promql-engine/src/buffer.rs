@@ -129,6 +129,7 @@ impl SampleCursor {
         while l < ts.len() && ts[l] <= start {
             if !budget.take() {
                 self.l = l;
+                self.h = h.max(l);
                 return false;
             }
             if l < h {
@@ -2115,5 +2116,20 @@ mod tests {
             out.finish_row();
             assert_eq!(rows(&out.take_all())[0].len(), 1000);
         }
+    }
+
+    #[test]
+    fn sample_cursor_keeps_h_ge_l_when_budget_runs_out_in_a_gap() {
+        let ts = [10, 20, 30, 100];
+        let mut cursor = SampleCursor {
+            base: 0,
+            l: 0,
+            h: 0,
+        };
+        let mut budget = WorkBudget::new(2);
+
+        assert!(!cursor.advance_left(&ts, 50, &mut budget, |_| {}));
+        assert_eq!(cursor.len(), 0);
+        assert!(ts[cursor.range()].is_empty());
     }
 }
