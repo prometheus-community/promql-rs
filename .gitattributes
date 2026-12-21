@@ -28,3 +28,7 @@ promql-conformance/testdata/prometheus/*.test linguist-vendored=true
 # deliberate human edits that blessing preserves.
 promql-conformance/testdata/prometheus/SUPPORTED.toml   linguist-generated=true
 promql-conformance/testdata/prometheus/UNSUPPORTED.md   linguist-generated=true
+
+# The same pair for the cases written for promql-rs.
+promql-conformance/testdata/promql-rs/SUPPORTED.toml    linguist-generated=true
+promql-conformance/testdata/promql-rs/UNSUPPORTED.md    linguist-generated=true

@@ -32,6 +32,11 @@ use regex::Regex;
 /// what directory it was invoked from.
 pub const CORPUS_SUBDIR: &str = "testdata/prometheus";
 
+/// Where the promql-rs corpus lives, relative to this crate's root.
+/// Resolved against `CARGO_MANIFEST_DIR` so the suite does not care
+/// what directory it was invoked from.
+pub const PROMQL_RS_SUBDIR: &str = "testdata/promql-rs";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("read {path}: {source}")]
@@ -276,12 +281,11 @@ pub fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(CORPUS_SUBDIR)
 }
 
-/// Every vendored `.test` file, parsed, in filename order.
-pub fn load_corpus() -> Result<Vec<Script>, Error> {
-    let dir = corpus_dir();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+/// Every `.test` file in `dir`, parsed, in filename order.
+pub fn load_corpus(dir: &Path) -> Result<Vec<Script>, Error> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|source| Error::Read {
-            path: dir.clone(),
+            path: dir.to_path_buf(),
             source,
         })?
         .filter_map(|e| e.ok().map(|e| e.path()))
