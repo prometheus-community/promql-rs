@@ -84,41 +84,16 @@ pub(crate) struct PushCursor {
 /// Holds `l`/`h` as locals relative to the current slice (not `&mut usize`
 /// into `WindowBuffer`) so LLVM keeps them in registers across `budget.take()`,
 /// and guarantees `h >= l` both between edges and when committed back.
-pub(crate) struct WorkCursor {
+pub(crate) struct SampleCursor {
     base: usize,
     l: usize,
     h: usize,
-    next: i128,
 }
 
-impl WorkCursor {
+impl SampleCursor {
     #[inline]
     pub(crate) fn commit(self, it: &mut WindowBuffer) {
-        (it.lo, it.hi, it.next_step) = (
-            self.base + self.l,
-            self.base + self.h.max(self.l),
-            self.next,
-        );
-    }
-
-    #[inline]
-    pub(crate) fn is_done(&self, steps: i128) -> bool {
-        self.next >= steps
-    }
-
-    #[inline]
-    pub(crate) fn step(&self) -> i128 {
-        self.next
-    }
-
-    #[inline]
-    pub(crate) fn advance_step(&mut self) {
-        self.next += 1;
-    }
-
-    #[inline]
-    pub(crate) fn finish(&mut self, steps: i128) {
-        self.next = steps;
+        (it.lo, it.hi) = (self.base + self.l, self.base + self.h.max(self.l));
     }
 
     #[inline]
@@ -201,6 +176,45 @@ impl WorkCursor {
     }
 }
 
+/// Cursor over the remaining evaluation steps of an [`EvalContext`] grid.
+///
+/// Keeps the overflow-safe `i128` step index and its cached `i64` timestamp
+/// advancing in lockstep so callers never maintain a separate `step` variable.
+pub(crate) struct GridCursor {
+    next: i128,
+    steps: i128,
+    ts: i64,
+    step_ms: i64,
+}
+
+impl GridCursor {
+    #[inline]
+    pub(crate) fn is_done(&self) -> bool {
+        self.next >= self.steps
+    }
+
+    #[inline]
+    pub(crate) fn ts(&self) -> i64 {
+        self.ts
+    }
+
+    #[inline]
+    pub(crate) fn advance(&mut self) {
+        self.next += 1;
+        self.ts = self.ts.wrapping_add(self.step_ms);
+    }
+
+    #[inline]
+    pub(crate) fn finish(&mut self) {
+        self.next = self.steps;
+    }
+
+    #[inline]
+    pub(crate) fn commit(self, it: &mut WindowBuffer) {
+        it.next_step = self.next;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub(crate) enum Kernel {
     Selector(Pick),
@@ -238,8 +252,24 @@ impl EvalContext {
         self.steps
     }
 
+    #[inline]
     pub(crate) fn step_at(&self, i: i128) -> i64 {
         (i128::from(self.params.start_ms) + i * i128::from(self.params.step_ms)) as i64
+    }
+
+    #[inline]
+    pub(crate) fn grid_cursor(&self, next: i128) -> GridCursor {
+        let ts = if next < self.steps {
+            self.step_at(next)
+        } else {
+            0
+        };
+        GridCursor {
+            next,
+            steps: self.steps,
+            ts,
+            step_ms: self.params.step_ms,
+        }
     }
 
     #[cfg(test)]
@@ -418,12 +448,11 @@ impl BufferedSeriesIterator {
 
 impl WindowBuffer {
     #[inline]
-    pub(crate) fn work_cursor(&self) -> WorkCursor {
-        WorkCursor {
+    pub(crate) fn sample_cursor(&self) -> SampleCursor {
+        SampleCursor {
             base: self.base,
             l: self.lo - self.base,
             h: self.hi - self.base,
-            next: self.next_step,
         }
     }
 

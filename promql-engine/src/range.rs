@@ -600,26 +600,25 @@ pub(crate) fn advance_range(
 
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
-    let steps = context.steps();
-    let mut cursor = it.work_cursor();
-    if p.window_ms <= 0 || cursor.is_done(steps) {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
     // A window ending after this may still gain a sample.
     let Some(ready) = it.last_t else {
         return;
     };
+    let mut samples = it.sample_cursor();
     let base = it.base;
     let Some(sweep) = it.sweep.as_mut() else {
         unreachable!("checked sweep.is_none() above");
     };
 
-    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
-    while !cursor.is_done(steps) {
-        let b = p.window_bounds(step);
+    while !grid.is_done() {
+        let b = p.window_bounds(grid.ts());
         if !b.is_ready(ready)
-            || !cursor.advance_left(ts, b.start, budget, |ord| sweep.leave(ord))
-            || !cursor.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
+            || !samples.advance_left(ts, b.start, budget, |ord| sweep.leave(ord))
+            || !samples.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
                 sweep.enter(ord, lo_ord, base, vs, budget)
             })
         {
@@ -628,18 +627,18 @@ pub(crate) fn advance_range(
         if !budget.take() {
             break;
         }
-        let range = cursor.range();
+        let range = samples.range();
         if let Some(v) = sweep.value(
             &b.window(&ts[range.clone()], &vs[range], p.window_ms),
-            cursor.first_ord(),
+            samples.first_ord(),
         ) {
-            emit(step, v);
+            emit(grid.ts(), v);
         }
         budget.account_kernel(sweep.value_work());
-        cursor.advance_step();
-        step = step.wrapping_add(p.step_ms);
+        grid.advance();
     }
-    cursor.commit(it);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 pub(crate) fn advance_quantile_over_time(
@@ -679,9 +678,8 @@ fn advance_refold(
 ) {
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
-    let steps = context.steps();
-    let mut cursor = it.work_cursor();
-    if p.window_ms <= 0 || cursor.is_done(steps) {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
     // A window ending after this may still gain a sample.
@@ -706,37 +704,37 @@ fn advance_refold(
             budget.account_kernel(work(h - l));
             value
         });
-        while !cursor.is_done(steps) && budget.take() {
+        while !grid.is_done() && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(cursor.step()), v);
+                emit(grid.ts(), v);
             }
-            cursor.advance_step();
+            grid.advance();
         }
-        cursor.commit(it);
+        grid.commit(it);
         return;
     }
 
-    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
-    while !cursor.is_done(steps) {
-        let b = p.window_bounds(step);
-        if !b.is_ready(ready) || !cursor.advance_to(ts, b.start, b.end, budget) {
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let b = p.window_bounds(grid.ts());
+        if !b.is_ready(ready) || !samples.advance_to(ts, b.start, b.end, budget) {
             break;
         }
         if !budget.take() {
             break;
         }
-        let range = cursor.range();
+        let range = samples.range();
         if let Some(v) = eval(
             &b.window(&ts[range.clone()], &vs[range], p.window_ms),
             &mut it.scratch,
         ) {
-            emit(step, v);
+            emit(grid.ts(), v);
         }
-        budget.account_kernel(work(cursor.len()));
-        cursor.advance_step();
-        step = step.wrapping_add(p.step_ms);
+        budget.account_kernel(work(samples.len()));
+        grid.advance();
     }
-    cursor.commit(it);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 /// `predict_linear` walks the same sample window as an ordinary range
@@ -753,9 +751,8 @@ pub(crate) fn advance_predict_linear(
     mut emit: impl FnMut(i64, f64),
 ) {
     let p = context.params();
-    let steps = context.steps();
-    let mut cursor = it.work_cursor();
-    if p.window_ms <= 0 || cursor.is_done(steps) {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
     let Some(ready) = it.last_t else {
@@ -769,29 +766,28 @@ pub(crate) fn advance_predict_linear(
         let l = ts.partition_point(|t| *t <= b.start);
         let h = ts.partition_point(|t| *t <= b.end);
         let w = b.window(&ts[l..h], &vs[l..h], p.window_ms);
-        while !cursor.is_done(steps) {
+        while !grid.is_done() {
             if budget.exhausted() {
-                cursor.commit(it);
+                grid.commit(it);
                 return;
             }
-            let step = context.step_at(cursor.step());
             if !budget.take() {
-                cursor.commit(it);
+                grid.commit(it);
                 return;
             }
-            if let Some(value) = predict_linear(&w, seconds, step) {
-                emit(step, value);
+            if let Some(value) = predict_linear(&w, seconds, grid.ts()) {
+                emit(grid.ts(), value);
             }
             budget.account_kernel(h - l);
-            cursor.advance_step();
+            grid.advance();
         }
-        cursor.commit(it);
+        grid.commit(it);
         return;
     }
-    let mut step = (i128::from(p.start_ms) + cursor.step() * i128::from(p.step_ms)) as i64;
-    while !cursor.is_done(steps) {
-        let b = p.window_bounds(step);
-        if !b.is_ready(ready) || !cursor.advance_to(ts, b.start, b.end, budget) {
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let b = p.window_bounds(grid.ts());
+        if !b.is_ready(ready) || !samples.advance_to(ts, b.start, b.end, budget) {
             break;
         }
         if !budget.take() {
@@ -799,19 +795,19 @@ pub(crate) fn advance_predict_linear(
         }
         // Intercept is the evaluation step, not `range_end`: with an
         // offset those differ, and upstream still passes `enh.Ts`.
-        let range = cursor.range();
+        let range = samples.range();
         if let Some(value) = predict_linear(
             &b.window(&ts[range.clone()], &vs[range], p.window_ms),
             seconds,
-            step,
+            grid.ts(),
         ) {
-            emit(step, value);
+            emit(grid.ts(), value);
         }
-        budget.account_kernel(cursor.len());
-        cursor.advance_step();
-        step = step.wrapping_add(p.step_ms);
+        budget.account_kernel(samples.len());
+        grid.advance();
     }
-    cursor.commit(it);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 #[cfg(test)]

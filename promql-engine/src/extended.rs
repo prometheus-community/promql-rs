@@ -296,9 +296,8 @@ pub(crate) fn advance_extended(
 ) {
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
-    let steps = context.steps();
-    let mut cursor = it.work_cursor();
-    if p.window_ms <= 0 || cursor.is_done(steps) {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
     let Some(ready) = it.last_t else {
@@ -319,8 +318,8 @@ pub(crate) fn advance_extended(
         if let RangeOp::Extend(_) = op {
             evaluate(op, &w, at, &mut emit);
             budget.account_kernel(h - l);
-            cursor.finish(steps);
-            cursor.commit(it);
+            grid.finish();
+            grid.commit(it);
             return;
         }
         let value = *it.pinned_value.get_or_insert_with(|| {
@@ -329,37 +328,37 @@ pub(crate) fn advance_extended(
             budget.account_kernel(h - l);
             value
         });
-        while !cursor.is_done(steps) && budget.take() {
+        while !grid.is_done() && budget.take() {
             if let Some(v) = value {
-                emit(context.step_at(cursor.step()), v);
+                emit(grid.ts(), v);
             }
-            cursor.advance_step();
+            grid.advance();
         }
-        cursor.commit(it);
+        grid.commit(it);
         return;
     }
 
-    let mut step = context.step_at(cursor.step());
-    while !cursor.is_done(steps) {
-        let sb = p.read_bounds(step);
-        if !sb.is_ready(ready) || !cursor.advance_to(ts, sb.read_start, sb.read_end, budget) {
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let sb = p.read_bounds(grid.ts());
+        if !sb.is_ready(ready) || !samples.advance_to(ts, sb.read_start, sb.read_end, budget) {
             break;
         }
         if !budget.take() {
             break;
         }
-        let range = cursor.range();
+        let range = samples.range();
         evaluate(
             op,
             &sb.window(&ts[range.clone()], &vs[range], p.window_ms),
-            step,
+            grid.ts(),
             &mut emit,
         );
-        budget.account_kernel(cursor.len());
-        cursor.advance_step();
-        step = step.wrapping_add(p.step_ms);
+        budget.account_kernel(samples.len());
+        grid.advance();
     }
-    cursor.commit(it);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 #[cfg(test)]
