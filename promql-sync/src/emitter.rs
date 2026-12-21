@@ -346,6 +346,26 @@ mod tests {
         assert!(!result.text.contains("'EOF'"));
     }
 
+    /// `grammar.y` says DO NOT EDIT: pin that it is byte for byte what
+    /// `promql-sync generate-grammar` writes, so a hand edit, or a sidecar
+    /// or upstream change that was not regenerated, fails CI.
+    #[test]
+    fn committed_grammar_matches_the_generator() {
+        let base = locate_crate_dir();
+        let sc = Sidecar::load(
+            &base.join("grammar-actions.toml"),
+            &base.join("grammar-tokens.toml"),
+        )
+        .expect("load sidecars");
+        let result = emit_from_paths(&base.join("upstream/generated_parser.y"), &sc).expect("emit");
+        let committed =
+            std::fs::read_to_string(base.join("src/grammar.y")).expect("read grammar.y");
+        assert!(
+            committed == result.text,
+            "promql-parser/src/grammar.y is stale: run `promql-sync generate-grammar`"
+        );
+    }
+
     fn locate_crate_dir() -> std::path::PathBuf {
         // Works whether cargo runs the test from the workspace root or
         // from the promql-sync crate directory.
