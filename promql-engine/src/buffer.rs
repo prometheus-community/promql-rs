@@ -849,7 +849,7 @@ mod tests {
 
     const S: i64 = 1000;
 
-    const FUNCS: [Func; 18] = [
+    const FUNCS: [Func; 19] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -865,6 +865,7 @@ mod tests {
         Func::PresentOverTime,
         Func::StddevOverTime,
         Func::StdvarOverTime,
+        Func::MadOverTime,
         Func::Changes,
         Func::Resets,
         Func::Deriv,
@@ -1009,6 +1010,7 @@ mod tests {
                                 range_end: end,
                                 range_ms: p.window_ms,
                             },
+                            &mut Vec::new(),
                         )
                     }
                     Kernel::Range(RangeOp::PredictLinear(seconds)) => {
