@@ -237,12 +237,13 @@ fn compact_single_series_storage_preserves_bits_and_appends_to_an_open_row() {
     let mut output = SamplesBuilder::default();
     output.push(0, 9.);
     samples.append_to(&mut output);
-    samples.push(points[0].0, points[0].1);
+    let mut spare = SpareSamples::default();
+    samples.push(points[0].0, points[0].1, &mut spare);
     assert_eq!(samples.heap_size(), 0);
     samples.append_to(&mut output);
     output.finish_row();
     for &(t, v) in &points[1..] {
-        samples.push(t, v);
+        samples.push(t, v, &mut spare);
     }
     assert!(matches!(samples, SingleSeriesSamples::Heap { .. }));
     assert_eq!(samples.len(), points.len());
@@ -359,4 +360,110 @@ fn output_sample_count_rejects_list_offset_overflow_before_copying() {
             "{error:?}"
         );
     }
+}
+
+type Heap = (*const i64, usize, *const f64, usize);
+
+fn heap(fold: &SeriesFold) -> Option<Heap> {
+    match &fold.out {
+        SingleSeriesSamples::Heap { timestamps, values } => Some(whole(timestamps, values)),
+        SingleSeriesSamples::Inline(_) => None,
+    }
+}
+
+fn whole(timestamps: &Vec<i64>, values: &Vec<f64>) -> Heap {
+    (
+        timestamps.as_ptr(),
+        timestamps.capacity(),
+        values.as_ptr(),
+        values.capacity(),
+    )
+}
+
+fn output(fold: &SeriesFold) -> (Vec<i64>, Vec<f64>) {
+    let mut output = SamplesBuilder::default();
+    fold.out.append_to(&mut output);
+    output.finish_row();
+    let array = output.take_all();
+    let (ts, vs) = crate::series::sample_slices(array.values().as_struct());
+    (ts.to_vec(), vs.to_vec())
+}
+
+/// A fold fills the vectors the series before it left, where they are, and
+/// leaves them emptied for the next. Only the longest series so far grows
+/// them; a series that needs none hands them on as it got them.
+#[test]
+fn a_fold_fills_the_sample_vectors_the_last_series_left() {
+    const STEPS: i64 = 100;
+    let context = EvalContext::new(
+        Kernel::Selector(crate::selector::Pick::Value),
+        Params {
+            start_ms: 0,
+            end_ms: 50 * (STEPS - 1),
+            ..grid()
+        },
+    );
+    let ts: Vec<_> = (0..STEPS).map(|step| 50 * step).collect();
+    let vs: Vec<_> = (0..STEPS).map(|step| step as f64).collect();
+
+    // A stream's first series has nothing to fill and grows its own.
+    let mut first = SeriesFold::new(&context);
+    let empty = first.heap_size();
+    first.push(&context, &ts, &vs);
+    first.finish_output(&context);
+    assert_eq!(output(&first), (ts.clone(), vs.clone()));
+    let grown = heap(&first).expect("a second sample");
+    assert!(grown.1 >= STEPS as usize && grown.3 >= STEPS as usize);
+    let spare = first.into_spare();
+    assert!(spare.0.is_empty() && spare.1.is_empty());
+    assert_eq!(whole(&spare.0, &spare.1), grown);
+    let charged = spare_samples_heap_size(&spare);
+    assert_eq!(charged, (grown.1 + grown.3) * 8);
+
+    // One as long fills them without moving them, and holds none of the
+    // first one's samples. It charges them before it has a sample.
+    let mut second = SeriesFold::with_spare(&context, spare);
+    assert_eq!(second.heap_size(), empty + charged);
+    for step in 0..STEPS {
+        second.push(&context, &[50 * step], &[(STEPS + step) as f64]);
+        if let Some(now) = heap(&second) {
+            assert_eq!(now, grown, "moved at step {step}");
+        }
+    }
+    second.finish_output(&context);
+    assert_eq!(heap(&second), Some(grown));
+    let later: Vec<_> = (0..STEPS).map(|step| (STEPS + step) as f64).collect();
+    assert_eq!(output(&second), (ts.clone(), later));
+
+    // One sample stays inline: the vectors pass through untouched.
+    let mut single = SeriesFold::with_spare(&context, second.into_spare());
+    single.push(&context, &[50 * (STEPS - 1)], &[7.]);
+    single.finish_output(&context);
+    assert_eq!(output(&single), (vec![50 * (STEPS - 1)], vec![7.]));
+    assert_eq!(heap(&single), None);
+    single.release_input();
+    assert_eq!(single.heap_size(), charged);
+    let spare = single.into_spare();
+    assert!(spare.0.is_empty() && spare.1.is_empty());
+    assert_eq!(whole(&spare.0, &spare.1), grown);
+
+    // A short series after a long one allocates nothing and shrinks nothing.
+    let mut short = SeriesFold::with_spare(&context, spare);
+    short.push(&context, &[0, 50], &[1., 2.]);
+    short.finish_output(&context);
+    assert_eq!(output(&short), (vec![0, 50, 100], vec![1., 2., 2.]));
+    assert_eq!(heap(&short), Some(grown));
+    assert_eq!(short.out.heap_size(), charged);
+}
+
+/// A series left no vectors takes two slots at its second sample, as it did
+/// before any were left, so a stream's first series is charged what it was.
+#[test]
+fn a_series_left_no_vectors_takes_two_slots_at_its_second_sample() {
+    let mut spare = SpareSamples::default();
+    let mut samples = SingleSeriesSamples::Inline(None);
+    samples.push(0, 1., &mut spare);
+    assert_eq!(samples.heap_size(), 0);
+    samples.push(50, 2., &mut spare);
+    assert_eq!(samples.heap_size(), 2 * 16);
 }

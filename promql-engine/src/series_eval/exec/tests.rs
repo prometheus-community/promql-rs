@@ -267,6 +267,7 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
         input_bytes: 0,
         block: None,
         current: None,
+        spare: Spare::default(),
         output: None,
         output_ready: false,
         reservation: MemoryConsumer::new("test").register(&ctx.runtime_env().memory_pool),
@@ -632,6 +633,82 @@ async fn one_owned_id_and_label_capture_survive_only_the_current_series() {
                 "first-long-label-value"
             );
         }
+    }
+}
+
+/// The sample vectors of a finished series wait for the next one: charged
+/// while they wait, filled where they are, and dropped with the batch their
+/// rows are in, or by `release`.
+#[tokio::test]
+async fn a_finished_series_leaves_its_sample_vectors_to_the_next() {
+    let whole = |stream: &SeriesStream| {
+        let (timestamps, values) = &stream.spare.samples;
+        assert!(timestamps.is_empty() && values.is_empty());
+        (
+            timestamps.as_ptr(),
+            timestamps.capacity(),
+            values.as_ptr(),
+            values.capacity(),
+        )
+    };
+    for binary in [false, true] {
+        // The third has one sample at one step, which stays inline.
+        let rows: [Row<'_>; 4] = [
+            (BLOCK, 1, "a", &[(590, 1.)]),
+            (BLOCK, 2, "b", &[(590, 2.)]),
+            (BLOCK, 3, "c", &[(790, 3.)]),
+            (BLOCK, 4, "d", &[(590, 4.)]),
+        ];
+        let source = Raw(vec![batch(&rows, binary)]);
+        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 8);
+        let run = |stream: &mut SeriesStream, row: usize| {
+            let input = batch(&rows[row..=row], binary);
+            stream.input_bytes = input.get_array_memory_size();
+            stream.update(&input, 0).unwrap();
+            // The series under way holds them, not the stream.
+            assert_eq!(stream.spare.samples.0.capacity(), 0);
+            assert_charged(stream);
+            assert!(stream.finish_series().unwrap());
+            assert!(stream.current.is_none());
+            assert_charged(stream);
+        };
+
+        run(&mut stream, 0);
+        let left = whole(&stream);
+        assert!(left.1 >= 5 && left.3 >= 5);
+        for row in [1, 2] {
+            run(&mut stream, row);
+            assert_eq!(whole(&stream), left, "row {row}");
+        }
+
+        // Charged while they wait: without them the stream owes that less.
+        let charged = stream.reservation.size();
+        let vectors = std::mem::take(&mut stream.spare.samples);
+        stream.charge(0).unwrap();
+        assert_eq!(charged - stream.reservation.size(), (left.1 + left.3) * 8);
+        stream.spare.samples = vectors;
+        stream.charge(0).unwrap();
+
+        // The batch their rows are in takes them along.
+        let steps = |v: f64| (600..=800).step_by(50).map(|t| (t, v.to_bits())).collect();
+        assert_eq!(
+            answers(&[stream.emit().unwrap()]),
+            [
+                ("a".to_owned(), steps(1.)),
+                ("b".to_owned(), steps(2.)),
+                ("c".to_owned(), vec![(800, 3f64.to_bits())]),
+            ]
+        );
+        assert_eq!(stream.spare.samples.0.capacity(), 0);
+        assert_charged(&stream);
+
+        run(&mut stream, 3);
+        assert_ne!(stream.spare.samples.0.capacity(), 0);
+        stream.release();
+        assert_eq!(stream.spare.samples.0.capacity(), 0);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }
 

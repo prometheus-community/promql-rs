@@ -297,6 +297,7 @@ impl ExecutionPlan for SeriesEvalExec {
             input_bytes: 0,
             block: None,
             current: None,
+            spare: Spare::default(),
             output: None,
             output_ready: false,
             reservation: MemoryConsumer::new(format!("SeriesEvalExec[{partition}]"))
@@ -493,7 +494,27 @@ struct CurrentSeries {
     label_bytes: usize,
     sealed: bool,
 }
+
+/// What a finished series leaves on the stream for the next one: its
+/// sample vectors, emptied. They are not freed between two series of a
+/// batch, so their capacity stays charged until the next series takes them,
+/// or until `emit` or `release` drops them.
+#[derive(Default)]
+struct Spare {
+    samples: state::SpareSamples,
+}
+impl Spare {
+    fn size(&self) -> usize {
+        state::spare_samples_heap_size(&self.samples)
+    }
+}
+
 impl CurrentSeries {
+    fn into_spare(self) -> Spare {
+        Spare {
+            samples: self.fold.into_spare(),
+        }
+    }
     fn size(&self) -> Result<usize> {
         self.id
             .heap_size()
@@ -598,6 +619,7 @@ struct SeriesStream {
     input_bytes: usize,
     block: Option<CurrentBlock>,
     current: Option<CurrentSeries>,
+    spare: Spare,
     output: Option<Output>,
     output_ready: bool,
     reservation: MemoryReservation,
@@ -609,9 +631,11 @@ impl SeriesStream {
     fn size(&self) -> Result<usize> {
         let current = self.current.as_ref().map_or(Ok(0), CurrentSeries::size)?;
         let output = self.output.as_ref().map_or(Ok(0), Output::size)?;
+        let spare = self.spare.size();
         std::mem::size_of::<Self>()
             .checked_add(self.input_bytes)
             .and_then(|bytes| bytes.checked_add(current))
+            .and_then(|bytes| bytes.checked_add(spare))
             .and_then(|bytes| bytes.checked_add(output))
             .ok_or_else(charge_overflow)
     }
@@ -631,6 +655,7 @@ impl SeriesStream {
         self.push_cursor = PushCursor::default();
         self.input_bytes = 0;
         self.current = None;
+        self.spare = Spare::default();
         self.block = None;
         self.output = None;
         self.output_ready = false;
@@ -705,7 +730,7 @@ impl SeriesStream {
         }
         // Both owned labels/results and their copied destination must fit.
         self.charge(0)?;
-        self.current = None;
+        self.spare = self.current.take().expect("sealed series").into_spare();
         let output = self.output.as_ref().expect("finished output row");
         self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
         self.charge(0)?;
@@ -773,6 +798,7 @@ impl SeriesStream {
                 }
             }
             if self.current.is_none() {
+                let spare = std::mem::take(&mut self.spare);
                 let labels = self.needs_labels().then(|| {
                     state::copy_label_values(
                         batch
@@ -787,7 +813,10 @@ impl SeriesStream {
                     .map_or(Ok(0), state::label_values_heap_size)?;
                 self.current = Some(CurrentSeries {
                     id: SeriesId::copy(ids, row),
-                    fold: state::SeriesFold::new(&self.block.as_ref().expect("open block").context),
+                    fold: state::SeriesFold::with_spare(
+                        &self.block.as_ref().expect("open block").context,
+                        spare.samples,
+                    ),
                     labels,
                     label_bytes,
                     sealed: false,
@@ -819,6 +848,10 @@ impl SeriesStream {
     }
 
     fn emit(&mut self) -> Result<RecordBatch> {
+        // What the last row left for the next goes with its batch, before
+        // the arrays below are charged. A series still under way keeps what
+        // it took.
+        self.spare = Spare::default();
         let output = self.output.as_mut().expect("completed output");
         let n = output.rows();
         debug_assert_ne!(n, 0);
