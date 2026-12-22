@@ -187,10 +187,19 @@ they agree on duplicates, not interleaved nonduplicate timestamps.
 ## Memory and output ownership
 
 Numerical iteration emits `(timestamp, value)` pairs; the executor owns Arrow
-row boundaries. The current fold's empty/singleton results stay inline and
-larger results use compact timestamp/value vectors without list offsets.
+row boundaries. A fold handed no vectors keeps empty/singleton results inline,
+and larger results use compact timestamp/value vectors without list offsets.
 Ordinary output builders bulk-append them and finish one row per identity per
 block. There is no per-fold Arrow result array.
+
+Within an output batch a finished identity hands its result vectors and owned
+label strings, emptied, to the identity that follows it, which fills them in
+place: only a result or label value longer than any before it in the batch
+allocates. The stream holds nothing between identities. Before a batch's
+arrays are charged, the identity under way drops handed vectors it has not
+written to, a sealed result keeps at most twice its samples and a label string
+at most twice its value, so one long identity does not leave its capacity with
+the batches after it.
 
 Only one identity's numerical history is retained per source partition,
 independent of selection cardinality. History and sweep capacity are
