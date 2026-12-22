@@ -297,7 +297,6 @@ impl ExecutionPlan for SeriesEvalExec {
             input_bytes: 0,
             block: None,
             current: None,
-            spare: Spare::default(),
             output: None,
             output_ready: false,
             reservation: MemoryConsumer::new(format!("SeriesEvalExec[{partition}]"))
@@ -495,21 +494,13 @@ struct CurrentSeries {
     sealed: bool,
 }
 
-/// What a finished series leaves on the stream for the next one: its label
-/// strings and its sample vectors, emptied. Nothing is freed between two
-/// series of a batch, so their capacity stays charged until the next series
-/// takes them, or until `emit` or `release` drops them.
+/// What a finished series hands the next one of its batch: its label
+/// strings and its sample vectors, emptied. The stream never holds them:
+/// the next series is opened with them at once, or they are dropped.
 #[derive(Default)]
 struct Spare {
     labels: Vec<String>,
     samples: state::SpareSamples,
-}
-impl Spare {
-    fn size(&self) -> Result<usize> {
-        state::label_values_heap_size(&self.labels)?
-            .checked_add(state::spare_samples_heap_size(&self.samples))
-            .ok_or_else(charge_overflow)
-    }
 }
 
 impl CurrentSeries {
@@ -518,6 +509,16 @@ impl CurrentSeries {
             labels: self.labels.unwrap_or_default(),
             samples: self.fold.into_spare(),
         }
+    }
+    // A batch is charged with the series still under way beside it, so the
+    // series first gives back what it was handed and will not fill.
+    fn trim(&mut self) -> Result<()> {
+        self.fold.out.trim(self.sealed);
+        if let Some(labels) = &mut self.labels {
+            state::trim_label_values(labels);
+            self.label_bytes = state::label_values_heap_size(labels)?;
+        }
+        Ok(())
     }
     fn size(&self) -> Result<usize> {
         self.id
@@ -623,7 +624,6 @@ struct SeriesStream {
     input_bytes: usize,
     block: Option<CurrentBlock>,
     current: Option<CurrentSeries>,
-    spare: Spare,
     output: Option<Output>,
     output_ready: bool,
     reservation: MemoryReservation,
@@ -635,11 +635,9 @@ impl SeriesStream {
     fn size(&self) -> Result<usize> {
         let current = self.current.as_ref().map_or(Ok(0), CurrentSeries::size)?;
         let output = self.output.as_ref().map_or(Ok(0), Output::size)?;
-        let spare = self.spare.size()?;
         std::mem::size_of::<Self>()
             .checked_add(self.input_bytes)
             .and_then(|bytes| bytes.checked_add(current))
-            .and_then(|bytes| bytes.checked_add(spare))
             .and_then(|bytes| bytes.checked_add(output))
             .ok_or_else(charge_overflow)
     }
@@ -659,7 +657,6 @@ impl SeriesStream {
         self.push_cursor = PushCursor::default();
         self.input_bytes = 0;
         self.current = None;
-        self.spare = Spare::default();
         self.block = None;
         self.output = None;
         self.output_ready = false;
@@ -677,14 +674,17 @@ impl SeriesStream {
 
     #[cfg(test)]
     fn finish_series(&mut self) -> Result<bool> {
-        self.finish_series_budgeted(&mut WorkBudget::new(usize::MAX))
+        let spare = self.finish_series_budgeted(&mut WorkBudget::new(usize::MAX))?;
+        Ok(spare.is_some())
     }
 
-    // False means close must resume, or its sealed row cannot join the current
+    // None means close must resume, or its sealed row cannot join the current
     // output within its sample budget. Neither case opens the next identity.
-    fn finish_series_budgeted(&mut self, budget: &mut WorkBudget) -> Result<bool> {
+    // Otherwise the row is in the output, and what the series held comes
+    // back for a next series of the same batch.
+    fn finish_series_budgeted(&mut self, budget: &mut WorkBudget) -> Result<Option<Spare>> {
         let Some(current) = self.current.as_mut() else {
-            return Ok(true);
+            return Ok(Some(Spare::default()));
         };
         if !current.sealed {
             let finished = current
@@ -695,7 +695,7 @@ impl SeriesStream {
             // still lives. A failed checkpoint must not be rescued by freeing it.
             self.charge(0)?;
             if !finished {
-                return Ok(false);
+                return Ok(None);
             }
             self.current
                 .as_mut()
@@ -709,7 +709,7 @@ impl SeriesStream {
         let existing = self.output.as_ref().map_or(0, |output| output.sample_count);
         if self.has_output() && existing.saturating_add(count) > BATCH_SAMPLES {
             self.output_ready = true;
-            return Ok(false);
+            return Ok(None);
         }
         let total = state::checked_sample_count([existing, count])?;
         if self.output.is_none() {
@@ -734,11 +734,18 @@ impl SeriesStream {
         }
         // Both owned labels/results and their copied destination must fit.
         self.charge(0)?;
-        self.spare = self.current.take().expect("sealed series").into_spare();
+        let current = self.current.take().expect("sealed series");
         let output = self.output.as_ref().expect("finished output row");
         self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
-        self.charge(0)?;
-        Ok(true)
+        if self.output_ready {
+            // A full batch goes out before another series opens.
+            drop(current);
+            self.charge(0)?;
+            return Ok(Some(Spare::default()));
+        }
+        // Nothing is freed or grown by handing the vectors and strings on,
+        // so the charge above still covers them.
+        Ok(Some(current.into_spare()))
     }
 
     #[cfg(test)]
@@ -786,9 +793,11 @@ impl SeriesStream {
                 .current
                 .as_ref()
                 .is_some_and(|current| !current.id.matches(ids, row));
+            let mut spare = Spare::default();
             if changed_block || changed_id {
-                if !self.finish_series_budgeted(budget)? || self.output_ready {
-                    return Ok(row);
+                match self.finish_series_budgeted(budget)? {
+                    Some(left) if !self.output_ready => spare = left,
+                    _ => return Ok(row),
                 }
                 if changed_block {
                     if self.has_output() {
@@ -805,7 +814,7 @@ impl SeriesStream {
                 let Spare {
                     labels: mut spare_labels,
                     samples: spare_samples,
-                } = std::mem::take(&mut self.spare);
+                } = spare;
                 let labels = self.needs_labels().then(|| {
                     state::copy_label_values_into(
                         batch
@@ -857,10 +866,10 @@ impl SeriesStream {
     }
 
     fn emit(&mut self) -> Result<RecordBatch> {
-        // What the last row left for the next goes with its batch, before
-        // the arrays below are charged. A series still under way keeps what
-        // it took.
-        self.spare = Spare::default();
+        // A series still under way stays charged beside this batch's arrays.
+        if let Some(current) = &mut self.current {
+            current.trim()?;
+        }
         let output = self.output.as_mut().expect("completed output");
         let n = output.rows();
         debug_assert_ne!(n, 0);
@@ -958,7 +967,7 @@ impl SeriesStream {
                 timer.done();
                 match finished {
                     Err(e) => return Poll::Ready(Some(Err(e))),
-                    Ok(false) if !self.output_ready => {
+                    Ok(None) if !self.output_ready => {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }

@@ -31,15 +31,16 @@ pub(crate) struct SeriesFold {
     // Close retains capacities until the owner has charged output growth.
     iterator: Option<BufferedSeriesIterator>,
     pub(crate) out: SingleSeriesSamples,
-    // The vectors of the series finished before this one, emptied. `out`
-    // takes them when its second sample moves it to the heap.
-    spare: SpareSamples,
 }
 
-/// The sample vectors of a finished fold, emptied, for the next series to
+/// The sample vectors of a finished series, emptied, for the next series to
 /// fill rather than grow its own from nothing. They keep the capacity of
-/// the longest output they have held, and whoever holds them charges it.
-pub(crate) type SpareSamples = (Vec<i64>, Vec<f64>);
+/// the longest output they have held since a batch last trimmed them.
+#[derive(Default)]
+pub(crate) struct SpareSamples {
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
+}
 
 /// Arrow row boundaries belong to the batch owner, not a numerical fold.
 pub(crate) enum SingleSeriesSamples {
@@ -50,21 +51,61 @@ pub(crate) enum SingleSeriesSamples {
     },
 }
 impl SingleSeriesSamples {
-    /// The second sample moves the series to the heap: into `spare`, or
-    /// into vectors of its own when `spare` holds none.
-    fn push(&mut self, timestamp: i64, value: f64, spare: &mut SpareSamples) {
+    /// A series starts on the heap in the vectors `spare` holds. Left none,
+    /// it starts inline, as a stream's first series does.
+    fn with_spare(spare: SpareSamples) -> Self {
+        let SpareSamples { timestamps, values } = spare;
+        if timestamps.capacity() == 0 {
+            Self::Inline(None)
+        } else {
+            Self::Heap { timestamps, values }
+        }
+    }
+
+    /// The series' vectors, emptied, for the next one. An inline series
+    /// has none to leave.
+    fn into_spare(self) -> SpareSamples {
+        match self {
+            Self::Inline(_) => SpareSamples::default(),
+            Self::Heap {
+                mut timestamps,
+                mut values,
+            } => {
+                timestamps.clear();
+                values.clear();
+                SpareSamples { timestamps, values }
+            }
+        }
+    }
+
+    /// Ahead of a batch's charge: vectors the series was handed and has
+    /// not filled go, and a sealed series keeps at most twice what it
+    /// filled, as [`SamplesBuilder::take_first`] does. A series still
+    /// filling its vectors keeps them.
+    pub(crate) fn trim(&mut self, sealed: bool) {
+        let Self::Heap { timestamps, values } = self else {
+            return;
+        };
+        if timestamps.is_empty() {
+            *self = Self::Inline(None);
+        } else if sealed {
+            if timestamps.capacity() > timestamps.len().saturating_mul(2) {
+                timestamps.shrink_to_fit();
+            }
+            if values.capacity() > values.len().saturating_mul(2) {
+                values.shrink_to_fit();
+            }
+        }
+    }
+
+    fn push(&mut self, timestamp: i64, value: f64) {
         match self {
             Self::Inline(None) => *self = Self::Inline(Some((timestamp, value))),
             Self::Inline(Some((first_t, first_v))) => {
-                let (mut timestamps, mut values) = std::mem::take(spare);
-                if timestamps.capacity() == 0 {
-                    timestamps = vec![*first_t, timestamp];
-                    values = vec![*first_v, value];
-                } else {
-                    timestamps.extend([*first_t, timestamp]);
-                    values.extend([*first_v, value]);
-                }
-                *self = Self::Heap { timestamps, values };
+                *self = Self::Heap {
+                    timestamps: vec![*first_t, timestamp],
+                    values: vec![*first_v, value],
+                };
             }
             Self::Heap { timestamps, values } => {
                 timestamps.push(timestamp);
@@ -109,12 +150,31 @@ pub(crate) fn copy_label_values(labels: &StructArray, row: usize) -> Vec<String>
 /// `row`'s label values written over `values`, the strings a finished
 /// series left behind. Each string keeps its allocation, so a series whose
 /// values are no longer than the ones before it allocates nothing here.
+/// What was left empty is allocated to fit, so a stream's first series
+/// holds what an owned copy of its values would.
 pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &mut Vec<String>) {
     let columns = labels.columns();
+    if values.capacity() == 0 {
+        values.reserve_exact(columns.len());
+    }
     values.resize_with(columns.len(), String::new);
     for (value, column) in values.iter_mut().zip(columns) {
+        let label = column.as_string_view().value(row);
         value.clear();
-        value.push_str(column.as_string_view().value(row));
+        if value.capacity() == 0 {
+            value.reserve_exact(label.len());
+        }
+        value.push_str(label);
+    }
+}
+
+/// Ahead of a batch's charge: a string keeps at most twice its value, so
+/// one long value does not stay with every series after it.
+pub(crate) fn trim_label_values(values: &mut [String]) {
+    for value in values {
+        if value.capacity() > value.len().saturating_mul(2) {
+            value.shrink_to_fit();
+        }
     }
 }
 
@@ -180,42 +240,29 @@ impl SeriesFold {
     pub(crate) fn with_spare(context: &EvalContext, spare: SpareSamples) -> Self {
         Self {
             iterator: Some(BufferedSeriesIterator::new(context)),
-            out: SingleSeriesSamples::Inline(None),
-            spare,
+            out: SingleSeriesSamples::with_spare(spare),
         }
     }
 
-    /// The fold's sample vectors, emptied, for the next series: its own if
-    /// it filled any, and otherwise the ones it was given and did not need.
+    /// The fold's sample vectors, emptied, for the next series.
     pub(crate) fn into_spare(self) -> SpareSamples {
-        match self.out {
-            SingleSeriesSamples::Heap {
-                mut timestamps,
-                mut values,
-            } => {
-                timestamps.clear();
-                values.clear();
-                (timestamps, values)
-            }
-            SingleSeriesSamples::Inline(_) => self.spare,
-        }
+        self.out.into_spare()
     }
 
     pub(crate) fn heap_size(&self) -> usize {
         self.iterator.as_ref().map_or(0, |it| {
             it.size() - std::mem::size_of::<BufferedSeriesIterator>()
         }) + self.out.heap_size()
-            + spare_samples_heap_size(&self.spare)
     }
 
     #[cfg(test)]
     pub(crate) fn push(&mut self, context: &EvalContext, ts: &[i64], vs: &[f64]) {
         if !ts.is_empty() {
-            let (output, spare) = (&mut self.out, &mut self.spare);
+            let output = &mut self.out;
             self.iterator
                 .as_mut()
                 .expect("open fold")
-                .push(context, ts, vs, |t, v| output.push(t, v, spare));
+                .push(context, ts, vs, |t, v| output.push(t, v));
         }
     }
 
@@ -224,8 +271,8 @@ impl SeriesFold {
     #[cfg(test)]
     pub(crate) fn finish_output(&mut self, context: &EvalContext) {
         if let Some(iterator) = self.iterator.as_mut() {
-            let (output, spare) = (&mut self.out, &mut self.spare);
-            iterator.close(context, |t, v| output.push(t, v, spare));
+            let output = &mut self.out;
+            iterator.close(context, |t, v| output.push(t, v));
         }
     }
 
@@ -237,14 +284,14 @@ impl SeriesFold {
         cursor: &mut PushCursor,
         budget: &mut WorkBudget,
     ) -> bool {
-        let (output, spare) = (&mut self.out, &mut self.spare);
+        let output = &mut self.out;
         self.iterator.as_mut().expect("open fold").push_budgeted(
             context,
             ts,
             vs,
             cursor,
             budget,
-            |t, v| output.push(t, v, spare),
+            |t, v| output.push(t, v),
         )
     }
 
@@ -253,20 +300,15 @@ impl SeriesFold {
         context: &EvalContext,
         budget: &mut WorkBudget,
     ) -> bool {
-        let (output, spare) = (&mut self.out, &mut self.spare);
+        let output = &mut self.out;
         self.iterator.as_mut().is_none_or(|iterator| {
-            iterator.close_budgeted(context, budget, |t, v| output.push(t, v, spare))
+            iterator.close_budgeted(context, budget, |t, v| output.push(t, v))
         })
     }
 
     pub(crate) fn release_input(&mut self) {
         self.iterator = None;
     }
-}
-
-pub(crate) fn spare_samples_heap_size(spare: &SpareSamples) -> usize {
-    spare.0.capacity() * std::mem::size_of::<i64>()
-        + spare.1.capacity() * std::mem::size_of::<f64>()
 }
 
 pub(crate) fn checked_sample_count(counts: impl IntoIterator<Item = usize>) -> Result<usize> {

@@ -267,7 +267,6 @@ fn private_stream(exec: &SeriesEvalExec, ctx: &SessionContext, batch_size: usize
         input_bytes: 0,
         block: None,
         current: None,
-        spare: Spare::default(),
         output: None,
         output_ready: false,
         reservation: MemoryConsumer::new("test").register(&ctx.runtime_env().memory_pool),
@@ -636,28 +635,115 @@ async fn one_owned_id_and_label_capture_survive_only_the_current_series() {
     }
 }
 
-/// The sample vectors of a finished series wait for the next one: charged
-/// while they wait, filled where they are, and dropped with the batch their
-/// rows are in, or by `release`.
-#[tokio::test]
-async fn a_finished_series_leaves_its_sample_vectors_to_the_next() {
-    let whole = |stream: &SeriesStream| {
-        let (timestamps, values) = &stream.spare.samples;
-        assert!(timestamps.is_empty() && values.is_empty());
-        (
+// The timestamps and values a series under way holds on the heap: where
+// they are, how many, and their capacity.
+type Held = (*const i64, *const f64, usize, usize);
+fn held(stream: &SeriesStream) -> Option<Held> {
+    match &stream.current.as_ref().expect("open series").fold.out {
+        state::SingleSeriesSamples::Heap { timestamps, values } => Some((
             timestamps.as_ptr(),
-            timestamps.capacity(),
             values.as_ptr(),
-            values.capacity(),
-        )
-    };
+            timestamps.len(),
+            timestamps.capacity().min(values.capacity()),
+        )),
+        state::SingleSeriesSamples::Inline(_) => None,
+    }
+}
+
+/// Within a batch a series fills the sample vectors the one before it
+/// left, both as its samples arrive and at its close, and holds none of
+/// that series' samples. A full batch hands nothing on.
+#[tokio::test]
+async fn a_series_fills_the_sample_vectors_of_the_one_before_it() {
     for binary in [false, true] {
-        // The third has one sample at one step, which stays inline.
-        let rows: [Row<'_>; 4] = [
-            (BLOCK, 1, "a", &[(590, 1.)]),
-            (BLOCK, 2, "b", &[(590, 2.)]),
+        let rows: [Row<'_>; 5] = [
+            // The sample at 800 answers every step as it arrives.
+            (BLOCK, 1, "a", &[(590, 1.), (800, 5.)]),
+            (BLOCK, 2, "b", &[(590, 2.), (800, 6.)]),
+            // One sample at one step, known only at the close.
             (BLOCK, 3, "c", &[(790, 3.)]),
+            // Every step is known only at the close.
             (BLOCK, 4, "d", &[(590, 4.)]),
+            (BLOCK, 5, "e", &[(590, 9.)]),
+        ];
+        let source = Raw(vec![batch(&rows, binary)]);
+        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 4);
+        let run = |stream: &mut SeriesStream, row: usize| {
+            let input = batch(&rows[row..=row], binary);
+            stream.input_bytes = input.get_array_memory_size();
+            let consumed = stream.update(&input, 0).unwrap();
+            assert_charged(stream);
+            consumed
+        };
+
+        // A stream's first series grows vectors of its own.
+        assert_eq!(run(&mut stream, 0), 1);
+        let left = held(&stream).expect("five steps answered");
+        assert_eq!(left.2, 5);
+
+        // The second answers its five steps into them as its samples
+        // arrive, before it is closed.
+        assert_eq!(run(&mut stream, 1), 1);
+        assert_eq!(held(&stream), Some(left));
+
+        // The third starts in them with no sample yet. Its one sample goes
+        // into them at its close, and the fourth starts in them again.
+        let empty = Some((left.0, left.1, 0, left.3));
+        assert_eq!(run(&mut stream, 2), 1);
+        assert_eq!(held(&stream), empty);
+        assert_eq!(run(&mut stream, 3), 1);
+        assert_eq!(held(&stream), empty);
+
+        // The fourth row fills the batch: the fifth series waits, and
+        // nothing of the fourth is kept or charged.
+        assert_eq!(run(&mut stream, 4), 0);
+        assert!(stream.output_ready && stream.current.is_none());
+        let steps = |early: f64, last: f64| {
+            let mut steps: Vec<_> = (600..800)
+                .step_by(50)
+                .map(|t| (t, early.to_bits()))
+                .collect();
+            steps.push((800, last.to_bits()));
+            steps
+        };
+        assert_eq!(
+            answers(&[stream.emit().unwrap()]),
+            [
+                ("a".to_owned(), steps(1., 5.)),
+                ("b".to_owned(), steps(2., 6.)),
+                ("c".to_owned(), vec![(800, 3f64.to_bits())]),
+                ("d".to_owned(), steps(4., 4.)),
+            ]
+        );
+        assert_charged(&stream);
+
+        // The first series of the next batch starts with none.
+        assert_eq!(run(&mut stream, 4), 1);
+        assert_eq!(held(&stream), None);
+        assert!(stream.finish_series().unwrap());
+        assert_eq!(
+            answers(&[stream.emit().unwrap()]),
+            [("e".to_owned(), steps(9., 9.))]
+        );
+        assert_charged(&stream);
+        stream.release();
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// Within a batch a series writes its label values over the strings the
+/// one before it left. A batch that goes out while the series is under way
+/// takes back what a longer value left in them.
+#[tokio::test]
+async fn a_series_writes_its_label_values_over_the_strings_of_the_one_before_it() {
+    let long = "first-long-label-value";
+    for binary in [false, true] {
+        let rows: [Row<'_>; 3] = [
+            (BLOCK, 1, long, &[(590, 1.)]),
+            (BLOCK, 2, "b", &[(590, 2.)]),
+            (BLOCK, 3, "c", &[(590, 3.)]),
         ];
         let source = Raw(vec![batch(&rows, binary)]);
         let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
@@ -666,122 +752,100 @@ async fn a_finished_series_leaves_its_sample_vectors_to_the_next() {
         let run = |stream: &mut SeriesStream, row: usize| {
             let input = batch(&rows[row..=row], binary);
             stream.input_bytes = input.get_array_memory_size();
-            stream.update(&input, 0).unwrap();
-            // The series under way holds them, not the stream.
-            assert_eq!(stream.spare.samples.0.capacity(), 0);
-            assert_charged(stream);
-            assert!(stream.finish_series().unwrap());
-            assert!(stream.current.is_none());
+            assert_eq!(stream.update(&input, 0).unwrap(), 1);
             assert_charged(stream);
         };
+        let label = |stream: &SeriesStream| {
+            let strings = stream.current.as_ref().unwrap().labels.as_ref().unwrap();
+            assert_eq!(strings.len(), 1);
+            (
+                strings[0].clone(),
+                strings[0].as_ptr(),
+                strings[0].capacity(),
+            )
+        };
 
+        // A stream's first series holds what an owned copy would.
         run(&mut stream, 0);
-        let left = whole(&stream);
-        assert!(left.1 >= 5 && left.3 >= 5);
-        for row in [1, 2] {
-            run(&mut stream, row);
-            assert_eq!(whole(&stream), left, "row {row}");
-        }
+        let (value, pointer, capacity) = label(&stream);
+        assert_eq!((value.as_str(), capacity), (long, long.len()));
 
-        // Charged while they wait: without them the stream owes that less.
-        let charged = stream.reservation.size();
-        let vectors = std::mem::take(&mut stream.spare.samples);
-        stream.charge(0).unwrap();
-        assert_eq!(charged - stream.reservation.size(), (left.1 + left.3) * 8);
-        stream.spare.samples = vectors;
-        stream.charge(0).unwrap();
+        run(&mut stream, 1);
+        assert_eq!(label(&stream), ("b".to_owned(), pointer, capacity));
 
-        // The batch their rows are in takes them along.
-        let steps = |v: f64| (600..=800).step_by(50).map(|t| (t, v.to_bits())).collect();
-        assert_eq!(
-            answers(&[stream.emit().unwrap()]),
-            [
-                ("a".to_owned(), steps(1.)),
-                ("b".to_owned(), steps(2.)),
-                ("c".to_owned(), vec![(800, 3f64.to_bits())]),
-            ]
-        );
-        assert_eq!(stream.spare.samples.0.capacity(), 0);
+        // The first row goes out with the second series under way.
+        let output = stream.emit().unwrap();
+        let pods = output.column(0).as_struct().column(0).as_string_view();
+        assert_eq!(pods.iter().collect::<Vec<_>>(), [Some(long)]);
+        let (value, pointer, capacity) = label(&stream);
+        assert_eq!((value.as_str(), capacity), ("b", 1));
         assert_charged(&stream);
 
-        run(&mut stream, 3);
-        assert_ne!(stream.spare.samples.0.capacity(), 0);
+        run(&mut stream, 2);
+        assert_eq!(label(&stream), ("c".to_owned(), pointer, capacity));
+        assert!(stream.finish_series().unwrap());
+        let output = stream.emit().unwrap();
+        let pods = output.column(0).as_struct().column(0).as_string_view();
+        assert_eq!(pods.iter().collect::<Vec<_>>(), [Some("b"), Some("c")]);
+        assert_charged(&stream);
         stream.release();
-        assert_eq!(stream.spare.samples.0.capacity(), 0);
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }
 
-/// The label strings of a finished series wait for the next one: charged
-/// while they wait, written over where they are, and dropped with the batch
-/// their rows are in, or by `release`.
+/// A sealed series that a full batch holds back keeps at most twice its
+/// samples when that batch goes out, so the vectors of a long series do
+/// not stay charged beside every batch of the block.
 #[tokio::test]
-async fn a_finished_series_leaves_its_label_strings_to_the_next() {
-    for binary in [false, true] {
-        let rows: [Row<'_>; 3] = [
-            (BLOCK, 1, "first-long-label-value", &[(590, 1.)]),
-            (BLOCK, 2, "b", &[(590, 2.)]),
-            (BLOCK, 3, "c", &[(590, 3.)]),
-        ];
-        let source = Raw(vec![batch(&rows, binary)]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
-        let ctx = SessionContext::new();
-        let mut stream = private_stream(lower(&physical), &ctx, 8);
+async fn a_series_held_back_by_a_full_batch_keeps_only_its_own_samples() {
+    // Three series of BATCH_SAMPLES / 3 samples, one short of a full batch.
+    const STEPS: i64 = 349_525;
+    assert_eq!(3 * STEPS as usize + 1, BATCH_SAMPLES);
+    let span = block(0, 400_000);
+    let long = [(0, 1.), (299_999, 2.)];
+    let source = Raw(vec![batch(
+        &[
+            (span, 1, "a", &long),
+            (span, 2, "b", &long),
+            (span, 3, "c", &long),
+            (span, 4, "d", &[(STEPS - 2, 4.)]),
+        ],
+        false,
+    )]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(0, STEPS - 1, 1)).await;
+    let ctx = SessionContext::new();
+    let mut stream = private_stream(lower(&physical), &ctx, 8192);
+    stream.input_bytes = source.0[0].get_array_memory_size();
+    assert_eq!(stream.update(&source.0[0], 0).unwrap(), 4);
+    assert_charged(&stream);
 
-        let first = batch(&rows[..1], binary);
-        stream.input_bytes = first.get_array_memory_size();
-        stream.update(&first, 0).unwrap();
-        let strings = stream.current.as_ref().unwrap().labels.as_ref().unwrap();
-        let (pointer, capacity) = (strings[0].as_ptr(), strings[0].capacity());
-        assert!(stream.finish_series().unwrap());
-        assert!(stream.current.is_none());
-        assert_eq!(stream.spare.labels, ["first-long-label-value"]);
-        assert_eq!(stream.spare.labels[0].as_ptr(), pointer);
-        assert_charged(&stream);
+    // The fourth holds the vectors of the third, and its two samples do
+    // not fit the batch.
+    assert!(!stream.finish_series().unwrap());
+    assert!(stream.output_ready);
+    let (.., filled, capacity) = held(&stream).expect("handed vectors");
+    assert_eq!(filled, 2);
+    assert!(capacity >= STEPS as usize);
 
-        let second = batch(&rows[1..2], binary);
-        stream.input_bytes = second.get_array_memory_size();
-        stream.update(&second, 0).unwrap();
-        assert!(stream.spare.labels.is_empty());
-        let strings = stream.current.as_ref().unwrap().labels.as_ref().unwrap();
-        assert_eq!(strings, &["b"]);
-        assert_eq!(
-            (strings[0].as_ptr(), strings[0].capacity()),
-            (pointer, capacity)
-        );
-        assert_charged(&stream);
-        assert!(stream.finish_series().unwrap());
-        assert_eq!(stream.spare.labels[0].as_ptr(), pointer);
-
-        // Charged while they wait: without them the stream owes that less.
-        let waiting = state::label_values_heap_size(&stream.spare.labels).unwrap();
-        assert!(waiting >= capacity);
-        let charged = stream.reservation.size();
-        let strings = std::mem::take(&mut stream.spare.labels);
-        stream.charge(0).unwrap();
-        assert_eq!(charged - stream.reservation.size(), waiting);
-        stream.spare.labels = strings;
-        stream.charge(0).unwrap();
-
-        // The batch their rows are in takes them along.
-        let output = stream.emit().unwrap();
-        let pods = output.column(0).as_struct().column(0).as_string_view();
-        assert_eq!(
-            pods.iter().collect::<Vec<_>>(),
-            [Some("first-long-label-value"), Some("b")]
-        );
-        assert!(stream.spare.labels.is_empty());
-        assert_charged(&stream);
-
-        let third = batch(&rows[2..], binary);
-        stream.input_bytes = third.get_array_memory_size();
-        stream.update(&third, 0).unwrap();
-        assert!(stream.finish_series().unwrap());
-        assert_eq!(stream.spare.labels, ["c"]);
-        stream.release();
-        assert!(stream.spare.labels.is_empty());
-        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    let first = stream.emit().unwrap();
+    assert_eq!(first.num_rows(), 3);
+    for offsets in first.column(1).as_list::<i32>().value_offsets().windows(2) {
+        assert_eq!(i64::from(offsets[1] - offsets[0]), STEPS);
     }
+    let (.., filled, capacity) = held(&stream).expect("its own samples");
+    assert_eq!((filled, capacity), (2, 2));
+    assert_charged(&stream);
+
+    assert!(stream.finish_series().unwrap());
+    assert_eq!(
+        answers(&[stream.emit().unwrap()]),
+        [(
+            "d".to_owned(),
+            vec![(STEPS - 2, 4f64.to_bits()), (STEPS - 1, 4f64.to_bits())]
+        )]
+    );
+    stream.release();
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
 #[tokio::test]
