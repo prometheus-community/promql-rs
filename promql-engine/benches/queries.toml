@@ -10,13 +10,11 @@
 # `kernel` is text, or a list of texts, the query's logical plan
 # (`promql_engine::explain_plan`) must all contain; `tests/bench_queries.rs`
 # checks it, so a planner change cannot move an entry onto another path while
-# its benchmark keeps its name. Engine operators render as plan lines
-# (`SeriesEval: rate(…`), but elementwise, `label_replace` and binary
-# operators render as raw DataFusion calls, so their entries name the call
-# and its operator literals (`promql_binary(`, `Utf8("/")`) and leave out the
-# planner's generated aliases (`binary_0`), which can change without the
-# path changing. A short text such as `or` is a trap: `vector_selector`
-# contains it.
+# its benchmark keeps its name. A text reaches to the opening parenthesis or
+# the first operand so it cannot also match a neighbouring path: `rate(` would
+# match the anchored plan too, and a bare `or` matches `vector_selector`.
+# Planner-generated aliases (`binary_0`) stay out, as they change without the
+# path changing.
 #
 # The source answers only `http_requests_total` without label matchers. Its
 # series carry `instance` (one per series) and `job` (16 values). Every case
@@ -99,52 +97,52 @@ covers = "min, count, group"
 [[query]]
 name = "abs"
 expr = "abs(http_requests_total)"
-kernel = ['promql_elementwise(', 'Utf8("abs")']
+kernel = 'abs(samples)'
 covers = "the other math functions, clamp"
 
 [[query]]
 name = "label_replace"
 expr = 'label_replace(http_requests_total, "host", "$1", "instance", "i-(.+)")'
-kernel = 'host: promql_label_replace('
+kernel = 'host: label_replace('
 
 [[query]]
 name = "label_replace_name"
 expr = 'label_replace(http_requests_total, "__name__", "errors", "job", "job-0.")'
-kernel = '__name__: promql_label_replace('
+kernel = '__name__: label_replace('
 
 [[query]]
 name = "vector_scalar"
 expr = "http_requests_total * 2"
-kernel = ['promql_elementwise(', 'Utf8("*"), Float64(2)']
+kernel = 'samples * 2'
 covers = "the other arithmetic operators with a scalar"
 
 [[query]]
 name = "vector_scalar_filter"
 expr = "http_requests_total > 100"
-kernel = ['promql_elementwise(', 'Utf8(">"), Float64(100)']
+kernel = 'samples > 100'
 covers = "the other comparisons with a scalar"
 
 [[query]]
 name = "one_to_one"
 expr = "http_requests_total / http_requests_total"
-kernel = ['promql_binary(', 'Utf8("/"), Utf8("")']
+kernel = 'Binary: / (samples, '
 covers = "the other arithmetic and comparison operators between vectors"
 
 [[query]]
 name = "group_left"
 expr = "http_requests_total / on(job) group_left() sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("/"), Utf8("on(job) group_left()")']
+kernel = 'Binary: / on(job) group_left() (samples, '
 covers = "group_right"
 
 [[query]]
 name = "group_left_fill"
 expr = "http_requests_total / on(job) group_left() fill(0) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("on(job) group_left() fill_left(0.0) fill_right(0.0)")']
+kernel = 'Binary: / on(job) group_left() fill_left(0.0) fill_right(0.0) ('
 
 [[query]]
 name = "or"
 expr = "http_requests_total or on(job) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("or"), Utf8("on(job)")']
+kernel = 'Binary: or on(job) ('
 
 [[query]]
 name = "sum_by_name"
@@ -156,5 +154,5 @@ kernel = ['Aggregate: groupBy=[[', 'labels.__name__']
 [[query]]
 name = "and"
 expr = "http_requests_total and on(job) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("and"), Utf8("on(job)")']
+kernel = 'Binary: and on(job) ('
 covers = "unless"
