@@ -23,6 +23,7 @@ use promql_parser::ast::{Call, Expr};
 use promql_parser::token::ItemType;
 
 use crate::error::EngineError;
+use crate::math;
 use crate::plan::describe;
 
 /// The value a scalar-typed expression takes at one step.
@@ -64,6 +65,18 @@ pub(crate) fn call(c: &Call, ts_ms: i64) -> Result<f64, EngineError> {
     match c.func.name.as_str() {
         "time" => Ok(time(ts_ms)),
         "pi" => Ok(std::f64::consts::PI),
+        // `funcMaxOf` and `funcMinOf` (`promql/functions.go` at ccdfcea8),
+        // which follow the `max` and `min` aggregators on NaN: any number
+        // beats it, on either side. `f64::max` agrees there but not on
+        // `max_of(-0, 0)`, where Go's `a < b` is false and keeps the first.
+        "max_of" => {
+            let (a, b) = (fold(&c.args[0], ts_ms)?, fold(&c.args[1], ts_ms)?);
+            Ok(math::max_nan_loses(a, b))
+        }
+        "min_of" => {
+            let (a, b) = (fold(&c.args[0], ts_ms)?, fold(&c.args[1], ts_ms)?);
+            Ok(math::min_nan_loses(a, b))
+        }
         name => Err(EngineError::Unsupported(format!("the {name} function"))),
     }
 }
@@ -130,6 +143,37 @@ mod tests {
         assert!(value("0 / 0").is_nan());
         assert!(value("1 % 0").is_nan());
         assert_eq!(value("2."), 2.0);
+    }
+
+    /// `funcMaxOf` and `funcMinOf`: NaN only if both are, and of two equal
+    /// zeros the first, which `f64::max` and `f64::min` do not promise.
+    #[test]
+    fn max_of_and_min_of_are_upstreams() {
+        let value = |query: &str| {
+            let options = promql_parser::ParserOptions::new().with_experimental_functions(true);
+            let expr = promql_parser::Parser::new(options)
+                .parse_expr(query)
+                .expect("the query parses");
+            fold(&expr, 90_000).expect("the expression folds")
+        };
+        assert_eq!(value("max_of(3, 5)"), 5.0);
+        assert_eq!(value("max_of(5, 3)"), 5.0);
+        assert_eq!(value("min_of(3, 5)"), 3.0);
+        assert_eq!(value("min_of(5, 3)"), 3.0);
+        for func in ["max_of", "min_of"] {
+            assert_eq!(value(&format!("{func}(NaN, 3)")), 3.0, "{func}");
+            assert_eq!(value(&format!("{func}(3, NaN)")), 3.0, "{func}");
+            assert!(value(&format!("{func}(NaN, NaN)")).is_nan(), "{func}");
+            for (args, negative) in [("-0.0, 0", true), ("0, -0.0", false)] {
+                let zero = value(&format!("{func}({args})"));
+                assert_eq!(zero.is_sign_negative(), negative, "{func}({args})");
+            }
+        }
+        assert_eq!(value("min_of(-Inf, NaN)"), f64::NEG_INFINITY);
+        assert_eq!(value("max_of(NaN, +Inf)"), f64::INFINITY);
+        // The arguments are scalar expressions, folded at the same step.
+        assert_eq!(value("max_of(time(), 2 * 3)"), 90.0);
+        assert_eq!(value("min_of(max_of(1, 2), 3) + 1"), 3.0);
     }
 
     /// Every arm of upstream's `scalarBinop`, including the sign rule

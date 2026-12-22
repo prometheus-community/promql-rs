@@ -12,8 +12,10 @@
 
 use std::sync::Arc;
 
-use promql_engine::{Engine, EngineError, MemorySeriesSource, RangeQuery};
-use promql_parser::SeriesDescription;
+use promql_engine::{
+    Engine, EngineError, EngineOptions, InstantResult, MemorySeriesSource, RangeQuery,
+};
+use promql_parser::{ParserOptions, SeriesDescription};
 
 fn load(lines: &[&str]) -> Vec<SeriesDescription> {
     lines
@@ -317,6 +319,53 @@ fn a_scalar_argument_that_moves_over_the_range_is_unsupported_by_name() {
         .is_ok());
     // And over one step, even `time()` does not move.
     assert_eq!(vector("clamp_max(temperature, time())")[1].1, 9.25);
+}
+
+/// `max_of` and `min_of` are scalars wherever one goes: the whole query, a
+/// function's argument, an operand. They fold per step, so one that reads
+/// `time()` answers differently at each.
+#[test]
+fn max_of_and_min_of_are_scalars_that_move_with_the_step() {
+    let functions = ParserOptions::new().with_experimental_functions(true);
+    let engine =
+        Engine::blocking_with_options(EngineOptions::new().with_parser_options(functions)).unwrap();
+    let range = |query: &str| {
+        let batches = engine
+            .range_query(
+                source().as_ref(),
+                query,
+                &RangeQuery::new(0, 120_000, 60_000),
+            )
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        promql_engine::series::decode(&batches).unwrap()
+    };
+    let out = range("max_of(time(), 60)");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].labels().count(), 0);
+    assert_eq!(out[0].values(), [60.0, 60.0, 120.0]);
+    assert_eq!(
+        range("vector(min_of(time(), 60))")[0].values(),
+        [0.0, 60.0, 60.0]
+    );
+    // oslo is 0.5, 4, 7.5 at these steps.
+    let clamped = range(r#"clamp_max(temperature{city="oslo"}, min_of(5, 6))"#);
+    assert_eq!(clamped[0].values(), [0.5, 4.0, 5.0]);
+
+    let instant = engine
+        .instant_query(source().as_ref(), "max_of(1, 2)", 0)
+        .unwrap();
+    assert!(
+        matches!(instant, InstantResult::Scalar(v) if v == 2.0),
+        "{instant:?}"
+    );
+
+    let err = engine
+        .range_query(source().as_ref(), "max_of(temperature, 1)", &at_150s())
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "expected type scalar in call to function \"max_of\", got instant vector"
+    );
 }
 
 /// The arity and the argument types are the parser's job upstream, so
