@@ -27,6 +27,10 @@ pub enum Func {
     PresentOverTime,
     StddevOverTime,
     StdvarOverTime,
+    TsOfFirstOverTime,
+    TsOfLastOverTime,
+    TsOfMinOverTime,
+    TsOfMaxOverTime,
     Changes,
     Resets,
     Deriv,
@@ -50,6 +54,10 @@ impl Func {
             "present_over_time" => Func::PresentOverTime,
             "stddev_over_time" => Func::StddevOverTime,
             "stdvar_over_time" => Func::StdvarOverTime,
+            "ts_of_first_over_time" => Func::TsOfFirstOverTime,
+            "ts_of_last_over_time" => Func::TsOfLastOverTime,
+            "ts_of_min_over_time" => Func::TsOfMinOverTime,
+            "ts_of_max_over_time" => Func::TsOfMaxOverTime,
             "changes" => Func::Changes,
             "resets" => Func::Resets,
             "deriv" => Func::Deriv,
@@ -74,6 +82,10 @@ impl Func {
             Func::PresentOverTime => "present_over_time",
             Func::StddevOverTime => "stddev_over_time",
             Func::StdvarOverTime => "stdvar_over_time",
+            Func::TsOfFirstOverTime => "ts_of_first_over_time",
+            Func::TsOfLastOverTime => "ts_of_last_over_time",
+            Func::TsOfMinOverTime => "ts_of_min_over_time",
+            Func::TsOfMaxOverTime => "ts_of_max_over_time",
             Func::Changes => "changes",
             Func::Resets => "resets",
             Func::Deriv => "deriv",
@@ -92,6 +104,8 @@ impl Func {
             | Self::MaxOverTime
             | Self::StddevOverTime
             | Self::StdvarOverTime
+            | Self::TsOfMinOverTime
+            | Self::TsOfMaxOverTime
             | Self::Changes
             | Self::Resets
             | Self::Deriv => samples,
@@ -243,6 +257,12 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         Func::PresentOverTime => Some(1.0),
         Func::StddevOverTime => Some(math::variance_of(w.vs).sqrt()),
         Func::StdvarOverTime => Some(math::variance_of(w.vs)),
+        // `funcTsOfFirstOverTime` and `funcTsOfLastOverTime`. Upstream takes
+        // the older or newer of the float and the histogram; floats only here.
+        Func::TsOfFirstOverTime => Some(seconds(w.ts[0])),
+        Func::TsOfLastOverTime => Some(seconds(w.ts[w.ts.len() - 1])),
+        Func::TsOfMinOverTime => Some(seconds(ts_of(w, |v, min| v <= min))),
+        Func::TsOfMaxOverTime => Some(seconds(ts_of(w, |v, max| v >= max))),
         Func::Changes => Some(
             w.vs.windows(2)
                 .filter(|p| p[1] != p[0] && !(p[1].is_nan() && p[0].is_nan()))
@@ -253,6 +273,28 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         // sample so the fit stays near the data (`#2674`).
         Func::Deriv => linear_regression(w.ts, w.vs, w.ts[0]).map(|(slope, _)| slope),
     }
+}
+
+/// A sample's timestamp as the value `ts_of_*_over_time` answers with.
+fn seconds(ms: i64) -> f64 {
+    ms as f64 / 1000.0
+}
+
+/// `compareOverTime` with `returnTimestamp` (`promql/functions.go` at
+/// ccdfcea8): when the sample `beats` settles on was scraped.
+///
+/// `funcTsOfMinOverTime` and `funcTsOfMaxOverTime` compare with `<=` and
+/// `>=`, so the *last* of equal extremes answers. `min_over_time`'s strict
+/// fold and its [`Sweep`] keep the first, which is the same value but not
+/// the same timestamp, so neither can be reused here.
+fn ts_of(w: &Window, beats: impl Fn(f64, f64) -> bool) -> i64 {
+    let (mut best, mut at) = (w.vs[0], w.ts[0]);
+    for (&t, &v) in w.ts.iter().zip(w.vs) {
+        if beats(v, best) || best.is_nan() {
+            (best, at) = (v, t);
+        }
+    }
+    at
 }
 
 /// Prometheus's `linearRegression` (`promql/functions.go` at 83962c35):
@@ -1152,6 +1194,44 @@ mod tests {
         assert_eq!(first([stale, 2.0, 9.0, 3.0]), 2.0);
     }
 
+    /// `compareOverTime`'s `<=` and `>=`: of equal extremes the last one's
+    /// timestamp answers, where `min_over_time` settles on the first. A NaN
+    /// loses to every number after it and never displaces one, but an
+    /// all-NaN window still has a timestamp, the last.
+    #[test]
+    fn the_timestamp_of_an_extreme_is_its_last_occurrence() {
+        let nan = f64::NAN;
+        let ts = [60 * S, 120 * S, 180 * S, 240 * S];
+        let at = |f: Func, vs: [f64; 4]| run(f, &ts, &vs, at_5m())[0].1;
+        for (vs, min, max) in [
+            ([1.0, 9.0, 1.0, 9.0], 180.0, 240.0),
+            ([9.0, 1.0, 1.0, 5.0], 180.0, 60.0),
+            ([nan, 3.0, nan, 5.0], 120.0, 240.0),
+            ([7.0, 3.0, 7.0, nan], 120.0, 180.0),
+            ([nan, nan, nan, nan], 240.0, 240.0),
+            // Equal to Go's `<=` and `>=`, whatever their signs.
+            ([0.0, -0.0, 0.0, -0.0], 240.0, 240.0),
+        ] {
+            assert_eq!(at(Func::TsOfMinOverTime, vs), min, "min of {vs:?}");
+            assert_eq!(at(Func::TsOfMaxOverTime, vs), max, "max of {vs:?}");
+        }
+    }
+
+    /// The answer is when the sample was scraped, in seconds with the
+    /// milliseconds kept, not the step or the window's edge. A stale marker
+    /// is not a sample, so it is neither first nor last.
+    #[test]
+    fn the_timestamp_of_a_sample_is_its_own() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let ts = [60_001, 120_002, 180_003, 240_004];
+        let vs = [stale, 2.0, 1.0, stale];
+        let at = |f: Func| run(f, &ts, &vs, at_5m());
+        assert_eq!(at(Func::TsOfFirstOverTime), [(5 * M, 120.002)]);
+        assert_eq!(at(Func::TsOfLastOverTime), [(5 * M, 180.003)]);
+        assert_eq!(at(Func::TsOfMaxOverTime), [(5 * M, 120.002)]);
+        assert_eq!(at(Func::TsOfMinOverTime), [(5 * M, 180.003)]);
+    }
+
     /// The window's edges decide what the variance sees: a single sample is
     /// exactly 0, not "no sample", and a step with an empty window answers
     /// nothing rather than NaN.
@@ -1238,7 +1318,7 @@ mod tests {
     /// recomputes both bounds per step with `partition_point`, so it
     /// pins each walk against an independent oracle rather than
     /// against itself.
-    const ALL: [Func; 18] = [
+    const ALL: [Func; 22] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -1254,6 +1334,10 @@ mod tests {
         Func::PresentOverTime,
         Func::StddevOverTime,
         Func::StdvarOverTime,
+        Func::TsOfFirstOverTime,
+        Func::TsOfLastOverTime,
+        Func::TsOfMinOverTime,
+        Func::TsOfMaxOverTime,
         Func::Changes,
         Func::Resets,
         Func::Deriv,

@@ -849,7 +849,7 @@ mod tests {
 
     const S: i64 = 1000;
 
-    const FUNCS: [Func; 18] = [
+    const FUNCS: [Func; 22] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -865,6 +865,10 @@ mod tests {
         Func::PresentOverTime,
         Func::StddevOverTime,
         Func::StdvarOverTime,
+        Func::TsOfFirstOverTime,
+        Func::TsOfLastOverTime,
+        Func::TsOfMinOverTime,
+        Func::TsOfMaxOverTime,
         Func::Changes,
         Func::Resets,
         Func::Deriv,

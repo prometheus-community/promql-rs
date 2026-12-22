@@ -43,9 +43,10 @@ use promql_engine::range::Func;
 use promql_engine::selector::STALE_NAN_BITS;
 use promql_engine::series::{self, Block, Series};
 use promql_engine::{
-    CompiledMatcher, Engine, MemorySeriesSource, Params, RangeQuery, Reach, SelectHints,
-    SeriesSource,
+    CompiledMatcher, Engine, EngineOptions, MemorySeriesSource, Params, RangeQuery, Reach,
+    SelectHints, SeriesSource,
 };
+use promql_parser::ParserOptions;
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
@@ -209,8 +210,10 @@ fn selected_plan(
         None => format!("http_requests_total{modifier}"),
     };
     let source = MemorySeriesSource::try_new(rows).unwrap();
+    // Every gate open: some of the timed functions are experimental.
+    let options = EngineOptions::new().with_parser_options(ParserOptions::all());
     let plan = rt
-        .block_on(Engine::new().prepare_async(
+        .block_on(Engine::with_options(options).prepare_async(
             &source,
             &query,
             &RangeQuery::new(p.start_ms, p.end_ms, p.step_ms),
@@ -494,6 +497,10 @@ fn register_range_function<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             ("present_over_time", Func::PresentOverTime, false),
             ("stddev_over_time", Func::StddevOverTime, false),
             ("stdvar_over_time", Func::StdvarOverTime, false),
+            ("ts_of_first_over_time", Func::TsOfFirstOverTime, false),
+            ("ts_of_last_over_time", Func::TsOfLastOverTime, false),
+            ("ts_of_min_over_time", Func::TsOfMinOverTime, false),
+            ("ts_of_max_over_time", Func::TsOfMaxOverTime, false),
             ("changes", Func::Changes, false),
             ("resets", Func::Resets, false),
             ("deriv", Func::Deriv, false),
