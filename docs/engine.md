@@ -122,6 +122,10 @@ matching uses evaluated steps, not raw block/ID keys;
 existing whole-grid binary matching is not changed by this evaluator work.
 [`engine-blocks.md`](engine-blocks.md) walks numerical block edges.
 
+`count_values` is the same aggregation with `count` over other rows: a scalar
+function (`count_values.rs`) splits each evaluated row into one per distinct
+value, and the unnested rows carry that value in one more grouping label.
+
 ## Kernel state
 
 A kernel reduces one step's window to a value: `range::evaluate` for a range

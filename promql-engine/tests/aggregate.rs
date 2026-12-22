@@ -188,6 +188,100 @@ fn aggregations_nest() {
     assert_eq!(out[0].values(), [100.0, 100.0]);
 }
 
+/// Every series of `out` as its labels, timestamps and values.
+type Counted<'a> = (Vec<(&'a str, &'a str)>, &'a [i64], &'a [f64]);
+
+fn counted(out: &[Series]) -> Vec<Counted<'_>> {
+    out.iter()
+        .map(|s| (s.labels().collect(), s.timestamps(), s.values()))
+        .collect()
+}
+
+/// The groups follow the values from step to step: at 0s envoy-1 and
+/// envoy-2 both say 1, after that they part, and a value no series holds
+/// at a step has no sample there.
+#[test]
+fn count_values_counts_the_series_at_each_value() {
+    let range = RangeQuery::new(0, 60_000, 30_000);
+    let out = query(r#"count_values("version", http_requests_total)"#, range);
+    assert_eq!(
+        counted(&out),
+        [
+            (vec![("version", "1")], &[0][..], &[2.0][..]),
+            (vec![("version", "100")], &[0, 30_000, 60_000], &[1.0; 3]),
+            (vec![("version", "2")], &[30_000], &[1.0]),
+            (vec![("version", "3")], &[30_000, 60_000], &[1.0, 1.0]),
+            (vec![("version", "5")], &[60_000], &[1.0]),
+        ]
+    );
+    let out = query(
+        r#"count_values by (route) ("version", http_requests_total)"#,
+        RangeQuery::new(0, 0, 30_000),
+    );
+    assert_eq!(
+        counted(&out),
+        [
+            (vec![("route", "/"), ("version", "1")], &[0][..], &[2.0][..]),
+            (vec![("route", "/api"), ("version", "100")], &[0], &[1.0]),
+        ]
+    );
+}
+
+/// The label is written first and grouped on second, so it replaces a
+/// label of that name, and `without` can take it away again.
+#[test]
+fn count_values_writes_its_label_before_it_groups() {
+    let at = RangeQuery::new(0, 0, 30_000);
+    for (q, want) in [
+        // `route` is overwritten whether or not `by` lists it.
+        (
+            r#"count_values by (route) ("route", http_requests_total)"#,
+            vec![(vec![("route", "1")], 2.0), (vec![("route", "100")], 1.0)],
+        ),
+        (
+            r#"count_values without (pod) ("route", http_requests_total)"#,
+            vec![(vec![("route", "1")], 2.0), (vec![("route", "100")], 1.0)],
+        ),
+        (
+            r#"count_values without (pod, v) ("v", http_requests_total)"#,
+            vec![(vec![("route", "/")], 2.0), (vec![("route", "/api")], 1.0)],
+        ),
+        // No `without` keeps a metric name, not even this one.
+        (
+            r#"count_values without (pod, route) ("__name__", http_requests_total)"#,
+            vec![(vec![], 3.0)],
+        ),
+        (
+            r#"count_values("__name__", http_requests_total)"#,
+            vec![
+                (vec![("__name__", "1")], 2.0),
+                (vec![("__name__", "100")], 1.0),
+            ],
+        ),
+        (
+            r#"count_values by (__name__) ("v", http_requests_total > 50)"#,
+            vec![(vec![("__name__", "http_requests_total"), ("v", "100")], 1.0)],
+        ),
+        (r#"count_values("v", no_such_metric)"#, vec![]),
+        // A label by the name of a column of the engine's own.
+        (
+            r#"count_values("samples", http_requests_total > 50)"#,
+            vec![(vec![("samples", "100")], 1.0)],
+        ),
+        (
+            r#"sum(count_values("v", http_requests_total))"#,
+            vec![(vec![], 3.0)],
+        ),
+    ] {
+        let out = query(q, at);
+        let got: Vec<_> = out
+            .iter()
+            .map(|s| (s.labels().collect::<Vec<_>>(), s.values()[0]))
+            .collect();
+        assert_eq!(got, want, "{q}");
+    }
+}
+
 #[test]
 fn parameterized_aggregations_are_named_as_unsupported() {
     let engine = Engine::blocking().unwrap();
@@ -196,10 +290,6 @@ fn parameterized_aggregations_are_named_as_unsupported() {
         (
             "quantile(0.5, http_requests_total)",
             "the quantile aggregation",
-        ),
-        (
-            "count_values(\"v\", http_requests_total)",
-            "the count_values aggregation",
         ),
     ] {
         match engine.range_query(source().as_ref(), q, &RangeQuery::new(0, 0, 30_000)) {
