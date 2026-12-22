@@ -495,23 +495,27 @@ struct CurrentSeries {
     sealed: bool,
 }
 
-/// What a finished series leaves on the stream for the next one: its
-/// sample vectors, emptied. They are not freed between two series of a
-/// batch, so their capacity stays charged until the next series takes them,
-/// or until `emit` or `release` drops them.
+/// What a finished series leaves on the stream for the next one: its label
+/// strings and its sample vectors, emptied. Nothing is freed between two
+/// series of a batch, so their capacity stays charged until the next series
+/// takes them, or until `emit` or `release` drops them.
 #[derive(Default)]
 struct Spare {
+    labels: Vec<String>,
     samples: state::SpareSamples,
 }
 impl Spare {
-    fn size(&self) -> usize {
-        state::spare_samples_heap_size(&self.samples)
+    fn size(&self) -> Result<usize> {
+        state::label_values_heap_size(&self.labels)?
+            .checked_add(state::spare_samples_heap_size(&self.samples))
+            .ok_or_else(charge_overflow)
     }
 }
 
 impl CurrentSeries {
     fn into_spare(self) -> Spare {
         Spare {
+            labels: self.labels.unwrap_or_default(),
             samples: self.fold.into_spare(),
         }
     }
@@ -631,7 +635,7 @@ impl SeriesStream {
     fn size(&self) -> Result<usize> {
         let current = self.current.as_ref().map_or(Ok(0), CurrentSeries::size)?;
         let output = self.output.as_ref().map_or(Ok(0), Output::size)?;
-        let spare = self.spare.size();
+        let spare = self.spare.size()?;
         std::mem::size_of::<Self>()
             .checked_add(self.input_bytes)
             .and_then(|bytes| bytes.checked_add(current))
@@ -798,15 +802,20 @@ impl SeriesStream {
                 }
             }
             if self.current.is_none() {
-                let spare = std::mem::take(&mut self.spare);
+                let Spare {
+                    labels: mut spare_labels,
+                    samples: spare_samples,
+                } = std::mem::take(&mut self.spare);
                 let labels = self.needs_labels().then(|| {
-                    state::copy_label_values(
+                    state::copy_label_values_into(
                         batch
                             .column_by_name(LABELS)
                             .expect("bound source column")
                             .as_struct(),
                         row,
-                    )
+                        &mut spare_labels,
+                    );
+                    spare_labels
                 });
                 let label_bytes = labels
                     .as_ref()
@@ -815,7 +824,7 @@ impl SeriesStream {
                     id: SeriesId::copy(ids, row),
                     fold: state::SeriesFold::with_spare(
                         &self.block.as_ref().expect("open block").context,
-                        spare.samples,
+                        spare_samples,
                     ),
                     labels,
                     label_bytes,

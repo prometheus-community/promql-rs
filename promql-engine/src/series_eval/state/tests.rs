@@ -467,3 +467,64 @@ fn a_series_left_no_vectors_takes_two_slots_at_its_second_sample() {
     samples.push(50, 2., &mut spare);
     assert_eq!(samples.heap_size(), 2 * 16);
 }
+
+fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {
+    StructArray::new(
+        columns
+            .iter()
+            .map(|(name, _)| Field::new(*name, DataType::Utf8View, false))
+            .collect::<Vec<_>>()
+            .into(),
+        columns
+            .iter()
+            .map(|(_, values)| {
+                Arc::new(StringViewArray::from_iter_values(values.iter())) as Arc<dyn Array>
+            })
+            .collect(),
+        None,
+    )
+}
+
+/// What the next series writes over a finished one's label strings: all of
+/// its own value and nothing of the old one, into the old allocation.
+#[test]
+fn label_values_are_written_over_the_strings_of_the_last_series() {
+    let long = "a-job-name-longer-than-the-first";
+    let labels = label_rows(&[
+        ("pod", &["first-long-label-value", "b", ""]),
+        ("job", &["api", long, "x"]),
+    ]);
+    let mut values = Vec::new();
+    copy_label_values_into(&labels, 0, &mut values);
+    assert_eq!(values, ["first-long-label-value", "api"]);
+    let (vector, pod) = (values.as_ptr(), values[0].as_ptr());
+    let capacity = values[0].capacity();
+
+    // One value shorter than what was there, the other longer.
+    copy_label_values_into(&labels, 1, &mut values);
+    assert_eq!(values, ["b", long]);
+    assert_eq!(
+        (values.as_ptr(), values[0].as_ptr(), values[0].capacity()),
+        (vector, pod, capacity)
+    );
+
+    copy_label_values_into(&labels, 2, &mut values);
+    assert_eq!(values, ["", "x"]);
+    assert_eq!(values[0].as_ptr(), pod);
+    // The charge is by capacity, so what the strings keep stays counted.
+    assert!(values[1].capacity() >= long.len());
+    assert_eq!(
+        label_values_heap_size(&values).unwrap(),
+        values.capacity() * std::mem::size_of::<String>() + capacity + values[1].capacity()
+    );
+
+    for row in 0..labels.len() {
+        copy_label_values_into(&labels, row, &mut values);
+        assert_eq!(values, copy_label_values(&labels, row));
+    }
+
+    // The vector follows the schema it is given.
+    copy_label_values_into(&label_rows(&[("pod", &["only"])]), 0, &mut values);
+    assert_eq!(values, ["only"]);
+    assert_eq!(values[0].as_ptr(), pod);
+}

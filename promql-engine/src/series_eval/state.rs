@@ -99,12 +99,23 @@ impl SingleSeriesSamples {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn copy_label_values(labels: &StructArray, row: usize) -> Vec<String> {
-    labels
-        .columns()
-        .iter()
-        .map(|column| column.as_string_view().value(row).to_owned())
-        .collect()
+    let mut values = Vec::new();
+    copy_label_values_into(labels, row, &mut values);
+    values
+}
+
+/// `row`'s label values written over `values`, the strings a finished
+/// series left behind. Each string keeps its allocation, so a series whose
+/// values are no longer than the ones before it allocates nothing here.
+pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &mut Vec<String>) {
+    let columns = labels.columns();
+    values.resize_with(columns.len(), String::new);
+    for (value, column) in values.iter_mut().zip(columns) {
+        value.clear();
+        value.push_str(column.as_string_view().value(row));
+    }
 }
 
 pub(crate) fn label_values_heap_size(values: &Vec<String>) -> Result<usize> {

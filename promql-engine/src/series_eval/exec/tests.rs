@@ -712,6 +712,78 @@ async fn a_finished_series_leaves_its_sample_vectors_to_the_next() {
     }
 }
 
+/// The label strings of a finished series wait for the next one: charged
+/// while they wait, written over where they are, and dropped with the batch
+/// their rows are in, or by `release`.
+#[tokio::test]
+async fn a_finished_series_leaves_its_label_strings_to_the_next() {
+    for binary in [false, true] {
+        let rows: [Row<'_>; 3] = [
+            (BLOCK, 1, "first-long-label-value", &[(590, 1.)]),
+            (BLOCK, 2, "b", &[(590, 2.)]),
+            (BLOCK, 3, "c", &[(590, 3.)]),
+        ];
+        let source = Raw(vec![batch(&rows, binary)]);
+        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 8);
+
+        let first = batch(&rows[..1], binary);
+        stream.input_bytes = first.get_array_memory_size();
+        stream.update(&first, 0).unwrap();
+        let strings = stream.current.as_ref().unwrap().labels.as_ref().unwrap();
+        let (pointer, capacity) = (strings[0].as_ptr(), strings[0].capacity());
+        assert!(stream.finish_series().unwrap());
+        assert!(stream.current.is_none());
+        assert_eq!(stream.spare.labels, ["first-long-label-value"]);
+        assert_eq!(stream.spare.labels[0].as_ptr(), pointer);
+        assert_charged(&stream);
+
+        let second = batch(&rows[1..2], binary);
+        stream.input_bytes = second.get_array_memory_size();
+        stream.update(&second, 0).unwrap();
+        assert!(stream.spare.labels.is_empty());
+        let strings = stream.current.as_ref().unwrap().labels.as_ref().unwrap();
+        assert_eq!(strings, &["b"]);
+        assert_eq!(
+            (strings[0].as_ptr(), strings[0].capacity()),
+            (pointer, capacity)
+        );
+        assert_charged(&stream);
+        assert!(stream.finish_series().unwrap());
+        assert_eq!(stream.spare.labels[0].as_ptr(), pointer);
+
+        // Charged while they wait: without them the stream owes that less.
+        let waiting = state::label_values_heap_size(&stream.spare.labels).unwrap();
+        assert!(waiting >= capacity);
+        let charged = stream.reservation.size();
+        let strings = std::mem::take(&mut stream.spare.labels);
+        stream.charge(0).unwrap();
+        assert_eq!(charged - stream.reservation.size(), waiting);
+        stream.spare.labels = strings;
+        stream.charge(0).unwrap();
+
+        // The batch their rows are in takes them along.
+        let output = stream.emit().unwrap();
+        let pods = output.column(0).as_struct().column(0).as_string_view();
+        assert_eq!(
+            pods.iter().collect::<Vec<_>>(),
+            [Some("first-long-label-value"), Some("b")]
+        );
+        assert!(stream.spare.labels.is_empty());
+        assert_charged(&stream);
+
+        let third = batch(&rows[2..], binary);
+        stream.input_bytes = third.get_array_memory_size();
+        stream.update(&third, 0).unwrap();
+        assert!(stream.finish_series().unwrap());
+        assert_eq!(stream.spare.labels, ["c"]);
+        stream.release();
+        assert!(stream.spare.labels.is_empty());
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
 #[tokio::test]
 async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "first", &[(590, 1.)])], true)]);
