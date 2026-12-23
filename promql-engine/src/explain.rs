@@ -690,9 +690,9 @@ fn render_absent_call<A: Arg>(name: &str, args: &[A], single_scan: bool) -> Opti
 
 /// `promql_aggregate(samples, '<op>', start, end, step)` as
 /// `<op>(samples, START..END step STEP)`. No `topk`/`quantile` parameter:
-/// `plan.rs`'s `aggregate` rejects an aggregation with a parameter as
-/// unsupported before planning reaches here, so the call has exactly
-/// these five positional arguments.
+/// `plan.rs`'s `aggregate` rejects those as unsupported before planning
+/// reaches here, and `count_values`' label is written below its `count`, so
+/// the call has exactly these five positional arguments.
 fn render_aggregate_op<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
     if args.len() != 5 {
         return None;

@@ -186,3 +186,29 @@ fn without_resolves_to_the_remaining_keys_at_plan_time() {
         query
     );
 }
+
+/// `count_values` is a `count` over rows split by value: the split and the
+/// unnest sit between the selector and the aggregate, and the value label is
+/// one more group key. The store hears `func=count_values` and `by (job)`,
+/// not the label the query invents.
+#[test]
+fn count_values_is_a_count_over_split_rows() {
+    let case = Case::new(
+        RANGE,
+        &[
+            r#"build_info{job="api", pod="api-1"} 0"#,
+            r#"build_info{job="web", pod="web-1"} 0"#,
+        ],
+    );
+    let query = r#"count_values by (job) ("version", build_info)"#;
+    assert_snapshot!(
+        "count_values_is_a_count_over_split_rows",
+        case.plan(query),
+        query
+    );
+    assert_snapshot!(
+        "count_values_is_a_count_over_split_rows_physical",
+        case.physical(query),
+        query
+    );
+}

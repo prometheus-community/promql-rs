@@ -1,0 +1,13 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "count_values by (job) (\"version\", build_info)"
+---
+Projection: labels{job: __group__job, version: __group__version}
+  Aggregate: count by (job, version) (samples, 600000..1200000 step 30s) per block
+    Projection: labels{__name__, job, pod, version: __split__.value}, __split__.samples
+      SubqueryAlias: count_values_0
+        Unnest: lists[__split__|depth=1] structs[]
+          Projection: labels, promql_split_values(samples) AS __split__, block_start, block_end
+            Projection: labels, samples, block_start, block_end
+              SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+                TableScan: build_info

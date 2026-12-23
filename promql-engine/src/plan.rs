@@ -39,6 +39,7 @@ use std::time::Duration;
 use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable};
+use datafusion::functions::core::expr_fn::get_field;
 use datafusion::functions::string::expr_fn::concat_ws;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
@@ -51,6 +52,7 @@ use crate::absent;
 use crate::aggregate::{self, Op};
 use crate::binary;
 use crate::buffer::Kernel;
+use crate::count_values;
 use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
 use crate::error::EngineError;
@@ -61,7 +63,7 @@ use crate::params::{step_count, Params, Reach};
 use crate::range::{Boundary, Func, RangeOp};
 use crate::relabel;
 use crate::selector;
-use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES};
+use crate::series::{Block, Series, BLOCK_END, BLOCK_START, LABELS, SAMPLES, VALUE};
 use crate::series_eval::SeriesEval;
 use crate::sort;
 use crate::source::{Grouping, SelectHints, SelectorTable, SeriesSource};
@@ -70,6 +72,10 @@ use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
 
 const CLEANUP_STAGE: &str = "cleanup";
+
+/// The column [`count_values::call`] lands in, between the split and the
+/// projection that takes it apart.
+const SPLIT: &str = "__split__";
 
 /// Whether the result order is the root sort's, read through the cleanup
 /// [`Planner::cleanup`] stacks over it.
@@ -269,7 +275,8 @@ fn check_expr(expr: &Expr) -> Result<(), EngineError> {
             if let Some(param) = &a.param {
                 check_expr(param)?;
             }
-            check_expr(&a.expr)
+            check_expr(&a.expr)?;
+            check_aggregate(a)
         }
         Expr::Call(c) => c.args.iter().try_for_each(check_expr),
         Expr::MatrixSelector(ms) => check_expr(&ms.vector_selector),
@@ -281,6 +288,21 @@ fn check_expr(expr: &Expr) -> Result<(), EngineError> {
         | Expr::NumberLiteral(_)
         | Expr::StringLiteral(_)
         | Expr::Duration(_) => Ok(()),
+    }
+}
+
+/// Upstream's `checkAST` arm for an aggregation (`promql/parser/parse.go` at
+/// ccdfcea8), for the one operator with a parameter this engine plans.
+fn check_aggregate(a: &AggregateExpr) -> Result<(), EngineError> {
+    let Some(param) = a.param.as_ref().filter(|_| a.op == ItemType::CountValues) else {
+        return Ok(());
+    };
+    match value_type(param) {
+        ValueType::String => Ok(()),
+        other => Err(EngineError::Query(format!(
+            "expected type string in aggregation parameter, got {}",
+            other.as_str()
+        ))),
     }
 }
 
@@ -1705,6 +1727,9 @@ impl Planner<'_> {
     }
 
     async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        if agg.op == ItemType::CountValues {
+            return self.count_values(agg).await;
+        }
         let op = Op::from_token(agg.op)
             .ok_or_else(|| EngineError::Unsupported(format!("the {} aggregation", agg.op)))?;
         if agg.param.is_some() {
@@ -1713,6 +1738,18 @@ impl Planner<'_> {
                 agg.op
             )));
         }
+        let input = self.aggregated(agg, op.as_str()).await?;
+        self.group(input, op, &agg.grouping, agg.without)
+    }
+
+    /// The vector an aggregation folds, planned with what the aggregation
+    /// tells the store and the operators below it. `name` is the operator
+    /// the user wrote.
+    async fn aggregated(
+        &mut self,
+        agg: &AggregateExpr,
+        name: &str,
+    ) -> Result<Planned, EngineError> {
         // `without` names what to drop, so it says nothing about which
         // labels a store may stop reading; only `by` does, and upstream's
         // `extractGroupsFromPath` hints on that alone.
@@ -1720,20 +1757,91 @@ impl Planner<'_> {
             labels: agg.grouping.clone(),
             by: true,
         });
-        let input = self
-            .expr(
-                &agg.expr,
-                Above {
-                    func: Some(op.as_str()),
-                    grouping: grouping.as_ref(),
-                    // Every aggregation planned here answers with its group
-                    // labels only.
-                    reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
-                },
-            )
-            .await?;
+        self.expr(
+            &agg.expr,
+            Above {
+                func: Some(name),
+                grouping: grouping.as_ref(),
+                // Every aggregation planned here answers with its group
+                // labels only.
+                reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
+            },
+        )
+        .await
+    }
 
-        let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
+    /// `aggregationCountValues` (`promql/engine.go` at ccdfcea8): the value
+    /// written into a label, over whatever was there, and then a `count`
+    /// that groups on it too.
+    ///
+    /// The label is written before the grouping is applied, as upstream
+    /// does, because the grouping can name it: `by` keeps it either way, and
+    /// a `without` that lists it, or a `__name__` under any `without`, drops
+    /// it again and counts the group whole.
+    async fn count_values(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        let label = agg
+            .param
+            .as_deref()
+            .and_then(string_literal)
+            .expect("check_aggregate holds count_values to a string literal");
+        // `IsValidLabelName` under UTF-8 validation, which a Rust string has
+        // already passed but for the empty one.
+        if label.is_empty() {
+            return Err(EngineError::Query("invalid label name \"\"".into()));
+        }
+        let input = self.aggregated(agg, "count_values").await?;
+
+        // Upstream's output samples carry no `DropName`, so a metadata label
+        // `by` names stays even where the input was marked to lose it.
+        let mut label_names = input.label_names;
+        label_names.retain(|name| name != DROP_NAME && name != label);
+        let mut pairs: Vec<_> = label_names
+            .iter()
+            .map(|name| (name.clone(), labels::field(&label_names, name)))
+            .collect();
+        pairs.push((label.to_string(), get_field(col(SPLIT), VALUE)));
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        label_names = pairs.iter().map(|(name, _)| name.clone()).collect();
+
+        let stage = self.stage("count_values");
+        let plan = LogicalPlanBuilder::from(input.plan)
+            .project(vec![
+                col(LABELS),
+                count_values::call(col(SAMPLES)).alias(SPLIT),
+                col(BLOCK_START),
+                col(BLOCK_END),
+            ])?
+            .unnest_column(SPLIT)?
+            .alias(stage)?
+            .project(vec![
+                labels::call(pairs).alias(LABELS),
+                get_field(col(SPLIT), SAMPLES).alias(SAMPLES),
+                col(BLOCK_START),
+                col(BLOCK_END),
+            ])?
+            .build()?;
+        let split = Planned {
+            plan,
+            label_names,
+            marked: false,
+        };
+        let mut grouping = agg.grouping.clone();
+        if !agg.without {
+            grouping.push(label.to_string());
+        }
+        self.group(split, Op::Count, &grouping, agg.without)
+    }
+
+    /// `op` over the rows of `input` that agree on the labels `grouping`
+    /// leaves, per block.
+    fn group(
+        &self,
+        input: Planned,
+        op: Op,
+        grouping: &[String],
+        without: bool,
+    ) -> Result<Planned, EngineError> {
+        let keys = labels::group_keys(&input.label_names, grouping, without);
         // The block leads the key, so each group is one block's partials
         // and leaves when the block does.
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
@@ -2351,18 +2459,40 @@ mod tests {
             let query = format!("{op} by (pod) (up)");
             assert!(plan_of(&query, range).await.is_ok(), "{query}");
         }
-        for op in [
-            "topk",
-            "bottomk",
-            "quantile",
-            "count_values",
-            "limitk",
-            "limit_ratio",
-        ] {
+        for op in ["topk", "bottomk", "quantile", "limitk", "limit_ratio"] {
             let query = format!("{op}(1, up)");
             let err = plan_of(&query, range).await.unwrap_err();
             assert!(matches!(err, EngineError::Unsupported(_)), "{query}: {err}");
             assert!(err.to_string().contains(op), "{query}: {err}");
+        }
+    }
+
+    /// `count_values` takes a label name, not a number, and any non-empty
+    /// string is one. Both refusals are upstream's words.
+    #[tokio::test]
+    async fn count_values_needs_a_label_name() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for query in [
+            r#"count_values("v", up)"#,
+            r#"count_values((("v")), up)"#,
+            r#"count_values by (pod) ("a label", up)"#,
+        ] {
+            assert!(plan_of(query, range).await.is_ok(), "{query}");
+        }
+        for (query, message) in [
+            (
+                "count_values(1, up)",
+                "expected type string in aggregation parameter, got scalar",
+            ),
+            (
+                "sum(count_values(up, up))",
+                "expected type string in aggregation parameter, got instant vector",
+            ),
+            (r#"count_values("", up)"#, r#"invalid label name """#),
+        ] {
+            let err = plan_of(query, range).await.unwrap_err();
+            assert!(matches!(err, EngineError::Query(_)), "{query}: {err}");
+            assert_eq!(err.to_string(), message, "{query}");
         }
     }
 

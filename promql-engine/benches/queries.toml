@@ -80,6 +80,13 @@ expr = "sum by (job) (http_requests_total)"
 kernel = "Aggregate: sum by (job)"
 
 [[query]]
+name = "count_values_by_job"
+expr = 'count_values by (job) ("value", changes(http_requests_total[5m]))'
+kernel = ['promql_split_values(', 'Aggregate: count by (job, value)']
+# Over `changes`, whose few distinct values are what the operator is for. The
+# bare counters never repeat a value, so they would time the group table.
+
+[[query]]
 name = "avg_by_job"
 expr = "avg by (job) (http_requests_total)"
 kernel = "Aggregate: avg by (job)"

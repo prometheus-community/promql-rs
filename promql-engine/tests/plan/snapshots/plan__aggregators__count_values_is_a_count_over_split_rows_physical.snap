@@ -1,0 +1,13 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "count_values by (job) (\"version\", build_info)"
+---
+ProjectionExec: expr=[labels{job: __group__job@2, version: __group__version@3}, samples@4, block_start@0, block_end@1]
+  AggregateExec: mode=SinglePartitioned, gby=[block_start@1, block_end@2, __datafusion_extracted_1@3 as __group__job, __datafusion_extracted_2@4 as __group__version], aggr=[count(samples@0, 600000..1200000 step 30s)], group_clustering_mode=Partial([0])
+    ProjectionExec: expr=[__split__@1.samples as samples, block_start@2, block_end@3, __common_expr_8@0.job as __datafusion_extracted_1, __common_expr_8@0.version as __datafusion_extracted_2]
+      ProjectionExec: expr=[labels@0{__name__, job, pod, version: __split__@1.value} as __common_expr_8, __split__@1, block_start@2, block_end@3]
+        UnnestExec
+          ProjectionExec: expr=[labels@0, promql_split_values(samples@1) as __split__, block_start@2, block_end@3]
+            SeriesEvalExec: kernel=Selector(Value), grid=Params { start_ms: 600000, end_ms: 1200000, step_ms: 30000, window_ms: 300000, offset_ms: 0, at_ms: None }
+              SeriesSetExec: build_info 300000..1200000 window=5m step=30s func=count_values by=(job), partitioning=UnknownPartitioning(1)
+                DataSourceExec: partitions=1, partition_sizes=[1]

@@ -58,9 +58,9 @@ use crate::series;
 
 pub const NAME: &str = "promql_aggregate";
 
-/// The aggregation operators this function implements. PromQL's others
-/// (`topk`, `quantile`, `count_values`, …) produce per-series or
-/// per-value output and get their own treatment later.
+/// The aggregation operators this function implements. `count_values` is
+/// [`Op::Count`] over rows [`crate::count_values`] split by value. PromQL's
+/// others (`topk`, `quantile`, …) get their own treatment later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Sum,
