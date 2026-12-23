@@ -225,6 +225,10 @@ impl Engine {
             .with_default_features()
             .with_config(config)
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            // Idle while the leaf-expression pushdown is off. It folds the
+            // copies the pushdown makes, without which a source is not asked
+            // for narrower labels.
+            .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_udf(labels::udf());
