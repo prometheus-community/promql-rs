@@ -49,6 +49,7 @@ pub(crate) fn evaluate(op: RangeOp, w: &Window, step: i64, emit: &mut impl FnMut
 /// The functions `AnchoredSafeFunctions` and `SmoothedSafeFunctions`
 /// admit. The planner rejects every other pairing before it builds a
 /// [`RangeOp::Bounded`].
+#[inline]
 fn bounded(func: Func, boundary: Boundary, w: &Window) -> Option<f64> {
     let smoothed = boundary == Boundary::Smoothed;
     match func {
@@ -98,6 +99,7 @@ fn pick_first_sample_index(w: &Window, boundary: Boundary) -> Option<usize> {
 /// at the window's bounds. `anchored` takes the last sample at or before
 /// the start as the left value; `smoothed` interpolates both bounds from
 /// the samples that straddle them.
+#[inline]
 fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) -> Option<f64> {
     let (ts, vs, range_start, range_end) = (w.ts, w.vs, w.range_start, w.range_end);
     let mut last = ts.len() - 1;
@@ -146,6 +148,7 @@ fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) ->
 /// `pickOrInterpolateLeft` without start timestamps: the value at the
 /// window start. `first` is the last sample at or before it, or the
 /// first sample when none is.
+#[inline]
 fn pick_or_interpolate_left(
     ts: &[i64],
     vs: &[f64],
@@ -169,6 +172,7 @@ fn pick_or_interpolate_left(
 
 /// `pickOrInterpolateRight` without start timestamps: the value at the
 /// window end. Only `smoothed` can have `last` past the end.
+#[inline]
 fn pick_or_interpolate_right(
     ts: &[i64],
     vs: &[f64],
@@ -359,6 +363,7 @@ pub(crate) fn advance_extended_at(
 /// `extrapolatedRate`'s running sum, which `extendedRate` does not
 /// compute: it reads two bounds and sweeps only the samples between
 /// them for resets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_extended(
     it: &mut WindowBuffer,
     context: &EvalContext,
@@ -367,6 +372,54 @@ pub(crate) fn advance_extended(
     op: RangeOp,
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
+) {
+    // Hoist `op` dispatch out of the step loop so each kernel avoids the
+    // per-step `RangeOp` match and out-of-line `evaluate` call.
+    match op {
+        RangeOp::Bounded(func, boundary) => match func {
+            Func::Rate | Func::Increase | Func::Delta => {
+                let smoothed = boundary == Boundary::Smoothed;
+                let is_counter = func != Func::Delta;
+                let is_rate = func == Func::Rate;
+                advance_extended_with(it, context, ts, vs, budget, |w, step| {
+                    if let Some(v) = extended_rate(w, smoothed, is_counter, is_rate) {
+                        emit(step, v);
+                    }
+                });
+            }
+            _ => advance_extended_with(it, context, ts, vs, budget, |w, step| {
+                if let Some(v) = bounded(func, boundary, w) {
+                    emit(step, v);
+                }
+            }),
+        },
+        RangeOp::Smooth => advance_extended_with(it, context, ts, vs, budget, |w, step| {
+            if let Some(v) = smooth(w) {
+                emit(step, v);
+            }
+        }),
+        RangeOp::Extend(boundary) => {
+            let smoothed = boundary == Boundary::Smoothed;
+            advance_extended_with(it, context, ts, vs, budget, |w, _| {
+                for (t, v) in extend_floats(w, smoothed) {
+                    emit(t, v);
+                }
+            });
+        }
+        RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_) => {
+            unreachable!("not handled by advance_extended: {op:?}")
+        }
+    }
+}
+
+#[inline]
+fn advance_extended_with(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    budget: &mut WorkBudget,
+    mut eval_step: impl FnMut(&Window, i64),
 ) {
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
@@ -388,12 +441,12 @@ pub(crate) fn advance_extended(
             break;
         }
         let range = samples.range();
-        evaluate(
-            op,
-            &sb.window(&ts[range.clone()], &vs[range], p.window_ms),
-            grid.ts(),
-            &mut emit,
-        );
+        if !range.is_empty() {
+            eval_step(
+                &sb.window(&ts[range.clone()], &vs[range], p.window_ms),
+                grid.ts(),
+            );
+        }
         budget.account_kernel(samples.len());
         grid.advance();
     }
