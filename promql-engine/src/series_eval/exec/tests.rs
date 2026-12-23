@@ -1,6 +1,6 @@
 use super::*;
 use crate::params::Reach;
-use crate::{Engine, EngineError, RangeQuery, SelectHints, SeriesSource};
+use crate::{Engine, EngineError, EngineOptions, RangeQuery, SelectHints, SeriesSource};
 use async_trait::async_trait;
 use datafusion::arrow::array::{
     FixedSizeBinaryArray, Float64Array, ListArray, StringViewArray, StructArray,
@@ -110,7 +110,9 @@ fn batch(rows: &[Row<'_>], binary: bool) -> RecordBatch {
     .unwrap()
 }
 async fn plan(source: &Raw, query: &str, range: &RangeQuery) -> Arc<dyn ExecutionPlan> {
-    let plan = Engine::new()
+    // Every gate open: some of `KERNEL_NAMES` are experimental functions.
+    let options = EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all());
+    let plan = Engine::with_options(options)
         .prepare_async(source, query, range)
         .await
         .unwrap()
@@ -681,7 +683,7 @@ async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
-const KERNEL_NAMES: [&str; 19] = [
+const KERNEL_NAMES: [&str; 20] = [
     "selector",
     "timestamp",
     "rate",
@@ -699,6 +701,7 @@ const KERNEL_NAMES: [&str; 19] = [
     "present_over_time",
     "stddev_over_time",
     "stdvar_over_time",
+    "mad_over_time",
     "changes",
     "resets",
 ];
@@ -832,7 +835,7 @@ async fn all_kernels_and_modifiers_have_independent_nonempty_literal_answers() {
                     "count_over_time" => 3.,
                     "present_over_time" => 1.,
                     "rate" | "increase" | "delta" | "irate" | "idelta" | "stddev_over_time"
-                    | "stdvar_over_time" | "changes" | "resets" => 0.,
+                    | "stdvar_over_time" | "mad_over_time" | "changes" | "resets" => 0.,
                     _ => unreachable!(),
                 };
                 let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));

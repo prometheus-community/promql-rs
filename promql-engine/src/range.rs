@@ -27,6 +27,7 @@ pub enum Func {
     PresentOverTime,
     StddevOverTime,
     StdvarOverTime,
+    MadOverTime,
     Changes,
     Resets,
     Deriv,
@@ -50,6 +51,7 @@ impl Func {
             "present_over_time" => Func::PresentOverTime,
             "stddev_over_time" => Func::StddevOverTime,
             "stdvar_over_time" => Func::StdvarOverTime,
+            "mad_over_time" => Func::MadOverTime,
             "changes" => Func::Changes,
             "resets" => Func::Resets,
             "deriv" => Func::Deriv,
@@ -74,6 +76,7 @@ impl Func {
             Func::PresentOverTime => "present_over_time",
             Func::StddevOverTime => "stddev_over_time",
             Func::StdvarOverTime => "stdvar_over_time",
+            Func::MadOverTime => "mad_over_time",
             Func::Changes => "changes",
             Func::Resets => "resets",
             Func::Deriv => "deriv",
@@ -92,6 +95,7 @@ impl Func {
             | Self::MaxOverTime
             | Self::StddevOverTime
             | Self::StdvarOverTime
+            | Self::MadOverTime
             | Self::Changes
             | Self::Resets
             | Self::Deriv => samples,
@@ -197,7 +201,7 @@ impl PureWindowOp {
     }
     fn evaluate(self, w: &Window, scratch: &mut Vec<f64>) -> Option<f64> {
         match self {
-            Self::Func(func) => evaluate(func, w),
+            Self::Func(func) => evaluate(func, w, scratch),
             Self::QuantileOverTime(phi) => quantile_over_time(w, f64::from_bits(phi), scratch),
         }
     }
@@ -214,7 +218,10 @@ pub struct Window<'a> {
 }
 
 /// Apply `func` to one window. `None` is "no sample at this step".
-pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
+///
+/// `scratch` is for a function that has to reorder the window's values. It
+/// is overwritten, never read, so one buffer serves every step.
+pub fn evaluate(func: Func, w: &Window, scratch: &mut Vec<f64>) -> Option<f64> {
     if w.ts.is_empty() {
         return None;
     }
@@ -243,6 +250,7 @@ pub fn evaluate(func: Func, w: &Window) -> Option<f64> {
         Func::PresentOverTime => Some(1.0),
         Func::StddevOverTime => Some(math::variance_of(w.vs).sqrt()),
         Func::StdvarOverTime => Some(math::variance_of(w.vs)),
+        Func::MadOverTime => Some(mad_over_time(w.vs, scratch)),
         Func::Changes => Some(
             w.vs.windows(2)
                 .filter(|p| p[1] != p[0] && !(p[1].is_nan() && p[0].is_nan()))
@@ -324,6 +332,25 @@ pub fn quantile_over_time(w: &Window, phi: f64, scratch: &mut Vec<f64>) -> Optio
     scratch.clear();
     scratch.extend_from_slice(w.vs);
     Some(math::quantile(phi, scratch))
+}
+
+/// `funcMadOverTime` in Prometheus (`promql/functions.go` at ccdfcea8): the
+/// median of the absolute deviations from the median.
+///
+/// The NaN check is upstream's and not redundant: [`math::quantile`] sorts a
+/// NaN below every number, so the median of `[NaN, 3, 5]` would be 3 and the
+/// NaN would go unnoticed.
+fn mad_over_time(vs: &[f64], scratch: &mut Vec<f64>) -> f64 {
+    if vs.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(vs);
+    let median = math::quantile(0.5, scratch);
+    for v in scratch.iter_mut() {
+        *v = (*v - median).abs();
+    }
+    math::quantile(0.5, scratch)
 }
 
 /// `result` in `extrapolatedRate`: the span of the window plus, for a
@@ -1152,6 +1179,53 @@ mod tests {
         assert_eq!(first([stale, 2.0, 9.0, 3.0]), 2.0);
     }
 
+    /// `funcMadOverTime`: an even window interpolates both medians, and the
+    /// sample order does not matter. One NaN anywhere answers NaN, where a
+    /// median over NaN-first order would still find a number, and a stale
+    /// marker is not a sample.
+    #[test]
+    fn mad_over_time_is_the_median_deviation_from_the_median() {
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let mad = |vs: &[f64]| {
+            let ts: Vec<i64> = (1..=vs.len() as i64).map(|i| i * 30 * S).collect();
+            run(Func::MadOverTime, &ts, vs, at_5m())[0].1
+        };
+        assert_eq!(mad(&[4.0, 6.0, 2.0, 1.0, 999.0, 1.0, 2.0]), 1.0);
+        // Median 3.5, deviations 0.5, 0.5, 1.5, 1.5, 2.5, 2.5.
+        assert_eq!(mad(&[6.0, 1.0, 5.0, 2.0, 4.0, 3.0]), 1.5);
+        // Median 2.5, deviations 0.5, 0.5, 1.5, 7.5.
+        assert_eq!(mad(&[10.0, 1.0, 3.0, 2.0]), 1.0);
+        assert_eq!(mad(&[7.0]), 0.0);
+        assert_eq!(mad(&[stale, 7.0, 9.0]), 1.0);
+        for vs in [[nan, 3.0, 5.0], [3.0, nan, 5.0], [3.0, 5.0, nan]] {
+            assert!(mad(&vs).is_nan(), "{vs:?}");
+        }
+        // One infinity is an outlier; as the median it leaves Inf - Inf.
+        assert_eq!(mad(&[1.0, 2.0, inf]), 1.0);
+        assert!(mad(&[inf, inf, 1.0]).is_nan());
+    }
+
+    /// The scratch is one buffer for the whole series: a step must not see
+    /// what the longer window before it left there.
+    #[test]
+    fn mad_over_time_does_not_read_the_last_steps_scratch() {
+        let ts = [30 * S, 60 * S, 90 * S, 300 * S];
+        let vs = [1.0, 50.0, 100.0, 8.0];
+        let p = Params {
+            start_ms: 90 * S,
+            end_ms: 300 * S,
+            step_ms: 210 * S,
+            window_ms: 2 * M,
+            ..at_5m()
+        };
+        assert_eq!(
+            run(Func::MadOverTime, &ts, &vs, p),
+            [(90 * S, 49.0), (300 * S, 0.0)]
+        );
+    }
+
     /// The window's edges decide what the variance sees: a single sample is
     /// exactly 0, not "no sample", and a step with an empty window answers
     /// nothing rather than NaN.
@@ -1238,7 +1312,7 @@ mod tests {
     /// recomputes both bounds per step with `partition_point`, so it
     /// pins each walk against an independent oracle rather than
     /// against itself.
-    const ALL: [Func; 18] = [
+    const ALL: [Func; 19] = [
         Func::Rate,
         Func::Increase,
         Func::Delta,
@@ -1254,6 +1328,7 @@ mod tests {
         Func::PresentOverTime,
         Func::StddevOverTime,
         Func::StdvarOverTime,
+        Func::MadOverTime,
         Func::Changes,
         Func::Resets,
         Func::Deriv,
@@ -1321,7 +1396,7 @@ mod tests {
                 range_end,
                 range_ms: p.window_ms,
             };
-            if let Some(v) = evaluate(func, &w) {
+            if let Some(v) = evaluate(func, &w, &mut Vec::new()) {
                 out.push((step, v));
             }
         }

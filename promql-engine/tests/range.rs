@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use promql_engine::{Engine, EngineError, MemorySeriesSource, RangeQuery, Series};
-use promql_parser::SeriesDescription;
+use promql_engine::{Engine, EngineError, EngineOptions, MemorySeriesSource, RangeQuery, Series};
+use promql_parser::{ParserOptions, SeriesDescription};
 
 fn load(lines: &[&str]) -> Vec<SeriesDescription> {
     lines
@@ -26,6 +26,17 @@ fn source() -> Arc<MemorySeriesSource> {
 
 fn query(q: &str, range: RangeQuery) -> Vec<Series> {
     let batches = Engine::blocking()
+        .unwrap()
+        .range_query(source().as_ref(), q, &range)
+        .unwrap();
+    promql_engine::series::decode(&batches).unwrap()
+}
+
+/// [`query`] with the experimental functions' gate open.
+fn experimental(q: &str, range: RangeQuery) -> Vec<Series> {
+    let functions = ParserOptions::new().with_experimental_functions(true);
+    let options = EngineOptions::new().with_parser_options(functions);
+    let batches = Engine::blocking_with_options(options)
         .unwrap()
         .range_query(source().as_ref(), q, &range)
         .unwrap();
@@ -91,6 +102,21 @@ fn first_and_last_over_time_keep_the_metric_name() {
         // At t=0 the window holds one sample, so first and last agree.
         assert_eq!(out[0].values(), [1.0], "{func}");
     }
+}
+
+#[test]
+fn mad_over_time_answers_the_median_deviation_without_the_name() {
+    // Ten samples, 2..=11: median 6.5, deviations 0.5 to 4.5 in pairs.
+    let out = experimental(
+        "mad_over_time(http_requests_total[5m])",
+        RangeQuery::new(300_000, 300_000, 30_000),
+    );
+    assert_eq!(
+        out[0].labels().collect::<Vec<_>>(),
+        vec![("pod", "envoy-1")]
+    );
+    assert_eq!(out[0].timestamps(), [300_000]);
+    assert_eq!(out[0].values(), [2.5]);
 }
 
 #[test]
