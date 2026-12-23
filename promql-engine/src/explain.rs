@@ -584,10 +584,10 @@ fn render_get_field<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
 }
 
 /// `get_field(promql_labels(…, 'job', get_field(labels, 'job'), …), 'job')`
-/// as `labels.job`. DataFusion builds this when it extracts a group key
-/// through a projection that rebuilt the labels: every key then spells out
-/// the whole struct, dozens of labels each on a wide store, to read one
-/// field back.
+/// as `labels.job`. DataFusion's physical optimizer builds this where it
+/// merges two projections that each rebuild `labels`, which it does while
+/// the struct is read once, as under `abs(abs(x))` over series left with a
+/// single label.
 ///
 /// Printing the field alone is exact only because the value is read
 /// straight out of the canonical `labels` column: `promql_labels` then
@@ -918,7 +918,7 @@ fn output_entry(e: &Arc<dyn PhysicalExpr>, alias: &str, drop_series_aliases: boo
 /// Masking every name to one blank would fold all three alike.
 ///
 /// What it cannot see is a pairing between names that differ by design,
-/// such as `__datafusion_extracted_1@3 as __group__a`; a run of those
+/// such as `labels@0.a as __group__a`; a run of those
 /// folds even when one pair in its middle is wrong.
 fn shape_of(e: &Arc<dyn PhysicalExpr>, alias: Option<&str>) -> String {
     let mut names: Vec<String> = Vec::new();

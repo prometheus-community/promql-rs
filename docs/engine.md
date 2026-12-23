@@ -256,6 +256,15 @@ and file-scan repartitioning stay off: a raw-row or byte-range split can cut
 through an identity. Parallelism below evaluation is the source's partition
 count and `SelectHints.shard`, never `target_partitions`.
 
+DataFusion's leaf-expression pushdown is off. It would move each
+`get_field(labels, k)` towards the source by substituting the projection that
+built `labels` for the column. Every operator that rebuilds `labels`
+(`label_replace`, an elementwise function, unary minus, arithmetic or a
+comparison with a scalar) reads each field from the struct below with
+`get_field`, so a stack of them multiplies the expression by the label count at
+each level. Planning then takes time and memory exponential in the depth. The price is that
+the keys of a grouped aggregation do not reach the source as a projection.
+
 ## Delayed name removal
 
 Prometheus runs `promqltest` with `EnableDelayedNameRemoval`: an operator

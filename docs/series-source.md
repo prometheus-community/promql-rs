@@ -183,6 +183,11 @@ resets the private source plan, including stateful exchanges.
 
 `SeriesSetExec` forwards `try_swapping_with_projection` to the store. A source
 may narrow `labels` without changing `series_id`, or return `Ok(None)`.
+A grouped aggregation's keys do not reach the store as a projection, since
+DataFusion's leaf-expression pushdown is off
+([`engine.md`](engine.md#physical-properties-and-session-flags)). The store is
+asked to drop only the labels the plan itself rebuilds away, such as `__name__`
+under `rate`, or every label under an ungrouped `count`.
 An accepted plan must match the projected schema exactly and keep the original
 partition count: parent operators may already depend on that width.
 

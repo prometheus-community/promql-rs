@@ -48,6 +48,21 @@ fn an_elementwise_function_over_a_selector() {
     );
 }
 
+/// With one label left after __name__, DataFusion's physical optimizer
+/// merges the two projections, building the second struct over a read of
+/// the first. It prints as the field it reads, not as that struct spelled
+/// out.
+#[test]
+fn stacked_elementwise_functions_over_a_single_label() {
+    let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
+    let query = "abs(abs(temperature))";
+    assert_snapshot!(
+        "stacked_elementwise_functions_over_a_single_label_physical",
+        case.physical(query),
+        query
+    );
+}
+
 /// vector(s) asks no store: it is the scalar's value under an empty label
 /// set, which is the table a scalar plan already is.
 #[test]
