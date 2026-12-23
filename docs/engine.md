@@ -195,11 +195,12 @@ block. There is no per-fold Arrow result array.
 Within an output batch a finished identity hands its result vectors and owned
 label strings, emptied, to the identity that follows it, which fills them in
 place: only a result or label value longer than any before it in the batch
-allocates. The stream holds nothing between identities. Before a batch's
-arrays are charged, the identity under way drops handed vectors it has not
-written to, a sealed result keeps at most twice its samples and a label string
-at most twice its value, so one long identity does not leave its capacity with
-the batches after it.
+allocates. The stream holds nothing between identities, and an identity closed
+at a block edge or at the end of the input is freed and uncharged at once.
+Before a batch's arrays are charged, the identity under way, sealed or still
+being filled, keeps at most twice the samples it holds, none or one going back
+inline, and a label string at most twice its value, so one long identity does
+not leave its capacity with the batches after it.
 
 Only one identity's numerical history is retained per source partition,
 independent of selection cardinality. History and sweep capacity are

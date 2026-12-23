@@ -848,6 +848,99 @@ async fn a_series_held_back_by_a_full_batch_keeps_only_its_own_samples() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
+/// A finished series hands its buffers only to a next series of its
+/// block. Closed at a block edge or with nothing after it, it is freed at
+/// once and the charge follows, so a batch's arrays are not built beside a
+/// series that is gone.
+#[tokio::test]
+async fn a_series_with_no_successor_in_its_block_is_freed_and_uncharged_at_once() {
+    let rows: [Row<'_>; 2] = [
+        (BLOCK, 1, "first-long-label-value", &[(590, 1.), (800, 5.)]),
+        (block(1_000, 2_000), 2, "b", &[(1_590, 2.)]),
+    ];
+    let source = Raw(vec![batch(&rows, false)]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 1_800, 50)).await;
+    let ctx = SessionContext::new();
+
+    // At a block edge the row of the next block waits for the batch.
+    let mut stream = private_stream(lower(&physical), &ctx, 8);
+    let input = batch(&rows, false);
+    stream.input_bytes = input.get_array_memory_size();
+    assert_eq!(stream.update(&input, 0).unwrap(), 1);
+    assert!(stream.output_ready && stream.current.is_none());
+    assert_charged(&stream);
+    stream.release();
+
+    // Closed with no row after it, as the end of the input closes it.
+    let mut stream = private_stream(lower(&physical), &ctx, 8);
+    let input = batch(&rows[..1], false);
+    stream.input_bytes = input.get_array_memory_size();
+    assert_eq!(stream.update(&input, 0).unwrap(), 1);
+    assert!(held(&stream).is_some());
+    assert!(stream.finish_series().unwrap());
+    assert!(!stream.output_ready && stream.current.is_none());
+    assert_charged(&stream);
+    stream.release();
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// A batch can go out while a series is still being filled, when the input
+/// is not ready. That series is trimmed like a sealed one: it keeps at most
+/// twice the samples it has written and a single sample goes back inline,
+/// so the capacity a long series left it is not charged beside this batch
+/// and the ones after it.
+#[tokio::test]
+async fn a_series_under_way_keeps_only_its_own_samples_when_a_batch_goes_out() {
+    const LAST: i64 = 10_600;
+    // The sample at `early` answers the steps up to it as it arrives.
+    for (early, written) in [(600, 1), (650, 2)] {
+        let first = [(590, 2.), (early, 3.)];
+        let rows: [Row<'_>; 3] = [
+            (block(0, 11_000), 1, "a", &[(590, 1.), (LAST, 5.)]),
+            (block(0, 11_000), 2, "b", &first),
+            (block(0, 11_000), 2, "b", &[(LAST, 7.)]),
+        ];
+        let source = Raw(vec![batch(&rows, false)]);
+        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, LAST, 50)).await;
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 8);
+        let run = |stream: &mut SeriesStream, row: usize| {
+            let input = batch(&rows[row..=row], false);
+            stream.input_bytes = input.get_array_memory_size();
+            assert_eq!(stream.update(&input, 0).unwrap(), 1);
+            assert_charged(stream);
+        };
+
+        // The second series starts in the 201 steps the first left.
+        run(&mut stream, 0);
+        let long = held(&stream).expect("every step answered");
+        assert_eq!(long.2, 201);
+        run(&mut stream, 1);
+        assert_eq!(held(&stream), Some((long.0, long.1, written, long.3)));
+
+        // The first row goes out with the second series under way.
+        assert_eq!(stream.emit().unwrap().num_rows(), 1);
+        let kept = held(&stream).map(|(.., filled, capacity)| (filled, capacity));
+        assert_eq!(kept, (written > 1).then_some((written, written)));
+        assert_charged(&stream);
+
+        // It goes on from what it kept.
+        run(&mut stream, 2);
+        assert!(stream.finish_series().unwrap());
+        let mut steps: Vec<_> = (600..LAST)
+            .step_by(50)
+            .map(|t| (t, (if t < early { 2f64 } else { 3. }).to_bits()))
+            .collect();
+        steps.push((LAST, 7f64.to_bits()));
+        assert_eq!(
+            answers(&[stream.emit().unwrap()]),
+            [("b".to_owned(), steps)]
+        );
+        stream.release();
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
 #[tokio::test]
 async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "first", &[(590, 1.)])], true)]);

@@ -494,48 +494,47 @@ fn vectors(samples: &SingleSeriesSamples) -> Option<Heap> {
     }
 }
 
-/// What a series gives back ahead of a batch's charge: vectors it was
-/// handed and has not filled, sealed or not, and whatever a sealed series
-/// holds past twice its samples. One still filling its vectors keeps them.
+/// What a series gives back ahead of a batch's charge, sealed or still
+/// being filled: vectors it was handed and has not filled, and whatever it
+/// holds past twice its samples. A single sample goes back inline.
 #[test]
-fn a_series_gives_back_the_vectors_it_will_not_fill() {
-    for sealed in [false, true] {
-        let mut untouched = handed(100, 0);
-        assert_eq!(untouched.heap_size(), 100 * 16);
-        untouched.trim(sealed);
-        assert!(matches!(untouched, SingleSeriesSamples::Inline(None)));
-        assert_eq!(untouched.heap_size(), 0);
+fn a_series_gives_back_the_vectors_it_has_not_filled() {
+    let mut untouched = handed(100, 0);
+    assert_eq!(untouched.heap_size(), 100 * 16);
+    untouched.trim();
+    assert!(matches!(untouched, SingleSeriesSamples::Inline(None)));
+    assert_eq!(untouched.heap_size(), 0);
 
-        // An inline series holds nothing to give back.
-        let mut inline = handed(0, 1);
-        inline.trim(sealed);
-        assert!(matches!(inline, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
-    }
+    let mut single = handed(100, 1);
+    assert_eq!(single.heap_size(), 100 * 16);
+    single.trim();
+    assert!(matches!(single, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
 
-    // Past twice its samples, a sealed series keeps only those.
-    let mut sealed = handed(100, 10);
-    sealed.trim(true);
-    assert_eq!(sealed.len(), 10);
-    assert_eq!(sealed.heap_size(), 10 * 16);
+    // An inline series holds nothing to give back.
+    let mut inline = handed(0, 1);
+    inline.trim();
+    assert!(matches!(inline, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
+
+    // Past twice its samples, a series keeps only those, and goes on from
+    // them.
+    let mut far = handed(100, 10);
+    far.trim();
+    assert_eq!(far.len(), 10);
+    assert_eq!(far.heap_size(), 10 * 16);
+    far.push(500, 10.);
     let mut output = SamplesBuilder::default();
-    sealed.append_to(&mut output);
+    far.append_to(&mut output);
     output.finish_row();
     let array = output.take_all();
     let (ts, vs) = crate::series::sample_slices(array.values().as_struct());
-    assert_eq!(ts, (0..10).map(|step| 50 * step).collect::<Vec<_>>());
-    assert_eq!(vs, (0..10).map(f64::from).collect::<Vec<_>>());
+    assert_eq!(ts, (0..11).map(|step| 50 * step).collect::<Vec<_>>());
+    assert_eq!(vs, (0..11).map(f64::from).collect::<Vec<_>>());
 
     // Within twice its samples it keeps its vectors where they are.
     let mut close = handed(20, 10);
     let before = vectors(&close);
-    close.trim(true);
+    close.trim();
     assert_eq!(vectors(&close), before);
-
-    // A series still filling its vectors keeps them whatever they hold.
-    let mut open = handed(100, 10);
-    let before = vectors(&open);
-    open.trim(false);
-    assert_eq!(vectors(&open), before);
 }
 
 fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {

@@ -6,8 +6,9 @@
 //! Owned label capacities are measured at capture. Output builders copy those
 //! values again while the current series still lives. Finalized samples coexist
 //! with input window capacity until the executor's release checkpoint.
-//! Empty/singleton fold results stay inline. The batch owner alone creates Arrow
-//! row boundaries, including rows with no evaluated samples.
+//! A fold handed no vectors keeps empty/singleton results inline. The batch
+//! owner alone creates Arrow row boundaries, including rows with no evaluated
+//! samples.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -78,22 +79,25 @@ impl SingleSeriesSamples {
         }
     }
 
-    /// Ahead of a batch's charge: vectors the series was handed and has
-    /// not filled go, and a sealed series keeps at most twice what it
-    /// filled, as [`SamplesBuilder::take_first`] does. A series still
-    /// filling its vectors keeps them.
-    pub(crate) fn trim(&mut self, sealed: bool) {
+    /// Ahead of a batch's charge the series, sealed or still being filled,
+    /// keeps at most twice the samples it holds, as
+    /// [`SamplesBuilder::take_first`] does, and none or one goes back
+    /// inline. A batch goes out at most once while a series is filled, so
+    /// it regrows from there at most once.
+    pub(crate) fn trim(&mut self) {
         let Self::Heap { timestamps, values } = self else {
             return;
         };
-        if timestamps.is_empty() {
-            *self = Self::Inline(None);
-        } else if sealed {
-            if timestamps.capacity() > timestamps.len().saturating_mul(2) {
-                timestamps.shrink_to_fit();
-            }
-            if values.capacity() > values.len().saturating_mul(2) {
-                values.shrink_to_fit();
+        match timestamps.len() {
+            0 => *self = Self::Inline(None),
+            1 => *self = Self::Inline(Some((timestamps[0], values[0]))),
+            len => {
+                if timestamps.capacity() > len.saturating_mul(2) {
+                    timestamps.shrink_to_fit();
+                }
+                if values.capacity() > len.saturating_mul(2) {
+                    values.shrink_to_fit();
+                }
             }
         }
     }

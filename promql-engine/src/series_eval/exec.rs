@@ -511,9 +511,9 @@ impl CurrentSeries {
         }
     }
     // A batch is charged with the series still under way beside it, so the
-    // series first gives back what it was handed and will not fill.
+    // series first gives back what it was handed and has not filled.
     fn trim(&mut self) -> Result<()> {
-        self.fold.out.trim(self.sealed);
+        self.fold.out.trim();
         if let Some(labels) = &mut self.labels {
             state::trim_label_values(labels);
             self.label_bytes = state::label_values_heap_size(labels)?;
@@ -674,15 +674,25 @@ impl SeriesStream {
 
     #[cfg(test)]
     fn finish_series(&mut self) -> Result<bool> {
-        let spare = self.finish_series_budgeted(&mut WorkBudget::new(usize::MAX))?;
-        Ok(spare.is_some())
+        self.finish_last_series(&mut WorkBudget::new(usize::MAX))
+    }
+
+    // Closes the series under way with none to follow it, as the end of the
+    // input does. False where the close below returns None.
+    fn finish_last_series(&mut self, budget: &mut WorkBudget) -> Result<bool> {
+        Ok(self.finish_series_budgeted(budget, false)?.is_some())
     }
 
     // None means close must resume, or its sealed row cannot join the current
     // output within its sample budget. Neither case opens the next identity.
-    // Otherwise the row is in the output, and what the series held comes
-    // back for a next series of the same batch.
-    fn finish_series_budgeted(&mut self, budget: &mut WorkBudget) -> Result<Option<Spare>> {
+    // Otherwise the row is in the output. With `reuse`, what the series held
+    // comes back for a next series of the same batch; a caller with no such
+    // series passes false, and the series is freed and uncharged here.
+    fn finish_series_budgeted(
+        &mut self,
+        budget: &mut WorkBudget,
+        reuse: bool,
+    ) -> Result<Option<Spare>> {
         let Some(current) = self.current.as_mut() else {
             return Ok(Some(Spare::default()));
         };
@@ -737,8 +747,9 @@ impl SeriesStream {
         let current = self.current.take().expect("sealed series");
         let output = self.output.as_ref().expect("finished output row");
         self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
-        if self.output_ready {
-            // A full batch goes out before another series opens.
+        if self.output_ready || !reuse {
+            // A full batch goes out before another series opens, and a
+            // block or the input may end with none to open.
             drop(current);
             self.charge(0)?;
             return Ok(Some(Spare::default()));
@@ -795,7 +806,7 @@ impl SeriesStream {
                 .is_some_and(|current| !current.id.matches(ids, row));
             let mut spare = Spare::default();
             if changed_block || changed_id {
-                match self.finish_series_budgeted(budget)? {
+                match self.finish_series_budgeted(budget, !changed_block)? {
                     Some(left) if !self.output_ready => spare = left,
                     _ => return Ok(row),
                 }
@@ -963,11 +974,11 @@ impl SeriesStream {
             }
             if self.input.is_none() {
                 let timer = compute.timer();
-                let finished = self.finish_series_budgeted(&mut budget);
+                let finished = self.finish_last_series(&mut budget);
                 timer.done();
                 match finished {
                     Err(e) => return Poll::Ready(Some(Err(e))),
-                    Ok(None) if !self.output_ready => {
+                    Ok(false) if !self.output_ready => {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
