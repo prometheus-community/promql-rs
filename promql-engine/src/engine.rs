@@ -198,6 +198,23 @@ impl Engine {
         // Do not rehash an already satisfied upper-aggregation distribution
         // merely to reach the session's target partition count.
         config.options_mut().optimizer.subset_repartition_threshold = 1;
+        // DataFusion 56's leaf-expression pushdown (`ExtractLeafExpressions`,
+        // `PushDownLeafProjections`) moves `get_field(labels, k)` below the
+        // projection that built `labels` by substituting that projection's
+        // `promql_labels(…)` for the column. Each operator that rebuilds
+        // `labels` (`label_replace`, an elementwise function, unary minus,
+        // arithmetic or a comparison with a scalar) reads every field from
+        // the struct below with `get_field`, so each level of a stack
+        // multiplies the rewritten expression by the label count: four
+        // nested `label_replace`s over 27 labels took 70 s and 22 GB to
+        // plan. Off for every query, since whoever runs the engine need not
+        // control its queries; the cost is that a grouping does not narrow
+        // the labels a source is asked for.
+        // apache/datafusion#25459 tracks the rules' bugs.
+        config
+            .options_mut()
+            .optimizer
+            .enable_leaf_expression_pushdown = false;
         if let Some(partitions) = options.execution.target_partitions {
             config = config.with_target_partitions(partitions.get());
         }

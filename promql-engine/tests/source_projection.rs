@@ -62,23 +62,23 @@ async fn source_projection_preserves_identity_matchers_and_answers() {
     let range = RangeQuery::new(300_000, 300_000, 60_000);
     let full = &["__name__", "env", "instance", "job"][..];
     for (accept, source) in [(false, &memory as &dyn SeriesSource), (true, &accepting)] {
-        for (query, labels, value) in [
-            (r#"count(x{env="prod"})"#, &[][..], 2.),
+        // `count` needs no labels, so the source is asked for none. `sum by(job)`
+        // only needs `job`, but the source is still asked for every label except
+        // `__name__`, because the grouping is not pushed down to it.
+        for (query, narrowed, labels, value) in [
+            (r#"count(x{env="prod"})"#, &[][..], &[][..], 2.),
             (
                 r#"sum by(job)(rate(x{env="prod"}[5m]))"#,
+                &["env", "instance", "job"][..],
                 &[("job", "api")][..],
                 3.,
             ),
         ] {
             let prepared = engine.prepare_async(source, query, &range).await.unwrap();
-            let expected = if accept {
-                labels.iter().map(|(name, _)| *name).collect::<Vec<_>>()
-            } else {
-                full.to_vec()
-            };
+            let expected = if accept { narrowed } else { full };
             assert_eq!(
                 source_labels(prepared.physical_plan()),
-                [expected],
+                [expected.to_vec()],
                 "{query}"
             );
             let batches = engine.execute_async(&prepared).await.unwrap();
