@@ -85,7 +85,9 @@ pub fn signature(name: &str) -> Option<Signature> {
         "log10" => (&[T::Vector], 0, T::Vector),
         "log2" => (&[T::Vector], 0, T::Vector),
         "mad_over_time" => (&[T::Matrix], 0, T::Vector),
+        "max_of" => (&[T::Scalar, T::Scalar], 0, T::Scalar),
         "max_over_time" => (&[T::Matrix], 0, T::Vector),
+        "min_of" => (&[T::Scalar, T::Scalar], 0, T::Scalar),
         "min_over_time" => (&[T::Matrix], 0, T::Vector),
         "ts_of_first_over_time" => (&[T::Matrix], 0, T::Vector),
         "ts_of_max_over_time" => (&[T::Matrix], 0, T::Vector),
@@ -284,7 +286,9 @@ mod tests {
     /// every name in it; [`crate::value_type`] reads it for exactly that.
     #[test]
     fn the_table_is_where_the_scalar_returning_functions_come_from() {
-        for name in ["end", "pi", "range", "scalar", "start", "step", "time"] {
+        for name in [
+            "end", "max_of", "min_of", "pi", "range", "scalar", "start", "step", "time",
+        ] {
             assert_eq!(signature(name).unwrap().return_type, T::Scalar, "{name}");
         }
         for name in ["abs", "rate", "vector", "label_replace", "year"] {
