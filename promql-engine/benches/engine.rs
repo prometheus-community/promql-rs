@@ -12,7 +12,10 @@
 //! prebuilt logical and physical plans without planning.
 //! `EngineExecutePreplanned` resets physical templates over preconstructed
 //! selected batches and drains DataFusion outputs without planning or API
-//! result collection. `EngineFocused*` covers adverse scaling shapes (see
+//! result collection. `EnginePrepare` times all of `prepare_async`, including
+//! DataFusion's optimizer, on queries that nest `label_replace` calls over
+//! series with many labels. This benchmarks with 27 labels.
+//! `EngineFocused*` covers adverse scaling shapes (see
 //! `benches/README.md`). All raw executions reset plan state before each run.
 //!
 //! Recommended CLI invocation, through the `bench-engine` task of `mise.toml`:
@@ -258,6 +261,82 @@ fn register_plan<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             }
         },
     );
+    suite
+}
+
+/// Optimization and physical planning on top of [`register_plan`]'s logical
+/// planning, for a `group_left` join under a stack of `label_replace` calls
+/// that copy labels into new names. With DataFusion's leaf-expression
+/// pushdown on, depth 3 here took about 1 s, and depth 4 in issue #128's
+/// similar setup over a minute, so depth 8 pins that planning stays linear.
+fn register_prepare<'a>(mut suite: Suite<'a>) -> Suite<'a> {
+    static SOURCE: OnceLock<MemorySeriesSource> = OnceLock::new();
+    // 100 pods over 10 nodes, each pod with 27 labels
+    let source = || {
+        SOURCE.get_or_init(|| {
+            let samples = 240;
+            let points = |v: f64| {
+                (0..samples)
+                    .map(|j| (j as i64 * SCRAPE_MS, v))
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
+            };
+            let mut all: Vec<Series> = (0..100)
+                .map(|i| {
+                    let mut labels: Vec<(String, String)> = (0..24)
+                        .map(|l| (format!("l{l:02}"), format!("value-{l}-{}", i % (l + 2))))
+                        .collect();
+                    labels.extend([
+                        ("__name__".to_owned(), "requests".to_owned()),
+                        ("node".to_owned(), format!("node-{}", i % 10)),
+                        ("pod".to_owned(), format!("pod-{i}")),
+                    ]);
+                    labels.sort();
+                    let labels: Vec<(&str, &str)> = labels
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    let (ts, vs) = points(1.0);
+                    Series::new(&labels, ts, vs).unwrap()
+                })
+                .collect();
+            all.extend((0..10).map(|n| {
+                let node = format!("node-{n}");
+                let gpu = format!("gpu-{}", n % 3);
+                let (ts, vs) = points(1.0);
+                Series::new(
+                    &[("__name__", "node_info"), ("gpu", &gpu), ("node", &node)],
+                    ts,
+                    vs,
+                )
+                .unwrap()
+            }));
+            MemorySeriesSource::try_new(all).unwrap()
+        })
+    };
+    let end = (240 - 1) * SCRAPE_MS;
+    let range = RangeQuery::new(end - HOUR_MS, end, STEP_MS);
+    for depth in [1, 3, 8] {
+        let mut q = "requests * on (node) group_left (gpu) node_info".to_owned();
+        for i in 0..depth {
+            q = format!(r#"label_replace({q}, "dst{i}", "$1", "l{i:02}", "(.*)")"#);
+        }
+        let q = format!("sum by (gpu, dst0) ({q})");
+        suite = suite.bench(
+            format!("EnginePrepare/query=nested_label_replace/depth={depth}/labels=27"),
+            move |b| {
+                let engine = async_engine();
+                let rt = current_thread_rt();
+                let source = source();
+                b.report_allocs();
+                while b.keep_running() {
+                    black_box(
+                        rt.block_on(engine.prepare_async(source, black_box(&q), &range))
+                            .unwrap(),
+                    );
+                }
+            },
+        );
+    }
     suite
 }
 
@@ -1191,6 +1270,7 @@ fn main() {
     suite = register_queries(suite, &flags, width);
     suite = register_instant_query(suite);
     suite = register_plan(suite);
+    suite = register_prepare(suite);
     suite = register_explain(suite);
     suite = register_contiguous(suite);
     suite = register_execute_preplanned(suite);
