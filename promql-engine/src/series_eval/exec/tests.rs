@@ -1,6 +1,6 @@
 use super::*;
 use crate::params::Reach;
-use crate::{Engine, EngineError, RangeQuery, SelectHints, SeriesSource};
+use crate::{Engine, EngineError, EngineOptions, RangeQuery, SelectHints, SeriesSource};
 use async_trait::async_trait;
 use datafusion::arrow::array::{
     FixedSizeBinaryArray, Float64Array, ListArray, StringViewArray, StructArray,
@@ -110,7 +110,9 @@ fn batch(rows: &[Row<'_>], binary: bool) -> RecordBatch {
     .unwrap()
 }
 async fn plan(source: &Raw, query: &str, range: &RangeQuery) -> Arc<dyn ExecutionPlan> {
-    let plan = Engine::new()
+    // Every gate open: some of `KERNEL_NAMES` are experimental functions.
+    let options = EngineOptions::new().with_parser_options(promql_parser::ParserOptions::all());
+    let plan = Engine::with_options(options)
         .prepare_async(source, query, range)
         .await
         .unwrap()
@@ -681,7 +683,7 @@ async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
-const KERNEL_NAMES: [&str; 19] = [
+const KERNEL_NAMES: [&str; 23] = [
     "selector",
     "timestamp",
     "rate",
@@ -699,6 +701,10 @@ const KERNEL_NAMES: [&str; 19] = [
     "present_over_time",
     "stddev_over_time",
     "stdvar_over_time",
+    "ts_of_first_over_time",
+    "ts_of_last_over_time",
+    "ts_of_min_over_time",
+    "ts_of_max_over_time",
     "changes",
     "resets",
 ];
@@ -827,7 +833,12 @@ async fn all_kernels_and_modifiers_have_independent_nonempty_literal_answers() {
                 let value: f64 = match name {
                     "selector" | "avg_over_time" | "min_over_time" | "max_over_time"
                     | "first_over_time" | "last_over_time" => 4.,
-                    "timestamp" => (600 + shift) as f64 / 1000.,
+                    // The samples all say 4, so the last is both extremes.
+                    "timestamp"
+                    | "ts_of_last_over_time"
+                    | "ts_of_min_over_time"
+                    | "ts_of_max_over_time" => (600 + shift) as f64 / 1000.,
+                    "ts_of_first_over_time" => (100 + shift) as f64 / 1000.,
                     "sum_over_time" => 12.,
                     "count_over_time" => 3.,
                     "present_over_time" => 1.,
