@@ -460,105 +460,6 @@ impl Sweep {
             _ => return None,
         })
     }
-
-    /// Sample `i` joins the window's end; `lo` is its start, so a pair
-    /// arrives with `i` only once its left half is inside. `vs` holds
-    /// ordinals from `base` on: the tracked indices stay absolute so that
-    /// trimming the buffer's front never has to rewrite them.
-    fn enter(
-        &mut self,
-        i: usize,
-        lo: usize,
-        base: usize,
-        vs: &[f64],
-        budget: &mut WorkBudget,
-    ) -> bool {
-        let at = |j: usize| vs[j - base];
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if !budget.take() {
-                    return false;
-                }
-                if i > lo && at(i) < at(i - 1) {
-                    resets.push_back(i - 1);
-                }
-            }
-            Sweep::Extremum { candidates, max } => {
-                if at(i).is_nan() {
-                    return budget.take();
-                }
-                // A strict comparison keeps the earliest of equal
-                // values, which is the one `min_of`'s fold settles on
-                // and the only way `-0.0` against `0.0` agrees.
-                while let Some(&back) = candidates.back() {
-                    let beaten = if *max {
-                        at(back) < at(i)
-                    } else {
-                        at(back) > at(i)
-                    };
-                    if !beaten {
-                        break;
-                    }
-                    if !budget.take() {
-                        // This sample has not entered yet. Resuming at i is
-                        // safe: already removed candidates stay beaten.
-                        return false;
-                    }
-                    candidates.pop_back();
-                }
-                if !budget.take() {
-                    return false;
-                }
-                candidates.push_back(i);
-            }
-        }
-        true
-    }
-
-    fn leave(&mut self, i: usize) {
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if resets.front() == Some(&i) {
-                    resets.pop_front();
-                }
-            }
-            Sweep::Extremum { candidates, .. } => {
-                if candidates.front() == Some(&i) {
-                    candidates.pop_front();
-                }
-            }
-        }
-    }
-
-    fn value_work(&self) -> usize {
-        match self {
-            Sweep::Counter { resets, .. } => resets.len(),
-            Sweep::Extremum { .. } => 0,
-        }
-    }
-
-    /// The step's value, `None` where `evaluate` gives `None`. `lo`
-    /// rebases the tracked indices onto the window's slices.
-    fn value(&self, w: &Window, lo: usize) -> Option<f64> {
-        if w.ts.is_empty() {
-            return None;
-        }
-        match self {
-            Sweep::Counter { resets, is_rate } => {
-                let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
-                for i in resets {
-                    result += w.vs[i - lo];
-                }
-                extrapolated_rate(w, result, true, *is_rate)
-            }
-            Sweep::Extremum { candidates, .. } => Some(match candidates.front() {
-                Some(i) => w.vs[i - lo],
-                // Every sample is NaN, and `min_of` folds those to the
-                // last one rather than the first.
-                None => w.vs[w.vs.len() - 1],
-            }),
-        }
-    }
 }
 
 /// Evaluate the steps of `it`'s open series that are ready.
@@ -566,7 +467,7 @@ impl Sweep {
 /// A step is ready once its window's end is at or before `last_t`: the
 /// samples still to come cannot land in it. Close sets `last_t` to MAX.
 /// Edge and step cursors survive budget exhaustion. Computing one value
-/// (`evaluate` or `Sweep::value`) remains indivisible, including its ordered
+/// (`evaluate` or a sweep fold) remains indivisible, including its ordered
 /// float fold; this is not wall-clock preemption.
 /// Evaluating as the chunks arrive, rather than at close,
 /// is what lets the buffer drop everything below `lo` between chunks.
@@ -614,28 +515,107 @@ pub(crate) fn advance_range(
         unreachable!("checked sweep.is_none() above");
     };
 
-    while !grid.is_done() {
-        let b = p.window_bounds(grid.ts());
-        if !b.is_ready(ready)
-            || !samples.advance_left(ts, b.start, budget, |ord| sweep.leave(ord))
-            || !samples.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
-                sweep.enter(ord, lo_ord, base, vs, budget)
-            })
-        {
-            break;
+    // Hoist the `Counter`/`Extremum` dispatch out of the sample and step
+    // loops so each variant runs a tight, inlined loop without per-sample
+    // calls to `Sweep::enter` or `Sweep::value`.
+    match sweep {
+        Sweep::Counter { resets, is_rate } => {
+            let is_rate = *is_rate;
+            while !grid.is_done() {
+                let b = p.window_bounds(grid.ts());
+                if !b.is_ready(ready)
+                    || !samples.advance_left(ts, b.start, budget, |ord| {
+                        if resets.front() == Some(&ord) {
+                            resets.pop_front();
+                        }
+                    })
+                    || !samples.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
+                        if !budget.take() {
+                            return false;
+                        }
+                        if ord > lo_ord && vs[ord - base] < vs[ord - 1 - base] {
+                            resets.push_back(ord - 1);
+                        }
+                        true
+                    })
+                {
+                    break;
+                }
+                if !budget.take() {
+                    break;
+                }
+                let range = samples.range();
+                if !range.is_empty() {
+                    let w = b.window(&ts[range.clone()], &vs[range], p.window_ms);
+                    let lo = samples.first_ord();
+                    let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
+                    for &i in resets.iter() {
+                        result += w.vs[i - lo];
+                    }
+                    if let Some(v) = extrapolated_rate(&w, result, true, is_rate) {
+                        emit(grid.ts(), v);
+                    }
+                }
+                budget.account_kernel(resets.len());
+                grid.advance();
+            }
         }
-        if !budget.take() {
-            break;
+        Sweep::Extremum { candidates, max } => {
+            let max = *max;
+            while !grid.is_done() {
+                let b = p.window_bounds(grid.ts());
+                if !b.is_ready(ready)
+                    || !samples.advance_left(ts, b.start, budget, |ord| {
+                        if candidates.front() == Some(&ord) {
+                            candidates.pop_front();
+                        }
+                    })
+                    || !samples.advance_right(ts, b.end, budget, |ord, _, budget| {
+                        let v = vs[ord - base];
+                        if v.is_nan() {
+                            return budget.take();
+                        }
+                        // Strict comparison keeps the earliest equal value,
+                        // matching `min_of`'s fold and `-0.0` vs `0.0`.
+                        while let Some(&back) = candidates.back() {
+                            let beaten = if max {
+                                vs[back - base] < v
+                            } else {
+                                vs[back - base] > v
+                            };
+                            if !beaten {
+                                break;
+                            }
+                            if !budget.take() {
+                                // Resuming at `ord` is safe: popped candidates stay beaten.
+                                return false;
+                            }
+                            candidates.pop_back();
+                        }
+                        if !budget.take() {
+                            return false;
+                        }
+                        candidates.push_back(ord);
+                        true
+                    })
+                {
+                    break;
+                }
+                if !budget.take() {
+                    break;
+                }
+                let range = samples.range();
+                if !range.is_empty() {
+                    let v = match candidates.front() {
+                        Some(&i) => vs[i - base],
+                        // Every sample is NaN; `min_of` folds to the last one.
+                        None => vs[range.end - 1],
+                    };
+                    emit(grid.ts(), v);
+                }
+                grid.advance();
+            }
         }
-        let range = samples.range();
-        if let Some(v) = sweep.value(
-            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
-            samples.first_ord(),
-        ) {
-            emit(grid.ts(), v);
-        }
-        budget.account_kernel(sweep.value_work());
-        grid.advance();
     }
     samples.commit(it);
     grid.commit(it);
