@@ -315,7 +315,7 @@ async fn many_contiguous_series_produce_independent_bounded_arrays_across_batch_
             .step_by(19)
             .map(|i| all.slice(i, 19.min(all.num_rows() - i)))
             .collect());
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 650, 100)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 650, 100)).await;
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3));
         let mut stream = lower(&physical).execute(0, ctx.task_ctx()).unwrap();
         let mut batches = Vec::new();
@@ -355,7 +355,7 @@ async fn many_contiguous_series_produce_independent_bounded_arrays_across_batch_
             answers(
                 &reference(
                     &source,
-                    "{pod=~\".*\"}",
+                    "{pod=~\".+\"}",
                     &RangeQuery::new(600, 650, 100),
                     &ctx
                 )
@@ -387,17 +387,17 @@ async fn literal_fixed_lookup_semantics_and_modifiers_keep_bits_and_overlap_prec
         false,
     )]);
     for (query, range) in [
-        ("{pod=~\".*\"}", RangeQuery::new(600, 650, 100)),
-        ("{pod=~\".*\"} offset 100ms", RangeQuery::new(700, 700, 100)),
+        ("{pod=~\".+\"}", RangeQuery::new(600, 650, 100)),
+        ("{pod=~\".+\"} offset 100ms", RangeQuery::new(700, 700, 100)),
         (
-            "{pod=~\".*\"} offset -100ms",
+            "{pod=~\".+\"} offset -100ms",
             RangeQuery::new(500, 500, 100),
         ),
         (
-            "{pod=~\".*\"} @ 0.7 offset 100ms",
+            "{pod=~\".+\"} @ 0.7 offset 100ms",
             RangeQuery::new(600, 600, 100),
         ),
-        ("{pod=~\".*\"} @ start()", RangeQuery::new(600, 600, 100)),
+        ("{pod=~\".+\"} @ start()", RangeQuery::new(600, 600, 100)),
     ] {
         let range = RangeQuery {
             lookback_ms: 300,
@@ -441,7 +441,7 @@ async fn literal_fixed_lookup_semantics_and_modifiers_keep_bits_and_overlap_prec
         lookback_ms: 300,
         ..RangeQuery::new(600, 650, 100)
     };
-    let physical = plan(&source, "{pod=~\".*\"} @ end()", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"} @ end()", &range).await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(2));
     let trial = collect(physical, ctx.task_ctx()).await.unwrap();
     let actual = answers(&trial);
@@ -449,7 +449,7 @@ async fn literal_fixed_lookup_semantics_and_modifiers_keep_bits_and_overlap_prec
     assert!(!actual.iter().any(|(label, _)| label == "after-lower"));
     assert_eq!(
         actual,
-        answers(&reference(&source, "{pod=~\".*\"} @ end()", &range, &ctx).await)
+        answers(&reference(&source, "{pod=~\".+\"} @ end()", &range, &ctx).await)
     );
 }
 
@@ -470,7 +470,7 @@ async fn same_id_across_blocks_closes_afresh_and_keeps_empty_rows() {
         lookback_ms: 200,
         ..RangeQuery::new(600, 750, 150)
     };
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));
     let batches = collect(physical, ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
@@ -499,7 +499,7 @@ async fn same_id_across_blocks_closes_afresh_and_keeps_empty_rows() {
     );
     assert_eq!(
         answers(&batches),
-        answers(&reference(&source, "{pod=~\".*\"}", &range, &ctx).await)
+        answers(&reference(&source, "{pod=~\".+\"}", &range, &ctx).await)
     );
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
@@ -515,10 +515,10 @@ async fn sample_projection_does_not_retain_or_emit_label_columns_on_any_grid() {
             binary,
         )]);
         for (query, range) in [
-            ("count({pod=~\".*\"})", RangeQuery::new(600, 600, 1)),
-            ("count({pod=~\".*\"})", RangeQuery::new(600, 700, 50)),
+            ("count({pod=~\".+\"})", RangeQuery::new(600, 600, 1)),
+            ("count({pod=~\".+\"})", RangeQuery::new(600, 700, 50)),
             (
-                "sum(rate({pod=~\".*\"}[1s]))",
+                "sum(rate({pod=~\".+\"}[1s]))",
                 RangeQuery::new(600, 700, 50),
             ),
         ] {
@@ -561,7 +561,7 @@ async fn reservation_errors_and_cancellation_release_actual_state() {
             .unwrap();
         let ctx =
             SessionContext::new_with_config_rt(SessionConfig::new().with_batch_size(1), runtime);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
         let mut stream = lower(&physical).execute(0, ctx.task_ctx()).unwrap();
         let first = stream.next().await.unwrap();
         if limit < cancellation_limit {
@@ -584,10 +584,10 @@ async fn reservation_errors_and_cancellation_release_actual_state() {
 async fn one_owned_id_and_label_capture_survive_only_the_current_series() {
     for binary in [false, true] {
         for query in [
-            "{pod=~\".*\"}",
-            "rate({pod=~\".*\"}[1s])",
-            "min_over_time({pod=~\".*\"}[1s])",
-            "changes({pod=~\".*\"}[1s])",
+            "{pod=~\".+\"}",
+            "rate({pod=~\".+\"}[1s])",
+            "min_over_time({pod=~\".+\"}[1s])",
+            "changes({pod=~\".+\"}[1s])",
         ] {
             let source = Raw(vec![batch(
                 &[(BLOCK, 9, "first-long-label-value", &[(590, 1.)])],
@@ -638,7 +638,7 @@ async fn one_owned_id_and_label_capture_survive_only_the_current_series() {
 #[tokio::test]
 async fn native_resource_total_overflow_does_not_grow_the_reservation() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "first", &[(590, 1.)])], true)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     stream.input_bytes = usize::MAX;
@@ -748,9 +748,9 @@ const MODIFIER_BLOCKS: [(&str, i64, Block); 5] = [
 ];
 fn kernel_query(name: &str, modifier: &str) -> String {
     match name {
-        "selector" => format!("{{pod=~\".*\"}}{modifier}"),
-        "timestamp" => format!("timestamp({{pod=~\".*\"}}{modifier})"),
-        _ => format!("{name}({{pod=~\".*\"}}[1s]{modifier})"),
+        "selector" => format!("{{pod=~\".+\"}}{modifier}"),
+        "timestamp" => format!("timestamp({{pod=~\".+\"}}{modifier})"),
+        _ => format!("{name}({{pod=~\".+\"}}[1s]{modifier})"),
     }
 }
 
@@ -859,7 +859,7 @@ async fn all_kernels_and_modifiers_have_independent_nonempty_literal_answers() {
 #[tokio::test]
 async fn child_replacement_binds_columns_without_restricting_source_operators() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "a", &[(600, 1.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     assert!(matches!(
         exec.input_distribution_requirements()
@@ -976,7 +976,7 @@ async fn large_finalized_fold_output_exhausts_the_pool_without_emitting() {
         &[(block(0, 200_000), 1, "pod", &[(0, 1.)])],
         false,
     )]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(0, 100_000, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(0, 100_000, 1)).await;
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(1_000_000)))
         .build_arc()
@@ -1006,7 +1006,7 @@ async fn range_results_roll_by_samples_without_whole_block_backing() {
         ],
         false,
     )]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(0, 700_000, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(0, 700_000, 1)).await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(8192));
     let mut stream = lower(&physical).execute(0, ctx.task_ctx()).unwrap();
     let mut rows = 0;
@@ -1034,7 +1034,7 @@ async fn range_results_roll_by_samples_without_whole_block_backing() {
 #[tokio::test]
 async fn canonical_column_pruning_fuses_and_preserves_source_dependencies() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "pod", &[(590, -0.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1090,7 +1090,7 @@ async fn aliases_reordering_and_duplicates_remain_native_with_identical_results_
     )
     .unwrap();
     let source = Raw(vec![input]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1165,7 +1165,7 @@ async fn arbitrary_projection_expressions_remain_native() {
     use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
 
     let source = Raw(vec![batch(&[(BLOCK, 1, "pod", &[(590, 1.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1265,7 +1265,7 @@ fn raw_projection_keeps_selected_field_metadata() {
 #[tokio::test]
 async fn nested_projections_preserve_name_binding_child_replacement_and_optimizer_fixpoint() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "pod", &[(590, -0.)])], true)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1362,7 +1362,7 @@ async fn label_bearing_projection_keeps_aliases_copied_values_and_nested_metadat
         .data_buffers()[0]
         .data_ptr();
     let source = Raw(vec![input]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let base =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1513,7 +1513,7 @@ async fn legal_nested_sample_metadata_matches_canonical_and_projected_output_typ
             input.slice(0, 0),
             input.slice(1, 2),
         ]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
         let base = lower(&physical);
         for mode in 0..4 {
             let mut exec: Arc<dyn ExecutionPlan> = Arc::new(
@@ -1587,7 +1587,7 @@ async fn legal_nested_sample_metadata_matches_canonical_and_projected_output_typ
         // The normal collector's explicit schema utility must accept the same
         // legal metadata-bearing output, not only the physical stream above.
         let output = Engine::new()
-            .range_query_async(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1))
+            .range_query_async(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1))
             .await
             .unwrap();
         assert_eq!(
@@ -1610,7 +1610,7 @@ async fn legal_nested_sample_metadata_matches_canonical_and_projected_output_typ
                 ..RangeQuery::new(600, 600, 1)
             };
             let output = Engine::new()
-                .range_query_async(&source, "{pod=~\".*\"}", &range)
+                .range_query_async(&source, "{pod=~\".+\"}", &range)
                 .await
                 .unwrap();
             assert_eq!(answers(&output), expected);
@@ -1618,7 +1618,7 @@ async fn legal_nested_sample_metadata_matches_canonical_and_projected_output_typ
                 .iter()
                 .all(|batch| batch.schema().field(1).data_type() == &declared_type));
         }
-        for (query, value) in [("abs({pod=~\".*\"})", 0f64), ("{pod=~\".*\"} + 1", 1f64)] {
+        for (query, value) in [("abs({pod=~\".+\"})", 0f64), ("{pod=~\".+\"} + 1", 1f64)] {
             let output = Engine::new()
                 .range_query_async(&source, query, &RangeQuery::new(600, 600, 1))
                 .await
@@ -1646,7 +1646,7 @@ async fn empty_output_projection_preserves_row_counts_without_retaining_labels()
         lookback_ms: 300,
         ..RangeQuery::new(600, 600, 1)
     };
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let exec = lower(&physical);
     let base: Arc<dyn ExecutionPlan> =
         Arc::new(SeriesEvalExec::try_new(exec.input.clone(), exec.kernel, exec.grid).unwrap());
@@ -1691,7 +1691,7 @@ async fn fixed_binary_ids_are_opaque_at_every_positive_width() {
             columns,
         )
         .unwrap()]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));
         let actual = collect(physical, ctx.task_ctx()).await.unwrap();
         assert_eq!(
@@ -1710,7 +1710,7 @@ mod resources;
 #[tokio::test]
 async fn expression_visitors_leave_pruning_indices_to_the_native_projection() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "a", &[(590, 1.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let exec = lower(&physical);
     let mut count = 0;
     exec.apply_expressions(&mut |_| {
@@ -1799,7 +1799,7 @@ async fn empty_label_schema_keeps_the_real_completed_row_count() {
     columns[0] = Arc::new(StructArray::new_empty_fields(2, None));
     let input = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
     let source = Raw(vec![input]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let output = collect(physical, ctx.task_ctx()).await.unwrap();
     assert_eq!(output.len(), 1);
@@ -1817,10 +1817,10 @@ async fn empty_input_has_no_output_and_all_grids_share_execution() {
     let source = Raw(vec![batch(&[], false)]);
     let ctx = SessionContext::new();
     for (query, range) in [
-        ("{pod=~\".*\"}", RangeQuery::new(600, 600, 1)),
-        ("{pod=~\".*\"}", RangeQuery::new(500, 600, 100)),
-        ("rate({pod=~\".*\"}[1s])", RangeQuery::new(600, 600, 1)),
-        ("{pod=~\".*\"} @ 0.6", RangeQuery::new(500, 600, 100)),
+        ("{pod=~\".+\"}", RangeQuery::new(600, 600, 1)),
+        ("{pod=~\".+\"}", RangeQuery::new(500, 600, 100)),
+        ("rate({pod=~\".+\"}[1s])", RangeQuery::new(600, 600, 1)),
+        ("{pod=~\".+\"} @ 0.6", RangeQuery::new(500, 600, 100)),
     ] {
         assert!(collect(plan(&source, query, &range).await, ctx.task_ctx())
             .await
