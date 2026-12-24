@@ -591,6 +591,117 @@ fn register_range_apply<'a>(suite: Suite<'a>) -> Suite<'a> {
     )
 }
 
+/// Targeted `func × window × shape` matrix over representative paths
+/// (`avg_over_time` / `sum_over_time` refold, `Sweep::Counter`, and
+/// `Sweep::Extremum`), kept separate from `SeriesEvalRange` so adding axes
+/// does not multiply all 19 range functions.
+fn register_range_matrix<'a>(mut suite: Suite<'a>) -> Suite<'a> {
+    let n = 16_000usize;
+    let bytes = n as u64 * SAMPLE_BYTES;
+    let windows = [
+        ("30s", 2 * SCRAPE_MS),
+        ("5m", FIVE_MINUTES_MS),
+        ("1h", 60 * 60_000),
+    ];
+
+    fn make_series(n: usize, shape: &str) -> (Vec<i64>, Vec<f64>) {
+        let (ts, vs) = counter(n);
+        let vs = match shape {
+            "normal" => vs,
+            "frequent_resets" => (0..n).map(|i| 1.0 + (i % 5) as f64).collect(),
+            "nan" => vec![f64::NAN; n],
+            "overflow" => vec![1.0e308; n],
+            _ => unreachable!("unknown shape: {shape}"),
+        };
+        (ts, vs)
+    }
+
+    struct MatrixCase<'w> {
+        name: &'static str,
+        func: Func,
+        shape: &'static str,
+        windows: &'w [(&'static str, i64)],
+    }
+
+    let cases = [
+        MatrixCase {
+            name: "avg_over_time",
+            func: Func::AvgOverTime,
+            shape: "normal",
+            windows: &windows,
+        },
+        MatrixCase {
+            name: "sum_over_time",
+            func: Func::SumOverTime,
+            shape: "normal",
+            windows: &windows,
+        },
+        MatrixCase {
+            name: "rate",
+            func: Func::Rate,
+            shape: "normal",
+            windows: &windows,
+        },
+        MatrixCase {
+            name: "min_over_time",
+            func: Func::MinOverTime,
+            shape: "normal",
+            windows: &windows,
+        },
+        MatrixCase {
+            name: "rate",
+            func: Func::Rate,
+            shape: "frequent_resets",
+            windows: &windows[1..],
+        },
+        MatrixCase {
+            name: "min_over_time",
+            func: Func::MinOverTime,
+            shape: "nan",
+            windows: &windows[1..],
+        },
+        MatrixCase {
+            name: "avg_over_time",
+            func: Func::AvgOverTime,
+            shape: "overflow",
+            windows: &windows[1..],
+        },
+    ];
+
+    for case in cases {
+        let (name, func, shape) = (case.name, case.func, case.shape);
+        for &(win_label, window_ms) in case.windows {
+            suite = suite.bench(
+                format!("SeriesEvalRangeMatrix/func={name}/window={win_label}/shape={shape}/samples={n}"),
+                move |b| {
+                    let rt = runtime();
+                    let ctx = task_ctx();
+                    let mut plan_opt = None;
+                    let plan = plan_opt.get_or_insert_with(|| {
+                        let (ts, vs) = make_series(n, shape);
+                        let p = Params {
+                            window_ms,
+                            ..range_params(n)
+                        };
+                        selected_plan(
+                            rt,
+                            Some(BenchRangeFunc::Func(func)),
+                            &p,
+                            single_counter(ts, vs),
+                        )
+                    });
+                    b.set_bytes(bytes);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        drain_plan(rt, black_box(plan), ctx);
+                    }
+                },
+            );
+        }
+    }
+    suite
+}
+
 /// One accumulator filled with a whole `samples` column, all of it in
 /// `groups` groups assigned round-robin.
 fn filled(op: Op, column: &ArrayRef, groups: &[usize], end_ms: i64, total: usize) -> Grouped {
@@ -1514,6 +1625,7 @@ fn main() {
     suite = register_range_function(suite);
     suite = register_predict_linear_series(suite);
     suite = register_range_apply(suite);
+    suite = register_range_matrix(suite);
     suite = register_aggregate_add_series(suite);
     suite = register_aggregate_multi_group(suite);
     suite = register_aggregate_singleton_spans(suite);
