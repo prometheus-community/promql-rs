@@ -483,105 +483,6 @@ impl Sweep {
             _ => return None,
         })
     }
-
-    /// Sample `i` joins the window's end; `lo` is its start, so a pair
-    /// arrives with `i` only once its left half is inside. `vs` holds
-    /// ordinals from `base` on: the tracked indices stay absolute so that
-    /// trimming the buffer's front never has to rewrite them.
-    fn enter(
-        &mut self,
-        i: usize,
-        lo: usize,
-        base: usize,
-        vs: &[f64],
-        budget: &mut WorkBudget,
-    ) -> bool {
-        let at = |j: usize| vs[j - base];
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if !budget.take() {
-                    return false;
-                }
-                if i > lo && at(i) < at(i - 1) {
-                    resets.push_back(i - 1);
-                }
-            }
-            Sweep::Extremum { candidates, max } => {
-                if at(i).is_nan() {
-                    return budget.take();
-                }
-                // A strict comparison keeps the earliest of equal
-                // values, which is the one `min_of`'s fold settles on
-                // and the only way `-0.0` against `0.0` agrees.
-                while let Some(&back) = candidates.back() {
-                    let beaten = if *max {
-                        at(back) < at(i)
-                    } else {
-                        at(back) > at(i)
-                    };
-                    if !beaten {
-                        break;
-                    }
-                    if !budget.take() {
-                        // This sample has not entered yet. Resuming at i is
-                        // safe: already removed candidates stay beaten.
-                        return false;
-                    }
-                    candidates.pop_back();
-                }
-                if !budget.take() {
-                    return false;
-                }
-                candidates.push_back(i);
-            }
-        }
-        true
-    }
-
-    fn leave(&mut self, i: usize) {
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if resets.front() == Some(&i) {
-                    resets.pop_front();
-                }
-            }
-            Sweep::Extremum { candidates, .. } => {
-                if candidates.front() == Some(&i) {
-                    candidates.pop_front();
-                }
-            }
-        }
-    }
-
-    fn value_work(&self) -> usize {
-        match self {
-            Sweep::Counter { resets, .. } => resets.len(),
-            Sweep::Extremum { .. } => 0,
-        }
-    }
-
-    /// The step's value, `None` where `evaluate` gives `None`. `lo`
-    /// rebases the tracked indices onto the window's slices.
-    fn value(&self, w: &Window, lo: usize) -> Option<f64> {
-        if w.ts.is_empty() {
-            return None;
-        }
-        match self {
-            Sweep::Counter { resets, is_rate } => {
-                let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
-                for i in resets {
-                    result += w.vs[i - lo];
-                }
-                extrapolated_rate(w, result, true, *is_rate)
-            }
-            Sweep::Extremum { candidates, .. } => Some(match candidates.front() {
-                Some(i) => w.vs[i - lo],
-                // Every sample is NaN, and `min_of` folds those to the
-                // last one rather than the first.
-                None => w.vs[w.vs.len() - 1],
-            }),
-        }
-    }
 }
 
 /// Evaluate the steps of `it`'s open series that are ready.
@@ -589,7 +490,7 @@ impl Sweep {
 /// A step is ready once its window's end is at or before `last_t`: the
 /// samples still to come cannot land in it. Close sets `last_t` to MAX.
 /// Edge and step cursors survive budget exhaustion. Computing one value
-/// (`evaluate` or `Sweep::value`) remains indivisible, including its ordered
+/// (`evaluate` or a sweep fold) remains indivisible, including its ordered
 /// float fold; this is not wall-clock preemption.
 /// Evaluating as the chunks arrive, rather than at close,
 /// is what lets the buffer drop everything below `lo` between chunks.
@@ -706,7 +607,8 @@ pub(crate) fn advance_range(
                 step = step.wrapping_add(p.step_ms);
             }
         }
-        Some(sweep) => {
+        Some(Sweep::Counter { resets, is_rate }) => {
+            let is_rate = *is_rate;
             'steps: while next < steps {
                 let range_end = step - p.offset_ms;
                 if range_end > ready {
@@ -717,8 +619,8 @@ pub(crate) fn advance_range(
                     if !budget.take() {
                         break 'steps;
                     }
-                    if l < h {
-                        sweep.leave(base + l);
+                    if l < h && resets.front() == Some(&(base + l)) {
+                        resets.pop_front();
                     }
                     l += 1;
                 }
@@ -726,18 +628,99 @@ pub(crate) fn advance_range(
                 // samples it skips never entered, and the state is empty.
                 h = h.max(l);
                 while h < ts.len() && ts[h] <= range_end {
-                    if !sweep.enter(base + h, base + l, base, vs, budget) {
+                    if !budget.take() {
                         break 'steps;
+                    }
+                    if h > l && vs[h] < vs[h - 1] {
+                        resets.push_back(base + h - 1);
                     }
                     h += 1;
                 }
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = sweep.value(&window(l, h, range_end), base + l) {
+                if l < h {
+                    let w = window(l, h, range_end);
+                    let lo = base + l;
+                    let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
+                    for &i in resets.iter() {
+                        result += w.vs[i - lo];
+                    }
+                    if let Some(v) = extrapolated_rate(&w, result, true, is_rate) {
+                        emit(step, v);
+                    }
+                }
+                budget.account_kernel(resets.len());
+                next += 1;
+                step = step.wrapping_add(p.step_ms);
+            }
+        }
+        Some(Sweep::Extremum { candidates, max }) => {
+            let max = *max;
+            'steps: while next < steps {
+                let range_end = step - p.offset_ms;
+                if range_end > ready {
+                    break;
+                }
+                let range_start = range_end - p.window_ms;
+                while l < ts.len() && ts[l] <= range_start {
+                    if !budget.take() {
+                        break 'steps;
+                    }
+                    if l < h && candidates.front() == Some(&(base + l)) {
+                        candidates.pop_front();
+                    }
+                    l += 1;
+                }
+                // A gap wider than the window leaves `h` behind `l`; the
+                // samples it skips never entered, and the state is empty.
+                h = h.max(l);
+                while h < ts.len() && ts[h] <= range_end {
+                    let v = vs[h];
+                    if v.is_nan() {
+                        if !budget.take() {
+                            break 'steps;
+                        }
+                        h += 1;
+                        continue;
+                    }
+                    // A strict comparison keeps the earliest of equal
+                    // values, which is the one `min_of`'s fold settles on
+                    // and the only way `-0.0` against `0.0` agrees.
+                    while let Some(&back) = candidates.back() {
+                        let beaten = if max {
+                            vs[back - base] < v
+                        } else {
+                            vs[back - base] > v
+                        };
+                        if !beaten {
+                            break;
+                        }
+                        if !budget.take() {
+                            // This sample has not entered yet. Resuming at h is
+                            // safe: already removed candidates stay beaten.
+                            break 'steps;
+                        }
+                        candidates.pop_back();
+                    }
+                    if !budget.take() {
+                        break 'steps;
+                    }
+                    candidates.push_back(base + h);
+                    h += 1;
+                }
+                if !budget.take() {
+                    break;
+                }
+                if l < h {
+                    let v = match candidates.front() {
+                        Some(&i) => vs[i - base],
+                        // Every sample is NaN, and `min_of` folds those to the
+                        // last one rather than the first.
+                        None => vs[h - 1],
+                    };
                     emit(step, v);
                 }
-                budget.account_kernel(sweep.value_work());
                 next += 1;
                 step = step.wrapping_add(p.step_ms);
             }
