@@ -27,7 +27,7 @@ use promql_engine::series::{self, Block, SERIES_ID};
 use promql_engine::{
     Engine, MemorySeriesSource, RangeQuery, SelectHints, Series, SeriesIdEncoding, SeriesSource,
 };
-use promql_parser::ast::LabelMatcher;
+use promql_parser::ast::{Expr, LabelMatcher};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
@@ -1488,12 +1488,16 @@ async fn empty_label_schema_distinguishes_empty_input_from_label_only_output() {
                 .chunked(0)
                 .blocks(nz64(45_000))
                 .rows_per_batch(nz(1));
-            let physical = Engine::new()
-                .prepare_async(
-                    &source,
-                    r#"{pod=~".*"}"#,
-                    &RangeQuery::new(0, 90_000, 30_000),
-                )
+            // No query text selects a series without labels: every selector
+            // needs a matcher that an absent label fails.
+            let engine = Engine::new();
+            let mut expr = engine.parse(r#"{pod=~".*"}"#).unwrap();
+            let Expr::VectorSelector(vs) = &mut expr else {
+                panic!("a selector parses as one");
+            };
+            vs.bypass_empty_matcher_check = true;
+            let physical = engine
+                .prepare_expr_async(&source, &expr, &RangeQuery::new(0, 90_000, 30_000))
                 .await
                 .unwrap()
                 .physical_plan()
