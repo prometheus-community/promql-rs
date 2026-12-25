@@ -67,6 +67,47 @@ fn arithmetic_precedence() {
     }
 }
 
+/// Upstream puts `bitand`, `bitor` and `bitxor` on `MUL`'s level, left
+/// associative, not below the comparisons as C does: `6 bitand 3 * 2`
+/// is `(6 bitand 3) * 2`. Like `atan2` they are keywords in any case,
+/// and upstream's `metric_identifier` and `maybe_label` still let them
+/// name a metric or a label.
+#[test]
+fn bitwise_operators_bind_like_mul_and_still_name_things() {
+    use promql_parser::token::ItemType;
+    match must_parse("6 bitand 3 * 2") {
+        Expr::Binary(b) => {
+            assert_eq!(b.op, ItemType::Mul);
+            match *b.lhs {
+                Expr::Binary(ref inner) => assert_eq!(inner.op, ItemType::Bitand),
+                other => panic!("expected nested Bitand, got {other:?}"),
+            }
+        }
+        other => panic!("expected Binary, got {other:?}"),
+    }
+    for (q, op) in [
+        ("a BITAND b", ItemType::Bitand),
+        ("a BitOr b", ItemType::Bitor),
+        ("a bitxor b", ItemType::Bitxor),
+    ] {
+        match must_parse(q) {
+            Expr::Binary(b) => assert_eq!(b.op, op, "{q}"),
+            other => panic!("{q}: expected Binary, got {other:?}"),
+        }
+    }
+    match must_parse(r#"bitand{bitor="1"}"#) {
+        Expr::VectorSelector(vs) => {
+            assert_eq!(vs.name, "bitand");
+            assert!(vs.label_matchers.iter().any(|m| m.name == "bitor"));
+        }
+        other => panic!("expected VectorSelector, got {other:?}"),
+    }
+    match must_parse("sum by (bitxor) (x)") {
+        Expr::Aggregate(a) => assert_eq!(a.grouping, ["bitxor"]),
+        other => panic!("expected Aggregate, got {other:?}"),
+    }
+}
+
 /// Upstream gives the unary rule `MUL`'s precedence, so a sign binds to
 /// the operand and not to the expression around it.
 #[test]

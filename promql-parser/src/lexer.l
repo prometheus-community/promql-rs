@@ -10,6 +10,7 @@
 (?i-u)or "LOR"
 (?i-u)unless "LUNLESS"
 (?i-u)atan2 "ATAN2"
+(?i-u)bit(and|or|xor) "BITAND"
 (?i-u)sum "SUM"
 (?i-u)avg "AVG"
 (?i-u)count_values "COUNT_VALUES"
