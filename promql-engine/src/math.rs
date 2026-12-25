@@ -305,13 +305,43 @@ pub fn kahan_sum(values: &[f64]) -> KahanSum {
     KahanSum { sum, c }
 }
 
-/// The mean of a whole series' values, with the overflow switch.
+/// The mean of a whole series' values, with the overflow switch: ports
+/// `funcAvgOverTime`'s Kahan sum and its incremental-mean fallback.
+///
+/// Mirrors [`Mean::add`] bit for bit, keeping the first-sample guard, the
+/// `incremental` flag check, and the `fdiv` overflow fallback out of the hot
+/// Kahan-sum loop.
 pub fn mean_of(values: &[f64]) -> f64 {
-    let mut m = Mean::default();
-    for v in values {
-        m.add(*v);
+    let Some((&first, rest)) = values.split_first() else {
+        return Mean::default().result();
+    };
+    let (mut value, mut c) = kahan_inc(first, 0.0, 0.0);
+    let mut count = 1.0;
+    for (i, &f) in rest.iter().enumerate() {
+        count += 1.0;
+        let (v, next_c) = kahan_inc(f, value, c);
+        if v.is_infinite() {
+            return mean_of_incremental(value, c, count, &rest[i..]);
+        }
+        value = v;
+        c = next_c;
     }
-    m.result()
+    value / count + c / count
+}
+
+#[cold]
+#[inline(never)]
+fn mean_of_incremental(mut value: f64, mut c: f64, mut count: f64, rest: &[f64]) -> f64 {
+    value /= count - 1.0;
+    c /= count - 1.0;
+    for (i, &f) in rest.iter().enumerate() {
+        if i > 0 {
+            count += 1.0;
+        }
+        let q = (count - 1.0) / count;
+        (value, c) = kahan_inc(f / count, q * value, q * c);
+    }
+    value + c
 }
 
 /// The population variance of a window's values: `varianceOverTime`
