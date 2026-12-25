@@ -20,10 +20,8 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 
 use benchfmt::{CountingAlloc, Suite};
-use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, ListArray,
-};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBufferBuilder, ListArray};
+use datafusion::arrow::datatypes::{Field, FieldRef, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::function::AccumulatorArgs;
@@ -36,7 +34,6 @@ use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use promql_engine::absent;
 use promql_engine::aggregate::{Grouped, Op};
-use promql_engine::binary::{self, Op as BinOp};
 use promql_engine::elementwise;
 use promql_engine::math::{self, FlagLane, Welford};
 use promql_engine::range::Func;
@@ -766,164 +763,6 @@ fn register_aggregate_state_merge<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     suite
 }
 
-struct BinaryFixture {
-    pairs: Vec<[ArrayRef; 3]>,
-    schema: Schema,
-    exprs: Vec<Arc<dyn PhysicalExpr>>,
-    fields: Vec<FieldRef>,
-    return_field: FieldRef,
-    udaf: datafusion::logical_expr::AggregateUDF,
-}
-
-impl BinaryFixture {
-    fn new(groups: usize, steps: usize, step_ms: i64, op: BinOp, return_bool: bool) -> Self {
-        let end_ms = (steps as i64 - 1) * step_ms;
-        // Left and right of group `i` are rows `2i` and `2i + 1`. Left
-        // ranges over 1..=100 and right sits at 50.5, so a `>` keeps about
-        // half the steps and never ties.
-        let rows: Vec<Series> = (0..groups * 2)
-            .map(|row| {
-                let (i, right) = (row / 2, row % 2 == 1);
-                let id = format!("g-{i}");
-                let name = if right { "rhs" } else { "lhs" };
-                let labels = [("__name__", name), ("group", id.as_str())];
-                let ts = (0..steps).map(|j| j as i64 * step_ms).collect();
-                let vs = (0..steps)
-                    .map(|j| {
-                        if right {
-                            50.5
-                        } else {
-                            ((i + j) % 100 + 1) as f64
-                        }
-                    })
-                    .collect();
-                Series::new(&labels, ts, vs).unwrap()
-            })
-            .collect();
-        let names = series::label_names_of(&rows);
-        let batch = series::encode(&names, &rows, WHOLE).unwrap();
-        let samples = batch.column_by_name(series::SAMPLES).unwrap();
-        let labels = batch.column_by_name(series::LABELS).unwrap();
-        let sides: ArrayRef = Arc::new(BooleanArray::from(vec![false, true]));
-        let pairs: Vec<[ArrayRef; 3]> = (0..groups)
-            .map(|i| {
-                [
-                    samples.slice(2 * i, 2),
-                    Arc::clone(&sides),
-                    labels.slice(2 * i, 2),
-                ]
-            })
-            .collect();
-        let schema = Schema::new(vec![
-            Field::new(series::SAMPLES, series::samples_type(), false),
-            Field::new("side", DataType::Boolean, false),
-            Field::new(series::LABELS, labels.data_type().clone(), false),
-        ]);
-        let mut exprs: Vec<Arc<dyn PhysicalExpr>> = vec![
-            Arc::new(Column::new(series::SAMPLES, 0)),
-            Arc::new(Column::new("side", 1)),
-            Arc::new(Column::new(series::LABELS, 2)),
-        ];
-        exprs.extend(
-            [
-                ScalarValue::from(binary::literal(op, return_bool)),
-                ScalarValue::from(""),
-                ScalarValue::Int64(Some(0)),
-                ScalarValue::Int64(Some(end_ms)),
-                ScalarValue::Int64(Some(step_ms)),
-            ]
-            .into_iter()
-            .map(|v| Arc::new(Literal::new(v)) as Arc<dyn PhysicalExpr>),
-        );
-        let fields: Vec<FieldRef> = exprs
-            .iter()
-            .map(|e| e.return_field(&schema).unwrap())
-            .collect();
-        let udaf = binary::udaf();
-        let return_field = Arc::new(Field::new("out", binary::output_type(&names), false));
-
-        // Verify the grid literals produce non-empty output before timing.
-        let args = AccumulatorArgs {
-            return_field: Arc::clone(&return_field),
-            schema: &schema,
-            ignore_nulls: false,
-            order_bys: &[],
-            is_reversed: false,
-            name: udaf.name(),
-            is_distinct: false,
-            exprs: &exprs,
-            expr_fields: &fields,
-        };
-        let mut probe = udaf.accumulator(args).unwrap();
-        probe.update_batch(&pairs[0]).unwrap();
-        let ScalarValue::List(out) = probe.evaluate().unwrap() else {
-            panic!("a list of output series")
-        };
-        assert!(!out.value(0).is_empty());
-
-        Self {
-            pairs,
-            schema,
-            exprs,
-            fields,
-            return_field,
-            udaf,
-        }
-    }
-
-    fn run(&self) {
-        let args = AccumulatorArgs {
-            return_field: Arc::clone(&self.return_field),
-            schema: &self.schema,
-            ignore_nulls: false,
-            order_bys: &[],
-            is_reversed: false,
-            name: self.udaf.name(),
-            is_distinct: false,
-            exprs: &self.exprs,
-            expr_fields: &self.fields,
-        };
-        for pair in &self.pairs {
-            let mut acc = self.udaf.accumulator(args.clone()).unwrap();
-            acc.update_batch(black_box(pair)).unwrap();
-            black_box(acc.evaluate().unwrap());
-        }
-    }
-}
-
-/// The plan's `promql_binary` aggregate over match groups: a fresh accumulator,
-/// one left and one right row, then `evaluate`. Accumulator construction is
-/// inside the timed closure because the plan builds one per match group too.
-fn register_binary_pairing<'a>(mut suite: Suite<'a>) -> Suite<'a> {
-    let steps = 1440usize;
-    let step_ms = 60_000i64;
-    for groups in [1usize, 1_000] {
-        let bytes = (groups * steps) as u64 * SAMPLE_BYTES;
-        for (name, op, return_bool) in [
-            ("add", BinOp::Add, false),
-            ("div", BinOp::Div, false),
-            ("gtr", BinOp::Gtr, false),
-            ("gtr_bool", BinOp::Gtr, true),
-        ] {
-            suite = suite.bench(
-                format!("BinaryPairing/op={name}/shape={groups}x{steps}"),
-                move |b| {
-                    let mut fix_opt = None;
-                    let fix = fix_opt.get_or_insert_with(|| {
-                        BinaryFixture::new(groups, steps, step_ms, op, return_bool)
-                    });
-                    b.set_bytes(bytes);
-                    b.report_allocs();
-                    while b.keep_running() {
-                        fix.run();
-                    }
-                },
-            );
-        }
-    }
-    suite
-}
-
 /// `elementwise::apply` under a binary operator's bound, the vector-scalar
 /// path. The sawtooth values straddle 100, so `> 100` keeps about half and
 /// the filtered path rebuilds row boundaries for a realistic fraction,
@@ -1518,7 +1357,6 @@ fn main() {
     suite = register_aggregate_multi_group(suite);
     suite = register_aggregate_singleton_spans(suite);
     suite = register_aggregate_state_merge(suite);
-    suite = register_binary_pairing(suite);
     suite = register_elementwise_binary(suite);
     suite = register_elementwise_math(suite);
     suite = register_elementwise_date(suite);

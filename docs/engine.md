@@ -118,8 +118,29 @@ span, not unconditionally over the query grid. Block-prefix ordering lets
 completed groups emit once all source partitions have passed the block;
 native batching and spill can still retain state for multiple blocks. Two
 selectors may cut different edges, especially under offsets. Their vector
-matching uses evaluated steps, not raw block/ID keys;
-existing whole-grid binary matching is not changed by this evaluator work.
+matching uses evaluated steps, not raw block/ID keys, and answers over the
+whole grid as one block.
+
+An operator between two vectors is build and probe (`binary/vector.rs`), not an
+aggregation: `VectorBinop` for arithmetic and comparison, `VectorAnd`,
+`VectorOr` and `VectorUnless` for the set operators. One operand is drained
+into what it put at each step of each match signature; the other streams
+through, a chunk row in and a chunk row out, its labels never leaving Arrow.
+Both inputs are co-partitioned by the signature, so each match group is local
+to a partition. Both operands run to completion even when one is empty: a
+nested expression can fail at the end of its stream.
+
+For arithmetic and comparison the build side is the one holding at most one
+series per match group, kept as a value per signature and step. Probe series
+reaching equal output labels at different steps leave as separate rows. A
+build duplicate fails if the probe vector has **any** sample at that step,
+even in another partition, or if a fill is specified. Each partition contributes
+probe presence and matching failures once, at end of stream. The last partition
+reports the earliest failure, with build duplicates taking precedence at a tie.
+Each partition answers `fill` for its probe side once that side is exhausted.
+
+A set operator keeps only a bit per signature and step; `or` builds its left
+operand and answers with each batch of it as it is read.
 [`engine-blocks.md`](engine-blocks.md) walks numerical block edges.
 
 ## Kernel state

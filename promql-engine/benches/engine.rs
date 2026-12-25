@@ -703,6 +703,67 @@ fn register_instant_query<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     suite
 }
 
+/// Joins against an info metric, where one side is a handful of series
+/// and the other is everything: `colos` info series, `instances` targets
+/// under each, and three membership series per target, at one step.
+///
+/// `fan_out` is one match group per colo, as wide as the colo is.
+/// `nested` joins that result again on the instance, which is a match
+/// group per target, and groups it. `and` is the set operator over the
+/// same two sides.
+fn register_info_join<'a>(mut suite: Suite<'a>) -> Suite<'a> {
+    const FAN_OUT: &str =
+        r#"up{job="node_exporter"} * on (colo_name) group_left(tier, pop_name) sliver_metadata"#;
+    const NESTED: &str = r#"group by (colo_name, instance, tier, pop_name, collection) (node_collection_membership * on (instance) group_left(tier, pop_name, colo_name) (up{job="node_exporter"} * on (colo_name) group_left(tier, pop_name) sliver_metadata))"#;
+    const AND: &str = r#"node_collection_membership and on (instance) up{job="node_exporter"}"#;
+    static SOURCES: [OnceLock<Arc<dyn SeriesSource>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let at = RangeQuery::new(30_000, 30_000, STEP_MS);
+    for (sidx, (colos, instances)) in [(200usize, 250usize), (2, 25_000)].into_iter().enumerate() {
+        for (qname, q) in [("fan_out", FAN_OUT), ("nested", NESTED), ("and", AND)] {
+            suite = suite.bench(
+                format!("EngineInfoJoin/query={qname}/shape={colos}x{instances}"),
+                move |b| {
+                    let engine = blocking_engine();
+                    let source = SOURCES[sidx].get_or_init(|| info_source(colos, instances));
+                    b.report_allocs();
+                    while b.keep_running() {
+                        black_box(
+                            engine
+                                .range_query(source.as_ref(), black_box(q), &at)
+                                .unwrap(),
+                        );
+                    }
+                },
+            );
+        }
+    }
+    suite
+}
+
+fn info_source(colos: usize, instances: usize) -> Arc<dyn SeriesSource> {
+    let mut lines = Vec::new();
+    for c in 0..colos {
+        lines.push(format!(
+            r#"sliver_metadata{{colo_name="c{c}",tier="t{}",pop_name="p{c}"}} 1x2"#,
+            c % 3
+        ));
+        for i in 0..instances {
+            lines.push(format!(
+                r#"up{{job="node_exporter",colo_name="c{c}",instance="c{c}m{i}"}} 1x2"#
+            ));
+            for k in 0..3 {
+                lines.push(format!(
+                    r#"node_collection_membership{{instance="c{c}m{i}",collection="k{k}"}} 1x2"#
+                ));
+            }
+        }
+    }
+    let series: Vec<_> = (lines.iter())
+        .map(|line| promql_parser::parse_series_desc(line).unwrap())
+        .collect();
+    Arc::new(MemorySeriesSource::from_descriptions(&series, 30.0))
+}
+
 /// Logical and physical plan explain rendering (`explain_plan` and
 /// `explain_physical_plan`) on prebuilt plans so formatting and expression
 /// folding cost is isolated from planning.
@@ -1190,6 +1251,7 @@ fn main() {
     let mut suite = Suite::with_config("promql_engine/engine", config).with_alloc(&ALLOC);
     suite = register_queries(suite, &flags, width);
     suite = register_instant_query(suite);
+    suite = register_info_join(suite);
     suite = register_plan(suite);
     suite = register_explain(suite);
     suite = register_contiguous(suite);

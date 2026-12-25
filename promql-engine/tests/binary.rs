@@ -726,11 +726,66 @@ fn a_fill_value_answers_for_a_side_with_no_series() {
         .all(|(labels, _)| labels.iter().all(|(k, _)| k == "pod")));
 }
 
-/// A match group only one side ever reached is not a match, so its
-/// duplicates are nobody's error -- until a fill gives it the other
-/// side and it becomes one.
+/// VectorBinop short-circuits an empty *vector*, not an empty match
+/// group. A disjoint probe still exposes the duplicate on the build side.
 #[test]
-fn a_group_with_no_left_side_is_empty_until_a_fill_answers_for_it() {
+fn a_duplicate_needs_a_probe_sample_but_not_a_matching_signature() {
+    use promql_engine::ExecutionOptions;
+    use std::num::NonZeroUsize;
+
+    let series = load(&[
+        r#"requests{pod="b"} 1"#,
+        r#"limit{pod="a",zone="eu"} 2"#,
+        r#"limit{pod="a",zone="us"} 3"#,
+    ]);
+    for n in [1, 4] {
+        let parts = NonZeroUsize::new(n).unwrap();
+        let source = MemorySeriesSource::from_descriptions(&series, 30.0).partitions(parts);
+        let engine = Engine::blocking_with_options(
+            EngineOptions::new()
+                .with_execution_options(ExecutionOptions::new().with_target_partitions(parts)),
+        )
+        .unwrap();
+        for query in [
+            "requests + on(pod) limit",
+            "limit + on(pod) group_right() requests",
+        ] {
+            let err = engine
+                .range_query(&source, query, &RangeQuery::new(0, 0, 30_000))
+                .unwrap_err();
+            assert!(
+                matches!(&err, EngineError::Query(msg) if msg.contains("found duplicate series")),
+                "{query}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_build_does_not_hide_a_failing_operand() {
+    let engine = engine();
+    let source = MemorySeriesSource::from_descriptions(
+        &load(&[
+            r#"requests{pod="a"} 1"#,
+            r#"limit{pod="a",zone="eu"} 2"#,
+            r#"limit{pod="a",zone="us"} 3"#,
+        ]),
+        30.0,
+    );
+    for op in ["*", "and"] {
+        let query = format!("(requests + on(pod) limit) {op} on() missing");
+        let err = engine
+            .range_query(&source, &query, &RangeQuery::new(0, 0, 30_000))
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Query(msg) if msg.contains("found duplicate series")),
+            "{query}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_left_vector_suppresses_duplicates_unless_filled() {
     let engine = engine();
     // Two `limit` series in one `on(pod)` group and no `requests` at
     // all, which is a duplicate on the right waiting to be noticed.
@@ -823,7 +878,10 @@ fn matching_is_per_step_not_per_series() {
     let batches = engine()
         .range_query(&source, "requests / errors", &range)
         .expect("the query runs");
+    // A row per left series, as upstream has a sample per left series:
+    // equal labels over disjoint steps are one series once collected.
     let series = promql_engine::series::decode(&batches).expect("the canonical shape decodes");
+    let series = promql_engine::series::coalesce(series).expect("the steps are disjoint");
     assert_eq!(series.len(), 1);
     assert_eq!(series[0].timestamps(), [60_000]);
     assert_eq!(series[0].values(), [10.0]);

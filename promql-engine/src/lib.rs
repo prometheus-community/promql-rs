@@ -30,7 +30,7 @@
 
 pub mod absent;
 pub mod aggregate; // benches/kernels.rs
-pub mod binary; // benches/kernels.rs
+pub mod binary;
 mod buffer;
 pub(crate) mod drop_name;
 pub mod elementwise; // benches/kernels.rs
@@ -46,6 +46,7 @@ pub mod math; // benches/kernels.rs
 pub(crate) mod matrix;
 pub(crate) mod memory;
 pub(crate) mod params;
+mod physical;
 pub(crate) mod plan;
 pub mod range; // benches/kernels.rs
 pub(crate) mod relabel;

@@ -11,9 +11,9 @@
 # (`promql_engine::explain_plan`) must all contain; `tests/bench_queries.rs`
 # checks it, so a planner change cannot move an entry onto another path while
 # its benchmark keeps its name. Engine operators render as plan lines
-# (`SeriesEval: rate(…`), but elementwise, `label_replace` and binary
-# operators render as raw DataFusion calls, so their entries name the call
-# and its operator literals (`promql_binary(`, `Utf8("/")`) and leave out the
+# (`SeriesEval: rate(…`, `VectorBinop: /`), but elementwise functions and
+# `label_replace` render as raw DataFusion calls. Their entries name the call
+# and its operator literals (`promql_elementwise(`, `Utf8("*")`) and leave out the
 # planner's generated aliases (`binary_0`), which can change without the
 # path changing. A short text such as `or` is a trap: `vector_selector`
 # contains it.
@@ -127,24 +127,24 @@ covers = "the other comparisons with a scalar"
 [[query]]
 name = "one_to_one"
 expr = "http_requests_total / http_requests_total"
-kernel = ['promql_binary(', 'Utf8("/"), Utf8("")']
+kernel = "VectorBinop: /\n"
 covers = "the other arithmetic and comparison operators between vectors"
 
 [[query]]
 name = "group_left"
 expr = "http_requests_total / on(job) group_left() sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("/"), Utf8("on(job) group_left()")']
+kernel = "VectorBinop: / on(job) group_left()\n"
 covers = "group_right"
 
 [[query]]
 name = "group_left_fill"
 expr = "http_requests_total / on(job) group_left() fill(0) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("on(job) group_left() fill_left(0.0) fill_right(0.0)")']
+kernel = 'VectorBinop: / on(job) group_left() fill_left(0.0) fill_right(0.0)'
 
 [[query]]
 name = "or"
 expr = "http_requests_total or on(job) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("or"), Utf8("on(job)")']
+kernel = 'VectorOr: or on(job)'
 
 [[query]]
 name = "sum_by_name"
@@ -156,5 +156,5 @@ kernel = ['Aggregate: groupBy=[[', 'labels.__name__']
 [[query]]
 name = "and"
 expr = "http_requests_total and on(job) sum by (job) (http_requests_total)"
-kernel = ['promql_binary(', 'Utf8("and"), Utf8("on(job)")']
+kernel = 'VectorAnd: and on(job)'
 covers = "unless"

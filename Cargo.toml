@@ -34,6 +34,7 @@ tikv-jemallocator = { version = "0.7", features = ["profiling"] }
 # would otherwise end up with two Arrows and a type mismatch at the seam.
 datafusion = "56.0.0"
 futures = "0.3"
+hashbrown = "0.17.1"
 insta = { version = "1", features = ["filters"] }
 lrlex = "0.13"
 lrpar = "0.13"

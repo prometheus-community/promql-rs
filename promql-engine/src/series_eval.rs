@@ -14,11 +14,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::{internal_err, DFSchema, DFSchemaRef, Result};
-use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
+use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 
 use crate::buffer::Kernel;
 use crate::params::Params;
@@ -120,23 +119,7 @@ impl UserDefinedLogicalNodeCore for SeriesEval {
 }
 
 #[derive(Debug)]
-pub(crate) struct SeriesEvalQueryPlanner;
-
-#[async_trait]
-impl QueryPlanner for SeriesEvalQueryPlanner {
-    async fn create_physical_plan(
-        &self,
-        plan: &LogicalPlan,
-        session: &dyn Session,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SeriesEvalPlanner)])
-            .create_physical_plan(plan, session)
-            .await
-    }
-}
-
-#[derive(Debug)]
-struct SeriesEvalPlanner;
+pub(crate) struct SeriesEvalPlanner;
 
 #[async_trait]
 impl ExtensionPlanner for SeriesEvalPlanner {
@@ -168,6 +151,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::{Dependency, FunctionalDependence, FunctionalDependencies};
     use datafusion::logical_expr::{col, EmptyRelation};
+    use datafusion::physical_planner::DefaultPhysicalPlanner;
 
     use super::*;
     use crate::params::Reach;

@@ -518,7 +518,7 @@ mod tests {
         let state = datafusion::execution::session_state::SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_target_partitions(8))
             .with_default_features()
-            .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            .with_query_planner(Arc::new(crate::physical::PromqlQueryPlanner))
             .build();
         let ctx = SessionContext::new_with_state(state);
         // `tests/sort.rs`'s `VALUES`, one series per partition and out of

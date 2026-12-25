@@ -200,6 +200,21 @@ fn cases() -> Vec<Case> {
             streamed: false,
         },
         Case {
+            name: "resident/1h_10000/one_row/binop_one_to_one",
+            query: "http_requests_total + http_requests_total",
+            source: || memory(10_000, 300, 15_000),
+            range: wide_range(),
+            streamed: false,
+        },
+        Case {
+            name: "resident/1h_10000/one_row/binop_group_left",
+            query:
+                "http_requests_total / on(route) group_left() sum by (route) (http_requests_total)",
+            source: || memory(10_000, 300, 15_000),
+            range: wide_range(),
+            streamed: false,
+        },
+        Case {
             name: "resident/30d_1000/chunk120_x8192/selector",
             query: SELECTOR,
             source: || Arc::new(Generated::resident(long(Some(120), 8192))),
