@@ -35,8 +35,9 @@ pub(crate) struct SeriesFold {
 }
 
 /// The sample vectors of a finished series, emptied, for the next series to
-/// fill rather than grow its own from nothing. They keep the capacity of
-/// the longest output they have held since a batch last trimmed them.
+/// fill rather than grow its own from nothing. They keep the longest capacity
+/// of the current batch, and are dropped when the batch fills, at a block
+/// edge, and at the end of the input.
 #[derive(Default)]
 pub(crate) struct SpareSamples {
     timestamps: Vec<i64>,
@@ -63,8 +64,6 @@ impl SingleSeriesSamples {
         }
     }
 
-    /// The series' vectors, emptied, for the next one. An inline series
-    /// has none to leave.
     fn into_spare(self) -> SpareSamples {
         match self {
             Self::Inline(_) => SpareSamples::default(),
@@ -82,8 +81,9 @@ impl SingleSeriesSamples {
     /// Ahead of a batch's charge the series, sealed or still being filled,
     /// keeps at most twice the samples it holds, as
     /// [`SamplesBuilder::take_first`] does, and none or one goes back
-    /// inline. A batch goes out at most once while a series is filled, so
-    /// it regrows from there at most once.
+    /// inline. It regrows from there at most once: `poll_inner` sends a
+    /// batch only once it has a row, and a batch gets its rows from series
+    /// that close, so no second batch goes out while this series is filled.
     pub(crate) fn trim(&mut self) {
         let Self::Heap { timestamps, values } = self else {
             return;
@@ -248,7 +248,6 @@ impl SeriesFold {
         }
     }
 
-    /// The fold's sample vectors, emptied, for the next series.
     pub(crate) fn into_spare(self) -> SpareSamples {
         self.out.into_spare()
     }
