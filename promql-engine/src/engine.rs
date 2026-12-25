@@ -20,7 +20,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::error::DataFusionError;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -36,7 +35,7 @@ pub use crate::plan::RangeQuery;
 use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
-use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_scalar};
+use crate::{absent, aggregate, elementwise, labels, matrix, sort, to_scalar};
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
 /// one field each, under a name that follows upstream's.
@@ -162,23 +161,6 @@ impl PreparedQuery {
     }
 }
 
-/// A failure out of DataFusion as the caller should read it.
-///
-/// A UDAF has no way to fail but a `DataFusionError`, so the matching
-/// errors [`crate::binary`] raises arrive looking exactly like a bug in
-/// this crate. They are neither: Prometheus refuses the same query with
-/// the same words, so they are an answer. Named one by one rather than
-/// lifting every execution error, which would turn the next real bug
-/// into a query result.
-fn lift(error: DataFusionError) -> EngineError {
-    match error.find_root() {
-        DataFusionError::Execution(message) if binary::is_matching_error(message) => {
-            EngineError::Query(message.clone())
-        }
-        _ => EngineError::from(error),
-    }
-}
-
 impl Engine {
     /// An engine for async callers, with stock Prometheus's options. Use the
     /// `*_async` methods.
@@ -207,7 +189,7 @@ impl Engine {
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
-            .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            .with_query_planner(Arc::new(crate::physical::PromqlQueryPlanner))
             .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
         let ctx = SessionContext::new_with_state(state);
@@ -217,8 +199,6 @@ impl Engine {
         ctx.register_udaf(to_scalar::udaf());
         ctx.register_udf(elementwise::udf());
         ctx.register_udf(matrix::udf());
-        ctx.register_udaf(binary::udaf());
-        ctx.register_udf(binary::unnested_udf());
         ctx.register_udf(sort::Natural::udf());
         ctx.register_udf(sort::Set::udf());
         Self {
@@ -499,10 +479,8 @@ impl Engine {
         // Never execute the template: resetting only after collection would
         // miss cancellation and let concurrent executions share exchange state.
         // SeriesSetExec::reset_state also resets its protected source subtree.
-        let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
-        let batches = physical_plan::collect(exec, self.ctx.task_ctx())
-            .await
-            .map_err(lift)?;
+        let exec = reset_plan_states(Arc::clone(prepared.physical_plan()))?;
+        let batches = physical_plan::collect(exec, self.ctx.task_ctx()).await?;
         labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
     }
 

@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::catalog::Session;
-use datafusion::common::{Column, ScalarValue};
+use datafusion::common::ScalarValue;
 use datafusion::datasource::{provider_as_source, MemTable};
 use datafusion::functions::string::expr_fn::concat_ws;
 use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
@@ -50,6 +50,7 @@ use promql_parser::token::ItemType;
 use crate::absent;
 use crate::aggregate::{self, Op};
 use crate::binary;
+use crate::binary::vector::VectorBinop;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
@@ -405,17 +406,6 @@ fn is_set(op: promql_parser::token::ItemType) -> bool {
 /// spelling: `+_0` as a relation alias is a name nothing else in the
 /// plan text would survive being asked to parse.
 const BINARY_STAGE: &str = "binary";
-
-/// The column a match group's output series arrive in, before `Unnest`
-/// makes a row of each. Not a group alias and not a label name:
-/// `labels::group_exprs` prefixes every key it makes, so nothing it
-/// produces can be spelled this way.
-const PAIRS: &str = "__pairs__";
-
-/// What `Unnest` calls one field of an opened struct.
-fn pair_column(field: &str) -> Column {
-    Column::new_unqualified(format!("{PAIRS}.{field}"))
-}
 
 /// The operator a binary expression is, or the feature that stands in
 /// the way of planning it.
@@ -1255,10 +1245,9 @@ impl Planner<'_> {
 
     /// Two vectors, matched on the signature the modifiers name.
     ///
-    /// Both sides are widened to one label schema and unioned, so a
-    /// single `Aggregate` over the match signature is the pairing;
-    /// [`crate::binary`] says why a grouping is the right node and why
-    /// it answers with a list of series rather than one.
+    /// Both sides are widened to one label schema, which is all a
+    /// [`VectorBinop`] asks of its inputs; [`binary::vector`] says how
+    /// it pairs them.
     async fn vector_vector(
         &mut self,
         b: &BinaryExpr,
@@ -1296,7 +1285,7 @@ impl Planner<'_> {
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
         // The `on` labels join the schema even where neither side
         // carries them: a label both sides lack is the empty string on
-        // both, which is a match, and the grouping needs a column to
+        // both, which is a match, and the signature needs a column to
         // say so.
         let mut names: Vec<String> = lhs
             .label_names
@@ -1323,59 +1312,18 @@ impl Planner<'_> {
         names.sort();
         names.dedup();
 
-        // Upstream's `signatureFunc`: `on` names the whole signature,
-        // `ignoring` takes its labels and the metadata labels out of it.
-        let keys: Vec<String> = match matching.on {
-            true => matching.labels.clone(),
-            false => names
-                .iter()
-                .filter(|n| {
-                    !drop_name::is_metadata(n) && *n != DROP_NAME && !matching.labels.contains(n)
-                })
-                .cloned()
-                .collect(),
-        };
-
-        let left = self.operand(lhs, &names, false)?;
-        let right = self.operand(rhs, &names, true)?;
-        let plan = LogicalPlanBuilder::from(left)
-            .union(right)?
-            .aggregate(
-                labels::group_exprs(&keys),
-                vec![binary::call(
-                    col(SAMPLES),
-                    col(binary::SIDE),
-                    col(LABELS),
-                    op,
-                    return_bool,
-                    &matching,
-                    self.query.start_ms,
-                    self.query.end_ms,
-                    self.query.step_ms,
-                    self.delayed_name_removal,
-                )
-                .alias(PAIRS)],
-            )?
-            // Twice: the first turns the list into one row per output
-            // series, the second opens the struct that row holds into
-            // its own columns. Reaching into it with `get_field`
-            // instead lets a projection pushdown float the read back
-            // under the `Unnest`, where the column is still a list.
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .project(whole_grid(
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_LABELS))])
-                    .alias(LABELS),
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_SAMPLES))])
-                    .alias(SAMPLES),
-            ))?
-            .build()?;
-        // The aggregation builds the result labels itself, in the
-        // schema both sides were widened to; which of them a given
-        // query leaves empty everywhere is upstream's `resultMetric`
-        // to decide, not the planner's.
+        let left = self.operand(lhs, &names)?;
+        let right = self.operand(rhs, &names)?;
+        let plan = VectorBinop::try_new(
+            [left, right],
+            op,
+            return_bool,
+            self.delayed_name_removal,
+            matching,
+            names.clone(),
+            self.query,
+        )?
+        .into_plan();
         Ok(Planned {
             plan,
             label_names: names,
@@ -1383,21 +1331,15 @@ impl Planner<'_> {
         })
     }
 
-    /// One operand in the shape the union takes: the shared label
-    /// schema, the samples, and which side it is.
-    fn operand(
-        &mut self,
-        operand: Planned,
-        names: &[String],
-        is_rhs: bool,
-    ) -> Result<LogicalPlan, EngineError> {
+    /// One operand in the shape the matching takes: the shared label
+    /// schema and the samples.
+    fn operand(&mut self, operand: Planned, names: &[String]) -> Result<LogicalPlan, EngineError> {
         let stage = self.stage(BINARY_STAGE);
         Ok(LogicalPlanBuilder::from(operand.plan)
             .alias(stage)?
             .project(vec![
                 labels::widen(&operand.label_names, names, operand.marked).alias(LABELS),
                 col(SAMPLES),
-                lit(is_rhs).alias(binary::SIDE),
             ])?
             .build()?)
     }
@@ -1768,10 +1710,8 @@ impl Planner<'_> {
 }
 
 /// The canonical columns with the one block [`Planner::scalar_series`]
-/// uses too. Two operands' edges need not agree, since a selector's offset
-/// moves them, so the pairing groups by the match signature alone and
-/// holds the whole grid; grouping by block as well would split a pair
-/// whose sides fall in different blocks and drop it.
+/// uses too, for an aggregation that answers with one series over the
+/// whole grid and has no block of its own to carry.
 fn whole_grid(
     labels: datafusion::logical_expr::Expr,
     samples: datafusion::logical_expr::Expr,

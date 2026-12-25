@@ -3062,6 +3062,7 @@ dependencies = [
  "chrono",
  "datafusion",
  "futures",
+ "hashbrown 0.17.1",
  "insta",
  "jemalloc_pprof",
  "promql-common",

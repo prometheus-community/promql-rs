@@ -137,7 +137,7 @@ pub const MAX_STEPS: usize = 1_000_000;
 /// `name` is the operator the messages speak for: two functions walk the
 /// same grid, and a complaint about a sample has to name the one the
 /// user's query reached.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 pub(crate) struct Grid {
     name: &'static str,
     start_ms: i64,
