@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 831 of 1056 evals pass (78.7%).**
+**Core: 857 of 1056 evals pass (81.2%).**
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 94 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
-All but the flag-gated: **833 of 2011 evals pass** (41.4%).
+All but the flag-gated: **859 of 2011 evals pass** (42.7%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 831 |
-| not passing | 225 |
+| passing | 857 |
+| not passing | 199 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -36,9 +36,9 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 
 | failing evals | reason |
 |---:|---|
-| 134 | missing features |
+| 108 | missing features |
 | 91 | unattributed |
-| 225 | **total** |
+| 199 | **total** |
 
 ## Missing features
 
@@ -46,9 +46,7 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 |---:|---|
 | 54 | the histogram_quantile function |
 | 36 | the histogram_fraction function |
-| 19 | the topk aggregation |
 | 9 | the quantile aggregation |
-| 7 | the bottomk aggregation |
 | 6 | the count_values aggregation |
 | 1 | the predict_linear function with a scalar argument that changes between steps |
 | 1 | the quantile_over_time function with a scalar argument that changes between steps |
@@ -165,6 +163,7 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | operators | 214 | 72 | 0 | 0 | 144 (67%) | 142 of 142 (100%) | core green |
 | extended_vectors | 35 | 4 | 0 | 139 | 31 (89%) | 31 of 31 (100%) | core green |
 | selectors | 31 | 0 | 0 | 0 | 31 (100%) | 31 of 31 (100%) | core green |
+| name_label_dropping | 30 | 0 | 1 | 0 | 29 (97%) | 29 of 29 (100%) | core green |
 | unquoted_utf8_names | 27 | 0 | 0 | 0 | 27 (100%) | 27 of 27 (100%) | core green |
 | literals | 25 | 0 | 0 | 0 | 25 (100%) | 25 of 25 (100%) | core green |
 | trig_functions | 21 | 0 | 0 | 0 | 21 (100%) | 21 of 21 (100%) | core green |
@@ -176,9 +175,8 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | fill-modifier | 1 | 0 | 0 | 49 | 1 (100%) | 1 of 1 (100%) | core green |
 | functions | 399 | 107 | 8 | 142 | 281 (70%) | 281 of 284 (99%) |  |
 | type_and_unit | 65 | 0 | 0 | 0 | 63 (97%) | 63 of 65 (97%) |  |
-| name_label_dropping | 30 | 0 | 1 | 0 | 27 (90%) | 27 of 29 (93%) |  |
+| aggregators | 165 | 35 | 0 | 2 | 117 (71%) | 117 of 130 (90%) |  |
 | at_modifier | 77 | 0 | 31 | 1 | 38 (49%) | 38 of 46 (83%) |  |
-| aggregators | 165 | 35 | 0 | 2 | 93 (56%) | 93 of 130 (72%) |  |
 | histograms | 176 | 87 | 0 | 19 | 8 (5%) | 8 of 89 (9%) |  |
 | bitwise | 87 | 18 | 0 | 0 | 0 (0%) | 0 of 69 (0%) |  |
 | start_timestamps | 24 | 8 | 2 | 16 | 0 (0%) | 0 of 14 (0%) |  |

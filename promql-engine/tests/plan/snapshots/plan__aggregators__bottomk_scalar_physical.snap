@@ -1,0 +1,21 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "bottomk(scalar(k), x)"
+---
+ProjectionExec: expr=[promql_unnested(__pairs__.labels@2), promql_unnested(__pairs__.samples@3), block_start@0, block_end@1]
+  UnnestExec
+    UnnestExec
+      AggregateExec: mode=FinalPartitioned, gby=[block_start@0, block_end@1], aggr=[promql_bottomk(labels, samples, __promql_k) as __pairs__]
+        RepartitionExec: partitioning=Hash([block_start@0, block_end@1], target_partitions), input_partitions=4
+          AggregateExec: mode=Partial, gby=[block_start@3, block_end@4], aggr=[promql_bottomk(labels, samples, __promql_k) as __pairs__]
+            CrossJoinExec
+              ProjectionExec: expr=[promql_k(samples@0) as __promql_k]
+                AggregateExec: mode=Final, gby=[], aggr=[scalar(samples[said]@0, 600000..1200000 step 30s)]
+                  CoalescePartitionsExec
+                    AggregateExec: mode=Partial, gby=[], aggr=[scalar(samples@0, 600000..1200000 step 30s)]
+                      SeriesEvalExec: kernel=Selector(Value), grid=Params { start_ms: 600000, end_ms: 1200000, step_ms: 30000, window_ms: 300000, offset_ms: 0, at_ms: None }, labels pruned
+                        SeriesSetExec: k 300000..1200000 window=5m step=30s func=scalar, partitioning=UnknownPartitioning(4)
+                          DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+              SeriesEvalExec: kernel=Selector(Value), grid=Params { start_ms: 600000, end_ms: 1200000, step_ms: 30000, window_ms: 300000, offset_ms: 0, at_ms: None }
+                SeriesSetExec: x 300000..1200000 window=5m step=30s func=bottomk by=(), partitioning=UnknownPartitioning(4)
+                  DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]

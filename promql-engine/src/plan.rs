@@ -49,6 +49,7 @@ use promql_parser::token::ItemType;
 
 use crate::absent;
 use crate::aggregate::{self, Op};
+use crate::aggregation_k;
 use crate::binary;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
@@ -412,9 +413,27 @@ const BINARY_STAGE: &str = "binary";
 /// produces can be spelled this way.
 const PAIRS: &str = "__pairs__";
 
-/// What `Unnest` calls one field of an opened struct.
-fn pair_column(field: &str) -> Column {
-    Column::new_unqualified(format!("{PAIRS}.{field}"))
+/// Open the list, then the struct. A `get_field` instead lets projection
+/// pushdown float the read under `Unnest`, where the column is still a list.
+fn unnest_pairs(
+    builder: LogicalPlanBuilder,
+    keep_block: bool,
+) -> Result<LogicalPlanBuilder, EngineError> {
+    let field = |name: &str, alias: &str| {
+        let column = Column::new_unqualified(format!("{PAIRS}.{name}"));
+        binary::unnested_udf().call(vec![col(column)]).alias(alias)
+    };
+    let labels = field(binary::PAIR_LABELS, LABELS);
+    let samples = field(binary::PAIR_SAMPLES, SAMPLES);
+    let projection = if keep_block {
+        vec![labels, samples, col(BLOCK_START), col(BLOCK_END)]
+    } else {
+        whole_grid(labels, samples)
+    };
+    Ok(builder
+        .unnest_column(Column::new_unqualified(PAIRS))?
+        .unnest_column(Column::new_unqualified(PAIRS))?
+        .project(projection)?)
 }
 
 /// The operator a binary expression is, or the feature that stands in
@@ -1338,40 +1357,23 @@ impl Planner<'_> {
 
         let left = self.operand(lhs, &names, false)?;
         let right = self.operand(rhs, &names, true)?;
-        let plan = LogicalPlanBuilder::from(left)
-            .union(right)?
-            .aggregate(
-                labels::group_exprs(&keys),
-                vec![binary::call(
-                    col(SAMPLES),
-                    col(binary::SIDE),
-                    col(LABELS),
-                    op,
-                    return_bool,
-                    &matching,
-                    self.query.start_ms,
-                    self.query.end_ms,
-                    self.query.step_ms,
-                    self.delayed_name_removal,
-                )
-                .alias(PAIRS)],
-            )?
-            // Twice: the first turns the list into one row per output
-            // series, the second opens the struct that row holds into
-            // its own columns. Reaching into it with `get_field`
-            // instead lets a projection pushdown float the read back
-            // under the `Unnest`, where the column is still a list.
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .project(whole_grid(
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_LABELS))])
-                    .alias(LABELS),
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_SAMPLES))])
-                    .alias(SAMPLES),
-            ))?
-            .build()?;
+        let pairs = LogicalPlanBuilder::from(left).union(right)?.aggregate(
+            labels::group_exprs(&keys),
+            vec![binary::call(
+                col(SAMPLES),
+                col(binary::SIDE),
+                col(LABELS),
+                op,
+                return_bool,
+                &matching,
+                self.query.start_ms,
+                self.query.end_ms,
+                self.query.step_ms,
+                self.delayed_name_removal,
+            )
+            .alias(PAIRS)],
+        )?;
+        let plan = unnest_pairs(pairs, false)?.build()?;
         // The aggregation builds the result labels itself, in the
         // schema both sides were widened to; which of them a given
         // query leaves empty everywhere is upstream's `resultMetric`
@@ -1410,22 +1412,24 @@ impl Planner<'_> {
     /// argument that does not move; one that does is named as the gap it
     /// is rather than silently taken at its first value.
     fn constant(&self, expr: &Expr, what: &str) -> Result<f64, EngineError> {
-        let mut folded: Option<f64> = None;
-        for ts in grid_of(self.query).steps() {
-            let v = scalar::fold(expr, ts)?;
-            match folded {
-                Some(first) if first.to_bits() != v.to_bits() => {
-                    return Err(EngineError::Unsupported(format!(
-                        "{what} with a scalar argument that changes between steps"
-                    )))
-                }
-                _ => folded = Some(v),
+        self.fold_constant(expr)?.ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "{what} with a scalar argument that changes between steps"
+            ))
+        })
+    }
+
+    fn fold_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
+        if let Expr::NumberLiteral(n) = unwrap_arg(expr) {
+            return Ok(Some(n.val));
+        }
+        let first = scalar::fold(expr, self.query.start_ms)?;
+        for ts in grid_of(self.query).steps().skip(1) {
+            if scalar::fold(expr, ts)?.to_bits() != first.to_bits() {
+                return Ok(None);
             }
         }
-        // An empty grid cannot happen: the step check above has already
-        // refused a non-positive step, and start..=end always holds one
-        // step.
-        folded.ok_or_else(|| EngineError::Query("the query has no steps".into()))
+        Ok(Some(first))
     }
 
     /// One of the four ordering functions over an instant vector.
@@ -1704,7 +1708,87 @@ impl Planner<'_> {
         })
     }
 
+    /// `aggregationK` keeps the winners' entire label sets. In particular,
+    /// neither `by` nor `without` authorizes pruning the other labels.
+    async fn selection(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        let top = agg.op == ItemType::Topk;
+        let name = if top { "topk" } else { "bottomk" };
+        let param = agg
+            .param
+            .as_deref()
+            .ok_or_else(|| EngineError::Query(format!("{name} requires a scalar parameter")))?;
+        if value_type(param) != ValueType::Scalar || value_type(&agg.expr) != ValueType::Vector {
+            return Err(EngineError::Query(format!(
+                "{name} expects a scalar and an instant vector"
+            )));
+        }
+        let constant = match unwrap_arg(param) {
+            Expr::Call(c) if c.func.name == "scalar" => None,
+            expr => self.fold_constant(expr)?,
+        };
+        if let Some(k) = constant {
+            aggregation_k::validate(&[k])?;
+        }
+        let constant = constant.map(|k| k as usize);
+        let grouping = (!agg.without).then(|| Grouping {
+            labels: agg.grouping.clone(),
+            by: true,
+        });
+        let input = self
+            .expr(
+                &agg.expr,
+                Above {
+                    func: Some(name),
+                    grouping: grouping.as_ref(),
+                    reads: None,
+                },
+            )
+            .await?;
+        let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
+        let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
+        group.extend(labels::group_exprs(&keys));
+        let builder = if constant.is_some() {
+            LogicalPlanBuilder::from(input.plan)
+        } else {
+            let scalar = self.expr(param, Above::default()).await?;
+            LogicalPlanBuilder::from(scalar.plan)
+                .project(vec![aggregation_k::parameter()])?
+                .cross_join(input.plan)?
+        };
+        let winners = builder.aggregate(
+            group,
+            vec![aggregation_k::call(top, constant, self.query).alias(PAIRS)],
+        )?;
+        let mut builder = unnest_pairs(winners, true)?;
+        // Only a root instant vector has an order. Sort the surviving rows,
+        // never the candidates, and keep each grouping key contiguous.
+        if self.query.start_ms == self.query.end_ms
+            && matches!(self.root, Expr::Aggregate(a) if std::ptr::eq(a, agg))
+        {
+            let func = if top {
+                sort::Func::SortDesc
+            } else {
+                sort::Func::Sort
+            };
+            let mut order: Vec<_> = keys
+                .iter()
+                .map(|key| labels::field(&input.label_names, key).sort(true, false))
+                .collect();
+            order.extend(sort::exprs(func, &[], &input.label_names));
+            order.push(sort::Set::udf().call(vec![col(LABELS)]).sort(true, false));
+            builder = builder.sort(order)?;
+        }
+        Ok(Planned {
+            plan: builder.build()?,
+            label_names: input.label_names,
+            marked: input.marked,
+        })
+    }
+
     async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        if matches!(agg.op, ItemType::Topk | ItemType::Bottomk) {
+            return self.selection(agg).await;
+        }
         let op = Op::from_token(agg.op)
             .ok_or_else(|| EngineError::Unsupported(format!("the {} aggregation", agg.op)))?;
         if agg.param.is_some() {
@@ -2351,14 +2435,11 @@ mod tests {
             let query = format!("{op} by (pod) (up)");
             assert!(plan_of(&query, range).await.is_ok(), "{query}");
         }
-        for op in [
-            "topk",
-            "bottomk",
-            "quantile",
-            "count_values",
-            "limitk",
-            "limit_ratio",
-        ] {
+        for op in ["topk", "bottomk"] {
+            let query = format!("{op} by (pod) (1, up)");
+            assert!(plan_of(&query, range).await.is_ok(), "{query}");
+        }
+        for op in ["quantile", "count_values", "limitk", "limit_ratio"] {
             let query = format!("{op}(1, up)");
             let err = plan_of(&query, range).await.unwrap_err();
             assert!(matches!(err, EngineError::Unsupported(_)), "{query}: {err}");
