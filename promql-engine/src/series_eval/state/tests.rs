@@ -360,3 +360,270 @@ fn output_sample_count_rejects_list_offset_overflow_before_copying() {
         );
     }
 }
+
+type Heap = (*const i64, usize, *const f64, usize);
+
+fn heap(fold: &SeriesFold) -> Option<Heap> {
+    match &fold.out {
+        SingleSeriesSamples::Heap { timestamps, values } => Some(whole(timestamps, values)),
+        SingleSeriesSamples::Inline(_) => None,
+    }
+}
+
+fn whole(timestamps: &Vec<i64>, values: &Vec<f64>) -> Heap {
+    (
+        timestamps.as_ptr(),
+        timestamps.capacity(),
+        values.as_ptr(),
+        values.capacity(),
+    )
+}
+
+fn output(fold: &SeriesFold) -> (Vec<i64>, Vec<f64>) {
+    let mut output = SamplesBuilder::default();
+    fold.out.append_to(&mut output);
+    output.finish_row();
+    let array = output.take_all();
+    let (ts, vs) = crate::series::sample_slices(array.values().as_struct());
+    (ts.to_vec(), vs.to_vec())
+}
+
+/// A fold fills the vectors the series before it left, where they are, and
+/// leaves them emptied for the next. Only the longest series so far grows
+/// them, and a series with one sample or none hands them on as it got them.
+#[test]
+fn a_fold_fills_the_sample_vectors_the_last_series_left() {
+    const STEPS: i64 = 100;
+    let context = EvalContext::new(
+        Kernel::Selector(crate::selector::Pick::Value),
+        Params {
+            start_ms: 0,
+            end_ms: 50 * (STEPS - 1),
+            ..grid()
+        },
+    );
+    let ts: Vec<_> = (0..STEPS).map(|step| 50 * step).collect();
+    let vs: Vec<_> = (0..STEPS).map(|step| step as f64).collect();
+
+    // A stream's first series has nothing to fill and grows its own.
+    let mut first = SeriesFold::new(&context);
+    let empty = first.heap_size();
+    first.push(&context, &ts, &vs);
+    first.finish_output(&context);
+    assert_eq!(output(&first), (ts.clone(), vs.clone()));
+    let grown = heap(&first).expect("a second sample");
+    assert!(grown.1 >= STEPS as usize && grown.3 >= STEPS as usize);
+    let charged = (grown.1 + grown.3) * 8;
+    let spare = first.into_spare();
+    assert!(spare.timestamps.is_empty() && spare.values.is_empty());
+    assert_eq!(whole(&spare.timestamps, &spare.values), grown);
+
+    // One as long starts in them, charges them before it has a sample,
+    // fills them without moving them, and holds none of the first one's
+    // samples.
+    let mut second = SeriesFold::with_spare(&context, spare);
+    assert_eq!(heap(&second), Some(grown));
+    assert_eq!(second.out.len(), 0);
+    assert_eq!(second.heap_size(), empty + charged);
+    for step in 0..STEPS {
+        second.push(&context, &[50 * step], &[(STEPS + step) as f64]);
+        assert_eq!(heap(&second), Some(grown), "moved at step {step}");
+    }
+    second.finish_output(&context);
+    assert_eq!(heap(&second), Some(grown));
+    let later: Vec<_> = (0..STEPS).map(|step| (STEPS + step) as f64).collect();
+    assert_eq!(output(&second), (ts.clone(), later));
+
+    // One sample goes into them too, and they pass on as they were.
+    let mut single = SeriesFold::with_spare(&context, second.into_spare());
+    single.push(&context, &[50 * (STEPS - 1)], &[7.]);
+    single.finish_output(&context);
+    assert_eq!(output(&single), (vec![50 * (STEPS - 1)], vec![7.]));
+    assert_eq!(heap(&single), Some(grown));
+    single.release_input();
+    assert_eq!(single.heap_size(), charged);
+
+    // So does a series with no sample at all.
+    let mut none = SeriesFold::with_spare(&context, single.into_spare());
+    none.finish_output(&context);
+    assert_eq!(output(&none), (vec![], vec![]));
+    assert_eq!(heap(&none), Some(grown));
+
+    // A short series after a long one allocates nothing and shrinks nothing.
+    let mut short = SeriesFold::with_spare(&context, none.into_spare());
+    short.push(&context, &[0, 50], &[1., 2.]);
+    short.finish_output(&context);
+    assert_eq!(output(&short), (vec![0, 50, 100], vec![1., 2., 2.]));
+    assert_eq!(heap(&short), Some(grown));
+    assert_eq!(short.out.heap_size(), charged);
+}
+
+/// A series left no vectors starts inline and takes two slots at its second
+/// sample, as it did before any were left, so a stream's first series is
+/// charged what it was. An inline series has none to leave either.
+#[test]
+fn a_series_left_no_vectors_takes_two_slots_at_its_second_sample() {
+    let mut samples = SingleSeriesSamples::with_spare(SpareSamples::default());
+    assert!(matches!(samples, SingleSeriesSamples::Inline(None)));
+    samples.push(0, 1.);
+    assert_eq!(samples.heap_size(), 0);
+    let spare = samples.into_spare();
+    assert_eq!(spare.timestamps.capacity() + spare.values.capacity(), 0);
+
+    let mut samples = SingleSeriesSamples::with_spare(spare);
+    samples.push(0, 1.);
+    samples.push(50, 2.);
+    assert_eq!(samples.heap_size(), 2 * 16);
+}
+
+fn handed(capacity: usize, filled: usize) -> SingleSeriesSamples {
+    let mut samples = SingleSeriesSamples::with_spare(SpareSamples {
+        timestamps: Vec::with_capacity(capacity),
+        values: Vec::with_capacity(capacity),
+    });
+    for step in 0..filled {
+        samples.push(50 * step as i64, step as f64);
+    }
+    samples
+}
+
+fn vectors(samples: &SingleSeriesSamples) -> Option<Heap> {
+    match samples {
+        SingleSeriesSamples::Heap { timestamps, values } => Some(whole(timestamps, values)),
+        SingleSeriesSamples::Inline(_) => None,
+    }
+}
+
+/// What a series gives back ahead of a batch's charge, sealed or still
+/// being filled: vectors it was handed and has not filled, and whatever it
+/// holds past twice its samples. A single sample goes back inline.
+#[test]
+fn a_series_gives_back_the_vectors_it_has_not_filled() {
+    let mut untouched = handed(100, 0);
+    assert_eq!(untouched.heap_size(), 100 * 16);
+    untouched.trim();
+    assert!(matches!(untouched, SingleSeriesSamples::Inline(None)));
+    assert_eq!(untouched.heap_size(), 0);
+
+    let mut single = handed(100, 1);
+    assert_eq!(single.heap_size(), 100 * 16);
+    single.trim();
+    assert!(matches!(single, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
+
+    // An inline series holds nothing to give back.
+    let mut inline = handed(0, 1);
+    inline.trim();
+    assert!(matches!(inline, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
+
+    // Past twice its samples, a series keeps only those, and goes on from
+    // them.
+    let mut far = handed(100, 10);
+    far.trim();
+    assert_eq!(far.len(), 10);
+    assert_eq!(far.heap_size(), 10 * 16);
+    far.push(500, 10.);
+    let mut output = SamplesBuilder::default();
+    far.append_to(&mut output);
+    output.finish_row();
+    let array = output.take_all();
+    let (ts, vs) = crate::series::sample_slices(array.values().as_struct());
+    assert_eq!(ts, (0..11).map(|step| 50 * step).collect::<Vec<_>>());
+    assert_eq!(vs, (0..11).map(f64::from).collect::<Vec<_>>());
+
+    // Within twice its samples it keeps its vectors where they are.
+    let mut close = handed(20, 10);
+    let before = vectors(&close);
+    close.trim();
+    assert_eq!(vectors(&close), before);
+}
+
+fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {
+    StructArray::new(
+        columns
+            .iter()
+            .map(|(name, _)| Field::new(*name, DataType::Utf8View, false))
+            .collect::<Vec<_>>()
+            .into(),
+        columns
+            .iter()
+            .map(|(_, values)| {
+                Arc::new(StringViewArray::from_iter_values(values.iter())) as Arc<dyn Array>
+            })
+            .collect(),
+        None,
+    )
+}
+
+/// What the next series writes over a finished one's label strings: all of
+/// its own value and nothing of the old one, into the old allocation.
+#[test]
+fn label_values_are_written_over_the_strings_of_the_last_series() {
+    let long = "a-job-name-longer-than-the-first";
+    let labels = label_rows(&[
+        ("pod", &["first-long-label-value", "b", ""]),
+        ("job", &["api", long, "x"]),
+    ]);
+    // Left nothing, the first series holds what an owned copy would.
+    let mut values = Vec::new();
+    copy_label_values_into(&labels, 0, &mut values);
+    assert_eq!(values, ["first-long-label-value", "api"]);
+    assert_eq!(
+        label_values_heap_size(&values).unwrap(),
+        2 * std::mem::size_of::<String>() + "first-long-label-value".len() + "api".len()
+    );
+    let (vector, pod) = (values.as_ptr(), values[0].as_ptr());
+    let capacity = values[0].capacity();
+
+    // One value shorter than what was there, the other longer.
+    copy_label_values_into(&labels, 1, &mut values);
+    assert_eq!(values, ["b", long]);
+    assert_eq!(
+        (values.as_ptr(), values[0].as_ptr(), values[0].capacity()),
+        (vector, pod, capacity)
+    );
+
+    copy_label_values_into(&labels, 2, &mut values);
+    assert_eq!(values, ["", "x"]);
+    assert_eq!(values[0].as_ptr(), pod);
+    // The charge is by capacity, so what the strings keep stays counted.
+    assert!(values[1].capacity() >= long.len());
+    assert_eq!(
+        label_values_heap_size(&values).unwrap(),
+        values.capacity() * std::mem::size_of::<String>() + capacity + values[1].capacity()
+    );
+
+    for row in 0..labels.len() {
+        copy_label_values_into(&labels, row, &mut values);
+        assert_eq!(values, copy_label_values(&labels, row));
+    }
+
+    // The vector follows the schema it is given.
+    copy_label_values_into(&label_rows(&[("pod", &["only"])]), 0, &mut values);
+    assert_eq!(values, ["only"]);
+    assert_eq!(values[0].as_ptr(), pod);
+}
+
+/// Ahead of a batch's charge a label string keeps at most twice its value:
+/// a long value written over by a short one gives its allocation back, and
+/// one within twice its value stays where it is.
+#[test]
+fn label_strings_give_back_what_a_longer_value_left() {
+    let labels = label_rows(&[
+        ("pod", &["first-long-label-value", "b"]),
+        ("job", &["api", "ap"]),
+    ]);
+    let mut values = Vec::new();
+    copy_label_values_into(&labels, 0, &mut values);
+    copy_label_values_into(&labels, 1, &mut values);
+    assert_eq!(values, ["b", "ap"]);
+    assert_eq!(values[0].capacity(), "first-long-label-value".len());
+    let (vector, job) = (values.as_ptr(), values[1].as_ptr());
+
+    trim_label_values(&mut values);
+    assert_eq!(values, ["b", "ap"]);
+    assert_eq!(values[0].capacity(), 1);
+    assert_eq!(
+        (values.as_ptr(), values[1].as_ptr(), values[1].capacity()),
+        (vector, job, 3)
+    );
+}
