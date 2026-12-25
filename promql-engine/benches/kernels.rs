@@ -594,7 +594,8 @@ fn register_range_apply<'a>(suite: Suite<'a>) -> Suite<'a> {
 /// Targeted `func × window × shape` matrix over representative paths
 /// (`avg_over_time` / `sum_over_time` refold, `Sweep::Counter`, and
 /// `Sweep::Extremum`), kept separate from `SeriesEvalRange` so adding axes
-/// does not multiply all 19 range functions.
+/// does not multiply all 19 range functions. The `5m` / `normal` cell is a
+/// deliberate anchor against `SeriesEvalRange/samples=16000`.
 fn register_range_matrix<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     let n = 16_000usize;
     let bytes = n as u64 * SAMPLE_BYTES;
@@ -604,22 +605,40 @@ fn register_range_matrix<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         ("1h", 60 * 60_000),
     ];
 
-    fn make_series(n: usize, shape: &str) -> (Vec<i64>, Vec<f64>) {
-        let (ts, vs) = counter(n);
-        let vs = match shape {
-            "normal" => vs,
-            "frequent_resets" => (0..n).map(|i| 1.0 + (i % 5) as f64).collect(),
-            "nan" => vec![f64::NAN; n],
-            "overflow" => vec![1.0e308; n],
-            _ => unreachable!("unknown shape: {shape}"),
-        };
-        (ts, vs)
+    #[derive(Clone, Copy)]
+    enum Shape {
+        Normal,
+        FrequentResets,
+        Nan,
+        Overflow,
+    }
+
+    impl Shape {
+        fn label(self) -> &'static str {
+            match self {
+                Shape::Normal => "normal",
+                Shape::FrequentResets => "frequent_resets",
+                Shape::Nan => "nan",
+                Shape::Overflow => "overflow",
+            }
+        }
+
+        fn series(self, n: usize) -> (Vec<i64>, Vec<f64>) {
+            let (ts, vs) = counter(n);
+            let vs = match self {
+                Shape::Normal => vs,
+                Shape::FrequentResets => (0..n).map(|i| 1.0 + (i % 5) as f64).collect(),
+                Shape::Nan => vec![f64::NAN; n],
+                Shape::Overflow => vec![1.0e308; n],
+            };
+            (ts, vs)
+        }
     }
 
     struct MatrixCase<'w> {
         name: &'static str,
         func: Func,
-        shape: &'static str,
+        shape: Shape,
         windows: &'w [(&'static str, i64)],
     }
 
@@ -627,58 +646,61 @@ fn register_range_matrix<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         MatrixCase {
             name: "avg_over_time",
             func: Func::AvgOverTime,
-            shape: "normal",
+            shape: Shape::Normal,
             windows: &windows,
         },
         MatrixCase {
             name: "sum_over_time",
             func: Func::SumOverTime,
-            shape: "normal",
+            shape: Shape::Normal,
             windows: &windows,
         },
         MatrixCase {
             name: "rate",
             func: Func::Rate,
-            shape: "normal",
+            shape: Shape::Normal,
             windows: &windows,
         },
         MatrixCase {
             name: "min_over_time",
             func: Func::MinOverTime,
-            shape: "normal",
+            shape: Shape::Normal,
             windows: &windows,
         },
         MatrixCase {
             name: "rate",
             func: Func::Rate,
-            shape: "frequent_resets",
+            shape: Shape::FrequentResets,
             windows: &windows[1..],
         },
         MatrixCase {
             name: "min_over_time",
             func: Func::MinOverTime,
-            shape: "nan",
+            shape: Shape::Nan,
             windows: &windows[1..],
         },
         MatrixCase {
             name: "avg_over_time",
             func: Func::AvgOverTime,
-            shape: "overflow",
+            shape: Shape::Overflow,
             windows: &windows[1..],
         },
     ];
 
     for case in cases {
         let (name, func, shape) = (case.name, case.func, case.shape);
+        let shape_label = shape.label();
         for &(win_label, window_ms) in case.windows {
             suite = suite.bench(
-                format!("SeriesEvalRangeMatrix/func={name}/window={win_label}/shape={shape}/samples={n}"),
+                format!(
+                    "SeriesEvalRangeMatrix/func={name}/window={win_label}/shape={shape_label}/samples={n}"
+                ),
                 move |b| {
                     let rt = runtime();
                     let ctx = task_ctx();
                     let mut plan_opt = None;
                     let plan = plan_opt.get_or_insert_with(|| {
-                        let (ts, vs) = make_series(n, shape);
+                        let (ts, vs) = shape.series(n);
                         let p = Params {
                             window_ms,
                             ..range_params(n)

@@ -51,6 +51,9 @@ covers = "count, last, present, stddev and stdvar _over_time; delta, irate, idel
 name = "avg_over_time"
 expr = "avg_over_time(http_requests_total[5m])"
 kernel = 'SeriesEval: avg_over_time(samples[5m], '
+# Reduction kernel (`math::mean_of`) differs substantially in cost from
+# `sum_over_time` (~24% slower on `main` at 16k samples) and has its own
+# overflow fallback, so it is timed separately.
 
 [[query]]
 name = "deriv"

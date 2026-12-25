@@ -305,7 +305,8 @@ pub fn kahan_sum(values: &[f64]) -> KahanSum {
     KahanSum { sum, c }
 }
 
-/// The mean of a whole series' values, with the overflow switch.
+/// The mean of a whole series' values, with the overflow switch: ports
+/// `funcAvgOverTime`'s Kahan sum and its incremental-mean fallback.
 ///
 /// Mirrors [`Mean::add`] bit for bit, keeping the first-sample guard, the
 /// `incremental` flag check, and the `fdiv` overflow fallback out of the hot
