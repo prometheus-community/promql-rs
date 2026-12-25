@@ -116,7 +116,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
 
     use datafusion::arrow::array::{Array, AsArray, RecordBatch};
     use datafusion::physical_plan::collect_partitioned;
-    use promql_engine::series::{block_of, SAMPLES};
+    use promql_engine::series::{block_of, FLOATS};
     use promql_engine::{MemorySeriesSource, Series};
 
     const SERIES: u64 = 300;
@@ -198,7 +198,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         for batch in part {
             let ids = batch.column_by_name(SERIES_ID).unwrap();
             let ids = ids.as_any().downcast_ref::<UInt64Array>().unwrap();
-            let list = batch.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            let list = batch.column_by_name(FLOATS).unwrap().as_list::<i32>();
             entries.insert(list.values().to_data().child_data()[0].buffers()[0].as_ptr());
             for row in 0..batch.num_rows() {
                 let start = block_of(batch, row).start_ms;

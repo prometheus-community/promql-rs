@@ -25,6 +25,7 @@
 //! ```sh
 //! mise run bench -p promql-engine --bench memory                 # every case
 //! mise run bench -p promql-engine --bench memory -- -- streamed  # names containing "streamed"
+//! mise run bench -p promql-engine --bench memory -- -- native_histogram
 //! ```
 //!
 //! With `--features heap-profile` jemalloc sits under the counter with
@@ -51,6 +52,8 @@ mod counting;
 mod focused;
 #[path = "support/generated.rs"]
 mod generated;
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/result_memory.rs"]
 mod result_memory;
 
@@ -382,6 +385,32 @@ fn cases() -> Vec<Case> {
             streamed: true,
         },
     ];
+    for (name, query) in [
+        (
+            "resident/native_histogram/selector",
+            "http_request_duration_seconds",
+        ),
+        (
+            "resident/native_histogram/quantile",
+            "histogram_quantile(0.9, http_request_duration_seconds)",
+        ),
+        (
+            "resident/native_histogram/rate_5m",
+            "rate(http_request_duration_seconds[5m])",
+        ),
+        (
+            "resident/native_histogram/sum_by_route",
+            "sum by (route) (http_request_duration_seconds)",
+        ),
+    ] {
+        cases.push(Case {
+            name,
+            query,
+            source: || Arc::new(native::source()),
+            range: native::range(),
+            streamed: false,
+        });
+    }
     cases.extend(focused_cases());
     cases
 }

@@ -2,15 +2,13 @@
 //!
 //! Each fold uses the shared buffered iterator for Prometheus's `evalSeries`
 //! / `matrixIterSlice` (83962c35). The current series copies schema-ordered label
-//! values separately from the sample window; consumed source arrays can die.
+//! values separately from the sample window. Only selected histogram rows
+//! can keep a consumed source batch's histogram buffers alive.
 //! Owned label capacities are measured at capture. Output builders copy those
 //! values again while the current series still lives. Finalized samples coexist
 //! with input window capacity until the executor's release checkpoint.
 //! Empty/singleton fold results stay inline. The batch owner alone creates Arrow
 //! row boundaries, including rows with no evaluated samples.
-
-#[cfg(test)]
-use std::sync::Arc;
 
 use datafusion::arrow::array::{AsArray, StructArray};
 #[cfg(test)]
@@ -20,7 +18,11 @@ use datafusion::arrow::{
 };
 use datafusion::common::{DataFusionError, Result};
 
-use crate::buffer::{BufferedSeriesIterator, EvalContext, PushCursor, WorkBudget};
+#[cfg(test)]
+use std::sync::Arc;
+
+use crate::buffer::{BufferedSeriesIterator, Emit, EvalContext, PushCursor, Values, WorkBudget};
+use crate::histogram::{Histogram, Selection};
 use crate::series::SamplesBuilder;
 
 #[cfg(test)]
@@ -31,6 +33,10 @@ pub(crate) struct SeriesFold {
     // Close retains capacities until the owner has charged output growth.
     iterator: Option<BufferedSeriesIterator>,
     pub(crate) out: SingleSeriesSamples,
+    /// Each step is in `out` or here. Selection retains source indices;
+    /// arithmetic owns its results until the batch builder takes them.
+    pub(crate) histograms: Vec<(i64, Histogram)>,
+    histogram_bytes: usize,
 }
 
 /// Arrow row boundaries belong to the batch owner, not a numerical fold.
@@ -143,11 +149,25 @@ pub(crate) fn emit_label_rows<'a>(
     Ok(Arc::new(StructArray::try_new(fields, columns, None)?))
 }
 
+/// Selectors advance monotonically through the source: charge each
+/// consecutive run of samples from the same Arrow batch only once.
+fn keep(histograms: &mut Vec<(i64, Histogram)>, bytes: &mut usize, t: i64, h: Histogram) {
+    if histograms
+        .last()
+        .is_none_or(|(_, last)| last.owner() != h.owner())
+    {
+        *bytes += h.retained_bytes();
+    }
+    histograms.push((t, h));
+}
+
 impl SeriesFold {
     pub(crate) fn new(context: &EvalContext) -> Self {
         Self {
             iterator: Some(BufferedSeriesIterator::new(context)),
             out: SingleSeriesSamples::Inline(None),
+            histograms: Vec::new(),
+            histogram_bytes: 0,
         }
     }
 
@@ -155,6 +175,19 @@ impl SeriesFold {
         self.iterator.as_ref().map_or(0, |it| {
             it.size() - std::mem::size_of::<BufferedSeriesIterator>()
         }) + self.out.heap_size()
+            + self.histograms.capacity() * std::mem::size_of::<(i64, Histogram)>()
+            + self.histogram_bytes
+    }
+
+    /// Evaluated samples of both types.
+    pub(crate) fn len(&self) -> usize {
+        self.out.len() + self.histograms.len()
+    }
+
+    pub(crate) fn append_histograms_to(&self, output: &mut Selection) {
+        for (t, h) in &self.histograms {
+            output.push(*t, h);
+        }
     }
 
     #[cfg(test)]
@@ -178,22 +211,31 @@ impl SeriesFold {
         }
     }
 
+    /// One chronological run of a raw row, floats or histograms.
     pub(crate) fn push_budgeted(
         &mut self,
         context: &EvalContext,
         ts: &[i64],
-        vs: &[f64],
+        vs: Values<'_>,
         cursor: &mut PushCursor,
         budget: &mut WorkBudget,
     ) -> bool {
-        let output = &mut self.out;
-        self.iterator.as_mut().expect("open fold").push_budgeted(
+        let Self {
+            iterator,
+            out,
+            histograms,
+            histogram_bytes,
+        } = self;
+        iterator.as_mut().expect("open fold").push_values_budgeted(
             context,
             ts,
             vs,
             cursor,
             budget,
-            |t, v| output.push(t, v),
+            &mut Emit {
+                floats: |t, v| out.push(t, v),
+                histograms: |t, h| keep(histograms, histogram_bytes, t, h),
+            },
         )
     }
 
@@ -202,9 +244,21 @@ impl SeriesFold {
         context: &EvalContext,
         budget: &mut WorkBudget,
     ) -> bool {
-        let output = &mut self.out;
-        self.iterator.as_mut().is_none_or(|iterator| {
-            iterator.close_budgeted(context, budget, |t, v| output.push(t, v))
+        let Self {
+            iterator,
+            out,
+            histograms,
+            histogram_bytes,
+        } = self;
+        iterator.as_mut().is_none_or(|iterator| {
+            iterator.close_budgeted(
+                context,
+                budget,
+                &mut Emit {
+                    floats: |t, v| out.push(t, v),
+                    histograms: |t, h| keep(histograms, histogram_bytes, t, h),
+                },
+            )
         })
     }
 
