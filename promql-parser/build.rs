@@ -112,6 +112,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("IDENT_LABEL", "IDENT"),
         ("STALE", "IDENT"),
         ("LBRACE_AFTER_NAME", "LBRACE"),
+        ("HIST_SPACE", "SPACE"),
+        ("HIST_SUB", "SUB"),
+        ("HIST_NUMBER", "NUMBER"),
+        ("BUCKETS_SPACE", "SPACE"),
+        ("BUCKETS_SUB", "SUB"),
+        ("BUCKETS_NUMBER", "NUMBER"),
     ] {
         let id = *series_tokens
             .get(token)

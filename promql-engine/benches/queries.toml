@@ -26,53 +26,53 @@
 [[query]]
 name = "selector"
 expr = "http_requests_total"
-kernel = 'SeriesEval: vector_selector(samples, '
+kernel = 'SeriesEval: vector_selector(floats, '
 covers = "timestamp"
 
 [[query]]
 name = "rate"
 expr = "rate(http_requests_total[5m])"
-kernel = 'SeriesEval: rate(samples[5m], '
+kernel = 'SeriesEval: rate(floats[5m], '
 covers = "increase"
 
 [[query]]
 name = "max_over_time"
 expr = "max_over_time(http_requests_total[5m])"
-kernel = 'SeriesEval: max_over_time(samples[5m], '
+kernel = 'SeriesEval: max_over_time(floats[5m], '
 covers = "min_over_time"
 
 [[query]]
 name = "sum_over_time"
 expr = "sum_over_time(http_requests_total[5m])"
-kernel = 'SeriesEval: sum_over_time(samples[5m], '
+kernel = 'SeriesEval: sum_over_time(floats[5m], '
 covers = "avg, count, last, present, stddev and stdvar _over_time; delta, irate, idelta, changes, resets"
 
 [[query]]
 name = "deriv"
 expr = "deriv(http_requests_total[5m])"
-kernel = 'SeriesEval: deriv(samples[5m], '
+kernel = 'SeriesEval: deriv(floats[5m], '
 covers = "predict_linear"
 
 [[query]]
 name = "predict_linear_at_end"
 expr = "predict_linear(http_requests_total[5m] @ end(), 3600)"
-kernel = 'SeriesEval: predict_linear(samples[5m] @ '
+kernel = 'SeriesEval: predict_linear(floats[5m] @ '
 
 [[query]]
 name = "quantile_over_time"
 expr = "quantile_over_time(0.95, http_requests_total[5m])"
-kernel = 'SeriesEval: quantile_over_time(0.95, samples[5m], '
+kernel = 'SeriesEval: quantile_over_time(0.95, floats[5m], '
 
 [[query]]
 name = "rate_anchored"
 expr = "rate(http_requests_total[5m] anchored)"
-kernel = 'SeriesEval: rate(samples[5m] anchored, '
+kernel = 'SeriesEval: rate(floats[5m] anchored, '
 covers = "increase, delta, changes, resets anchored or smoothed"
 
 [[query]]
 name = "selector_smoothed"
 expr = "http_requests_total smoothed"
-kernel = 'SeriesEval: vector_selector(samples smoothed, '
+kernel = 'SeriesEval: vector_selector(floats smoothed, '
 
 [[query]]
 name = "sum_by_job"

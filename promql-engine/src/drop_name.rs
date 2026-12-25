@@ -19,9 +19,10 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, Volatility,
 };
 
+use crate::histogram::HISTOGRAMS;
 use crate::labels;
 use crate::matcher::METRIC_NAME;
-use crate::series::{self, LABELS, SAMPLES};
+use crate::series::{self, FLOATS, LABELS};
 
 /// The reserved label carrying upstream's `DropName` per row.
 pub const DROP_NAME: &str = "__promql_drop_name__";
@@ -128,9 +129,13 @@ pub fn value(input: &[String], marked: bool) -> Expr {
 /// A group's mark, upstream's `groupedAggregation.dropName`: set if any
 /// member that answered was marked. Upstream decides it per step; one mark
 /// per output row cannot, so a range query takes it over the whole row.
-pub fn any_marked() -> Expr {
+pub fn any_marked(histograms: bool) -> Expr {
+    let mut present = cardinality(col(FLOATS)).gt(lit(0u64));
+    if histograms {
+        present = present.or(cardinality(col(HISTOGRAMS)).gt(lit(0u64)));
+    }
     max(get_field(col(LABELS), DROP_NAME))
-        .filter(cardinality(col(SAMPLES)).gt(lit(0u64)))
+        .filter(present)
         .build()
         .expect("a filtered max is a well formed aggregate")
 }
