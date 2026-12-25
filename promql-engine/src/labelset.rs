@@ -32,7 +32,8 @@ use datafusion::arrow::array::{AsArray, RecordBatch, StringViewArray};
 use datafusion::arrow::datatypes::TimestampMillisecondType;
 
 use crate::error::EngineError;
-use crate::series::{self, BLOCK_START, LABELS, SAMPLES, TIMESTAMP};
+use crate::histogram::HISTOGRAMS;
+use crate::series::{self, BLOCK_START, FLOATS, LABELS, TIMESTAMP};
 
 /// Prometheus's own sentence, word for word: the conformance suite
 /// compares error text, not error kinds.
@@ -76,6 +77,10 @@ struct OrderedRows<'a> {
     columns: Vec<Vec<&'a StringViewArray>>,
     timestamps: Vec<&'a [i64]>,
     offsets: Vec<&'a [i32]>,
+    /// Offsets and timestamps of each batch's histograms, where it has
+    /// the column. A series is at a timestamp with a sample of either
+    /// type, so two rows collide on a float against a histogram too.
+    histograms: Vec<Option<(&'a [i32], &'a [i64])>>,
     order: Vec<(usize, usize)>,
     already_sorted: bool,
 }
@@ -87,6 +92,7 @@ impl<'a> OrderedRows<'a> {
         let mut starts = Vec::with_capacity(batches.len());
         let mut timestamps = Vec::with_capacity(batches.len());
         let mut offsets = Vec::with_capacity(batches.len());
+        let mut histograms = Vec::with_capacity(batches.len());
         for batch in batches {
             // `compare` pairs fields by position across batches.
             if batch.schema_ref() != batches[0].schema_ref() {
@@ -109,10 +115,20 @@ impl<'a> OrderedRows<'a> {
                     .as_primitive::<TimestampMillisecondType>(),
             );
             let samples = batch
-                .column_by_name(SAMPLES)
+                .column_by_name(FLOATS)
                 .expect("validated")
                 .as_list::<i32>();
             offsets.push(samples.value_offsets());
+            histograms.push(batch.column_by_name(HISTOGRAMS).map(|column| {
+                let list = column.as_list::<i32>();
+                let timestamps = list
+                    .values()
+                    .as_struct()
+                    .column(0)
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values();
+                (list.value_offsets(), timestamps.as_ref())
+            }));
             timestamps.push(
                 samples
                     .values()
@@ -141,14 +157,21 @@ impl<'a> OrderedRows<'a> {
             columns,
             timestamps,
             offsets,
+            histograms,
             order,
             already_sorted,
         })
     }
 
-    fn timestamps_at(&self, (batch, row): (usize, usize)) -> &'a [i64] {
+    /// Keep the two sorted lanes separate. Only overlapping row bounds
+    /// need the heap merge, which can consume both slices directly.
+    fn timestamps_at(&self, (batch, row): (usize, usize)) -> [&'a [i64]; 2] {
         let offsets = self.offsets[batch];
-        &self.timestamps[batch][offsets[row] as usize..offsets[row + 1] as usize]
+        let floats = &self.timestamps[batch][offsets[row] as usize..offsets[row + 1] as usize];
+        let histograms = self.histograms[batch].map_or(&[][..], |(offsets, timestamps)| {
+            &timestamps[offsets[row] as usize..offsets[row + 1] as usize]
+        });
+        [floats, histograms]
     }
 
     fn reject_same_labelset(&self) -> Result<(), EngineError> {
@@ -165,10 +188,12 @@ impl<'a> OrderedRows<'a> {
                 let disjoint = self.order[from..to]
                     .iter()
                     .map(|&at| self.timestamps_at(at))
-                    .filter(|s| !s.is_empty())
-                    .all(|span| {
-                        let separated = last.is_none_or(|last| last < span[0]);
-                        last = span.last().copied();
+                    .all(|spans| {
+                        let Some(first) = spans.iter().filter_map(|s| s.first()).min() else {
+                            return true;
+                        };
+                        let separated = last.is_none_or(|last| last < *first);
+                        last = spans.iter().filter_map(|s| s.last()).max().copied();
                         separated
                     });
                 // Ordinary block-local results need only first/last
@@ -176,7 +201,7 @@ impl<'a> OrderedRows<'a> {
                 if !disjoint {
                     let mut spans: Vec<&[i64]> = self.order[from..to]
                         .iter()
-                        .map(|&at| self.timestamps_at(at))
+                        .flat_map(|&at| self.timestamps_at(at))
                         .filter(|s| !s.is_empty())
                         .collect();
                     if !spans.is_sorted_by_key(|s| s[0]) {
@@ -350,6 +375,19 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rows_use_both_lanes_for_bounds_and_exact_overlap() {
+        let mixed = |floats, t| {
+            row("pod", "metric", floats)
+                .with_histograms(vec![(t, promql_histogram::FloatHistogram::default())])
+                .unwrap()
+        };
+        check(vec![vec![mixed(vec![1, 3], 5), mixed(vec![2, 4], 6)]]).unwrap();
+        // A histogram at one edge coincides with a float in the next row.
+        let err = check(vec![vec![mixed(vec![1, 3], 5), mixed(vec![5, 7], 6)]]).unwrap_err();
+        assert!(err.to_string().contains(SAME_LABELSET));
+    }
+
+    #[test]
     fn interleaved_same_block_rows_are_checked_by_exact_timestamps() {
         check(vec![vec![
             row("p", "x", vec![0, 4]),
@@ -486,7 +524,7 @@ mod tests {
         let rows = OrderedRows::new(&batches).unwrap();
         assert_eq!(rows.order.len(), 4);
         for (batch, input) in batches.iter().enumerate() {
-            let samples = input.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            let samples = input.column_by_name(FLOATS).unwrap().as_list::<i32>();
             let timestamps = samples
                 .values()
                 .as_struct()
@@ -494,7 +532,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<TimestampMillisecondType>();
             assert_eq!(
-                rows.timestamps_at((batch, 0)).as_ptr(),
+                rows.timestamps_at((batch, 0))[0].as_ptr(),
                 timestamps.values().as_ptr()
             );
         }
@@ -535,7 +573,7 @@ mod tests {
     /// when the output is a slice of it, fresh when the rows were copied.
     fn values_buffer(batch: &RecordBatch) -> *const u8 {
         batch
-            .column_by_name(SAMPLES)
+            .column_by_name(FLOATS)
             .unwrap()
             .as_list::<i32>()
             .values()

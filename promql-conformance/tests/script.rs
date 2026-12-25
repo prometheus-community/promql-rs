@@ -185,19 +185,31 @@ fn every_unreadable_row_is_a_known_gap() {
 
     for s in scripts {
         let allowed = |reason| match reason {
-            NativeHistogram => true,
+            NativeHistogram => false,
             StartTimestamp => s.name == "start_timestamps",
             UnquotedUtf8Name => s.name == "unquoted_utf8_names",
             ParseError => false,
         };
+        histograms_in_loads += s
+            .loads()
+            .flat_map(|l| l.block.parsed())
+            .filter(|d| d.values.iter().any(|v| v.histogram.is_some()))
+            .count();
+        histograms_in_expectations += s
+            .evals()
+            .filter_map(|e| match &e.expected {
+                Expected::Series(rows) => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .filter(|r| r.desc.values.iter().any(|v| v.histogram.is_some()))
+            .count();
         for u in s.loads().flat_map(|l| l.block.unsupported()) {
-            histograms_in_loads += usize::from(u.reason == NativeHistogram);
             if !allowed(u.reason) {
                 misplaced.push((s.name.clone(), u.reason, u.text.clone()));
             }
         }
         for u in s.evals().flat_map(|e| &e.unsupported) {
-            histograms_in_expectations += usize::from(u.reason == NativeHistogram);
             if !allowed(u.reason) {
                 misplaced.push((s.name.clone(), u.reason, u.text.clone()));
             }
@@ -205,11 +217,11 @@ fn every_unreadable_row_is_a_known_gap() {
     }
 
     assert!(
-        histograms_in_loads > 0,
+        histograms_in_loads > 200,
         "native-histogram load lines should be recorded"
     );
     assert!(
-        histograms_in_expectations > 0,
+        histograms_in_expectations > 200,
         "native-histogram expected rows should be recorded"
     );
     assert!(

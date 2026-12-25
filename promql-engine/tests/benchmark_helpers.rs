@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
 use promql_engine::selector::STALE_NAN_BITS;
-use promql_engine::series::{self, Block, SAMPLES};
+use promql_engine::series::{self, Block, FLOATS};
 use promql_engine::{Engine, SelectHints, Series, SeriesSource};
 
 #[allow(dead_code)] // Each bench binary uses a different subset of the helpers.
@@ -44,6 +44,43 @@ fn sample_batch() -> RecordBatch {
         },
     )
     .unwrap()
+}
+
+#[test]
+fn sliced_histograms_count_only_visible_spans_and_buckets() {
+    use promql_histogram::{FloatHistogram, Span};
+    let rows: Vec<_> = [2, 5]
+        .into_iter()
+        .map(|n| {
+            let h = FloatHistogram {
+                count: n as f64,
+                positive_spans: vec![Span {
+                    offset: 0,
+                    length: n,
+                }],
+                positive_buckets: vec![1.0; n as usize],
+                ..Default::default()
+            };
+            Series::new(&[("pod", &n.to_string())], vec![], vec![])
+                .unwrap()
+                .with_histograms(vec![(0, h)])
+                .unwrap()
+        })
+        .collect();
+    let batch = series::encode(
+        &series::label_names_of(&rows),
+        &rows,
+        Block {
+            start_ms: 0,
+            end_ms: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        result_memory::logical_bytes(&batch.slice(1, 1)),
+        1 + 45 + 8 + 5 * 8
+    );
+    assert_eq!(result_memory::logical_bytes(&batch.slice(1, 0)), 0);
 }
 
 #[test]
@@ -186,7 +223,7 @@ async fn chunk_probes_preserve_large_future_tails_and_stale_bits() {
             .iter()
             .any(|row| row.timestamps().last() == Some(&127_000)));
         for batch in &batches {
-            let samples = batch.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            let samples = batch.column_by_name(FLOATS).unwrap().as_list::<i32>();
             assert!(!samples.value(0).is_empty());
         }
         let stale_count = decoded

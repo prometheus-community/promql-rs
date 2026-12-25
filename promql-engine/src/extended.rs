@@ -346,15 +346,15 @@ pub(crate) fn advance_extended(
             *next_step = steps;
             return;
         }
-        let value = *pinned_value.get_or_insert_with(|| {
+        let value = pinned_value.get_or_insert_with(|| {
             let mut value = None;
             evaluate(op, &w, at, &mut |_, v| value = Some(v));
             budget.account_kernel(h - l);
-            value
+            value.map(crate::histogram::Value::Float)
         });
         while *next_step < steps && budget.take() {
-            if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
+            if let Some(crate::histogram::Value::Float(v)) = value {
+                emit(context.step_at(*next_step), *v);
             }
             *next_step += 1;
         }

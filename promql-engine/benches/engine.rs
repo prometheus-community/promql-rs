@@ -1,6 +1,8 @@
 //! End-to-end benchmarks: parse, plan, execute, and collect a query,
 //! DataFusion included.
 //!
+//! `EngineHistogram` runs native histogram queries end to end, and
+//! `EngineHistogramFloats` the float path of a mixed selection.
 //! `EngineQuery` times the queries of `queries.toml`, one per evaluation path
 //! in the engine, over the streaming source of `support/scale.rs` at any series
 //! count, range and step, next to a `source=drain` baseline of that source
@@ -43,6 +45,8 @@ use promql_engine::{
     explain_physical_plan, explain_plan, Engine, EngineOptions, InstantResult, MemorySeriesSource,
     RangeQuery, Series, SeriesIdEncoding, SeriesSource,
 };
+#[path = "support/native.rs"]
+mod native;
 use promql_parser::ParserOptions;
 
 #[path = "support/focused.rs"]
@@ -390,7 +394,7 @@ fn points(batches: &[datafusion::arrow::array::RecordBatch]) -> usize {
         .iter()
         .map(|batch| {
             let samples = batch
-                .column_by_name(promql_engine::series::SAMPLES)
+                .column_by_name(promql_engine::series::FLOATS)
                 .unwrap()
                 .as_list::<i32>();
             (samples.offsets()[batch.num_rows()] - samples.offsets()[0]) as usize
@@ -771,6 +775,192 @@ fn register_explain<'a>(mut suite: Suite<'a>) -> Suite<'a> {
                     }
                 },
             );
+    }
+    suite
+}
+
+const HISTOGRAM_SHAPE: Shape = Shape {
+    series: native::SERIES,
+    samples: native::SAMPLES,
+};
+// Scalars and bucket counts, excluding spans and list offsets.
+const HISTOGRAM_BYTES: u64 = 45 + 8 * native::BUCKETS as u64;
+
+/// `http_requests_total` float counters, one per pod. With
+/// `one_histogram`, one more series of that name is a native histogram,
+/// which is all it takes for a selection of the metric to have a
+/// `histograms` column. Its one sample is the first scrape, before
+/// anything the benchmarked hour reads, so the series itself costs
+/// nothing and what is timed is the floats.
+fn float_source(one_histogram: bool) -> MemorySeriesSource {
+    let shape = HISTOGRAM_SHAPE;
+    let timestamps: Vec<i64> = (0..shape.samples).map(|j| j as i64 * SCRAPE_MS).collect();
+    let mut all: Vec<Series> = (0..shape.series)
+        .map(|i| {
+            let (pod, route) = native::labels(i);
+            let labels = [
+                ("__name__", "http_requests_total"),
+                ("pod", pod.as_str()),
+                ("route", route.as_str()),
+            ];
+            let values = (0..shape.samples)
+                .map(|j| ((j + 1) * (1 + i % 7)) as f64)
+                .collect();
+            Series::new(&labels, timestamps.clone(), values).unwrap()
+        })
+        .collect();
+    if one_histogram {
+        let labels = [("__name__", "http_requests_total"), ("pod", "a-histogram")];
+        all.push(native::series(&labels, 0, 1));
+    }
+    MemorySeriesSource::try_new(all).unwrap()
+}
+
+fn shared_histogram_source() -> &'static Arc<dyn SeriesSource> {
+    static SOURCE: OnceLock<Arc<dyn SeriesSource>> = OnceLock::new();
+    SOURCE.get_or_init(|| Arc::new(native::source()))
+}
+
+fn shared_float_source(one_histogram: bool) -> &'static Arc<dyn SeriesSource> {
+    static SOURCES: [OnceLock<Arc<dyn SeriesSource>>; 2] = [OnceLock::new(), OnceLock::new()];
+    SOURCES[usize::from(one_histogram)].get_or_init(|| Arc::new(float_source(one_histogram)))
+}
+
+/// Native histograms through every layer that knows them, over the last
+/// hour of data at 30s: the selector, the range kernel, the histogram
+/// functions, the aggregation and the pairing.
+///
+/// `EngineHistogramFloats` is the float path beside them: one query over
+/// the same float series, in a store of floats alone and in one where one
+/// more series of the metric is a histogram, so that the selection has a
+/// `histograms` column. The difference is what a float series pays for
+/// sharing a selection with histograms.
+fn register_histograms<'a>(mut suite: Suite<'a>) -> Suite<'a> {
+    let shape = HISTOGRAM_SHAPE;
+    let range = native::range();
+    let id = format!("{}x{}x{}", shape.series, shape.samples, native::BUCKETS);
+    let bytes = (shape.series * shape.samples) as u64 * HISTOGRAM_BYTES;
+    for (qname, q) in [
+        ("selector", "http_request_duration_seconds"),
+        (
+            "quantile",
+            "histogram_quantile(0.9, http_request_duration_seconds)",
+        ),
+        (
+            "fraction",
+            "histogram_fraction(0.75, 1.5, http_request_duration_seconds)",
+        ),
+        ("stddev", "histogram_stddev(http_request_duration_seconds)"),
+        (
+            "sum_by_route",
+            "sum by (route) (http_request_duration_seconds)",
+        ),
+        ("resets_5m", "resets(http_request_duration_seconds[5m])"),
+        ("rate_5m", "rate(http_request_duration_seconds[5m])"),
+        (
+            "count_rate_5m",
+            "histogram_count(rate(http_request_duration_seconds[5m]))",
+        ),
+        (
+            "quantile_rate_5m",
+            "histogram_quantile(0.9, rate(http_request_duration_seconds[5m]))",
+        ),
+        (
+            "sum_by_route_rate_5m",
+            "sum by (route) (rate(http_request_duration_seconds[5m]))",
+        ),
+        (
+            "quantile_sum_by_route_rate_5m",
+            "histogram_quantile(0.9, sum by (route) (rate(http_request_duration_seconds[5m])))",
+        ),
+        (
+            "vector_vector",
+            "http_request_duration_seconds + http_request_duration_seconds",
+        ),
+    ] {
+        suite = suite.bench(
+            format!("EngineHistogram/query={qname}/shape={id}"),
+            move |b| {
+                let engine = blocking_engine();
+                let source = shared_histogram_source();
+                // An empty histogram result can otherwise look like a speedup.
+                {
+                    use datafusion::arrow::array::AsArray;
+                    let result = engine.range_query(source.as_ref(), q, &range).unwrap();
+                    let histograms: usize = result
+                        .iter()
+                        .filter_map(|batch| {
+                            batch.column_by_name(promql_engine::histogram::HISTOGRAMS)
+                        })
+                        .map(|column| {
+                            let list = column.as_list::<i32>();
+                            let offsets = list.value_offsets();
+                            (offsets[offsets.len() - 1] - offsets[0]) as usize
+                        })
+                        .sum();
+                    let rows = if qname.contains("sum_by_route") {
+                        native::ROUTES
+                    } else {
+                        shape.series
+                    };
+                    let steps = ((range.end_ms - range.start_ms) / range.step_ms + 1) as usize;
+                    let expected = rows * steps;
+                    let counts = if matches!(
+                        qname,
+                        "selector"
+                            | "rate_5m"
+                            | "sum_by_route"
+                            | "sum_by_route_rate_5m"
+                            | "vector_vector"
+                    ) {
+                        (0, expected)
+                    } else {
+                        (expected, 0)
+                    };
+                    assert_eq!((points(&result), histograms), counts, "{qname}");
+                }
+                b.set_bytes(bytes);
+                b.report_allocs();
+                while b.keep_running() {
+                    black_box(
+                        engine
+                            .range_query(source.as_ref(), black_box(q), &range)
+                            .unwrap(),
+                    );
+                }
+            },
+        );
+    }
+    let float_bytes = (shape.series * shape.samples) as u64 * SAMPLE_BYTES;
+    for (name, one_histogram) in [("floats", false), ("floats_and_one_histogram", true)] {
+        for (qname, q) in [
+            ("selector", "http_requests_total"),
+            ("rate_5m", "rate(http_requests_total[5m])"),
+            (
+                "sum_by_route_rate_5m",
+                "sum by (route) (rate(http_requests_total[5m]))",
+            ),
+        ] {
+            suite = suite.bench(
+                format!(
+                    "EngineHistogramFloats/query={qname}/store={name}/shape={}",
+                    shape.id()
+                ),
+                move |b| {
+                    let engine = blocking_engine();
+                    let source = shared_float_source(one_histogram);
+                    b.set_bytes(float_bytes);
+                    b.report_allocs();
+                    while b.keep_running() {
+                        black_box(
+                            engine
+                                .range_query(source.as_ref(), black_box(q), &range)
+                                .unwrap(),
+                        );
+                    }
+                },
+            );
+        }
     }
     suite
 }
@@ -1195,5 +1385,6 @@ fn main() {
     suite = register_contiguous(suite);
     suite = register_execute_preplanned(suite);
     suite = register_focused(suite);
+    suite = register_histograms(suite);
     suite.run();
 }
