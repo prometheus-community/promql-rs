@@ -230,6 +230,11 @@ impl Op {
     /// none of these needs a Go-shaped wrapper the way `clamp`'s
     /// `math.Min` did. A NaN compares false to everything, in Go and in
     /// Rust alike, so it is simply filtered away.
+    ///
+    /// The bitwise operators are the exception and need one, `bitwise`
+    /// for upstream's `bitwiseBinop`: a plain `as u64` cast answers a
+    /// number for the negative, fractional, NaN or too-large operand
+    /// that Go answers NaN for.
     pub fn value(&self, lhs: f64, rhs: f64, return_bool: bool) -> Option<f64> {
         debug_assert!(!self.is_set(), "a set operator never combines two values");
         if !self.is_comparison() {
