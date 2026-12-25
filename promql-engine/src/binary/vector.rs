@@ -141,7 +141,7 @@ impl VectorBinop {
         }
         Ok(Self {
             schema: Arc::new(DFSchema::try_from(series::schema(&names).as_ref().clone())?),
-            grid: Grid::new(NAME, range.start_ms, range.end_ms, range.step_ms)?,
+            grid: Grid::new(upstream(op), range.start_ms, range.end_ms, range.step_ms)?,
             lhs,
             rhs,
             op,
@@ -566,7 +566,7 @@ mod tests {
         /// Over [`NAMES`] and four steps, 10s apart.
         pub(super) fn for_test(op: Op, return_bool: bool, matching: Matching) -> Self {
             let names = NAMES.iter().map(|n| n.to_string()).collect();
-            let grid = Grid::new(NAME, 0, 30_000, 10_000).unwrap();
+            let grid = Grid::new(upstream(op), 0, 30_000, 10_000).unwrap();
             Self::new(
                 op,
                 return_bool,
@@ -646,6 +646,28 @@ mod tests {
             labels.iter().map(|l| l.to_string()).collect(),
             samples.to_vec(),
         )
+    }
+
+    #[test]
+    fn grid_errors_name_the_set_operator() {
+        let input = LogicalPlan::EmptyRelation(datafusion::logical_expr::EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(series::schema(&[]).as_ref().clone()).unwrap()),
+        });
+        for op in [Op::And, Op::Or, Op::Unless] {
+            let node = VectorBinop::try_new(
+                [input.clone(), input.clone()],
+                op,
+                false,
+                false,
+                Matching::default(),
+                vec![],
+                &RangeQuery::new(0, 10_000, 10_000),
+            )
+            .unwrap();
+            let error = node.grid.runs(&[1], |_, _, _| {}).unwrap_err();
+            assert!(error.to_string().contains(upstream(op)), "{error}");
+        }
     }
 
     /// A plan names each operator after the upstream function it ports.

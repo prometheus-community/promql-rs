@@ -23,7 +23,9 @@
 //! probe side. Rows arrive here in no such order. [`Pairing`] therefore
 //! notes the earliest failure it has seen and raises it once the probe
 //! side is exhausted; raising the first one *found* would make the
-//! message depend on batch order.
+//! message depend on batch order. For simultaneous build duplicates we
+//! choose the least pair of label tuples in schema order, since parallel
+//! input streams have no common series order.
 //!
 //! # `fill`
 //!
@@ -42,6 +44,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Float64Array, RecordBatch, StringViewArray,
     StringViewBuilder, TimestampMillisecondArray, UInt32Array,
 };
+use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::compute::{concat, take, FilterBuilder};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{internal_err, HashMap, Result};
@@ -52,6 +55,9 @@ use super::rows::{self, Side};
 use super::{Config, Matcher, NAME};
 use crate::binary::{print_into, Card, Computed, LabelSource, Operand, LHS};
 use crate::error::EngineError;
+
+mod lanes;
+use lanes::Lanes;
 
 /// No row: a step of the build side nothing put a sample at, or the
 /// side of a pair a fill value stands in for.
@@ -90,6 +96,56 @@ impl Columns {
     }
 }
 
+/// Retain slices without charging a shared Arrow allocation once per slice.
+/// Owner addresses are valid until seal replaces all batches and their index.
+#[derive(Default)]
+struct Labels {
+    batches: Vec<Vec<StringViewArray>>,
+    starts: Vec<usize>,
+    owners: HashMap<usize, usize>,
+    bytes: usize,
+}
+
+impl Labels {
+    fn charge(&mut self, buffer: &Buffer) {
+        let owner = buffer.data_ptr().as_ptr() as usize;
+        let bytes = buffer.capacity().max(buffer.ptr_offset() + buffer.len());
+        let held = self.owners.entry(owner).or_default();
+        if bytes > *held {
+            self.bytes += bytes - *held;
+            *held = bytes;
+        }
+    }
+
+    fn push(&mut self, start: usize, columns: Vec<StringViewArray>) {
+        for column in &columns {
+            self.charge(column.views().inner());
+            for buffer in column.data_buffers().iter() {
+                self.charge(buffer);
+            }
+            if let Some(nulls) = column.nulls() {
+                self.charge(nulls.buffer());
+            }
+        }
+        self.bytes += columns.capacity() * size_of::<StringViewArray>();
+        self.starts.push(start);
+        self.batches.push(columns);
+    }
+
+    fn row(&self, row: u32) -> impl Iterator<Item = &str> {
+        let batch = self.starts.partition_point(|&start| start <= row as usize) - 1;
+        let offset = row as usize - self.starts[batch];
+        self.batches[batch].iter().map(move |col| col.value(offset))
+    }
+
+    fn size(&self) -> usize {
+        self.bytes
+            + self.owners.allocation_size()
+            + self.starts.capacity() * size_of::<usize>()
+            + self.batches.capacity() * size_of::<Vec<StringViewArray>>()
+    }
+}
+
 /// The build side: what the "one" side of every match group put at each
 /// step. Upstream's `rightSigs`, for all steps at once.
 ///
@@ -98,26 +154,17 @@ impl Columns {
 struct Table {
     /// The build side's label columns: a batch each while building,
     /// then one, so that a row is an index into them.
-    labels: Vec<Vec<StringViewArray>>,
-    label_bytes: usize,
+    labels: Labels,
     /// Preserve actual rows for duplicate diagnostics until seal.
     canonical: Vec<u32>,
     /// Signature to match group.
     groups: HashMap<Vec<u8>, u32>,
     steps: usize,
-    /// Per match group and step, the value the "one" side put there.
-    values: Vec<f64>,
-    /// Per match group and step, a row of `labels` of that group which
-    /// carries the included labels of the series that put a sample
-    /// there, or [`NONE`]. Series that agree on those labels share a
-    /// row, so a run of one row is a run of one output label set.
-    included: Vec<u32>,
+    lanes: Lanes,
     /// Per match group, included label values to the first row carrying
-    /// them: how `included` comes to share rows.
+    /// them: how adjacent steps can share a single output row.
     shared: HashMap<Vec<u8>, u32>,
     shared_bytes: usize,
-    /// The first pair of rows that collided at each step, across all groups.
-    duplicates: HashMap<usize, (u32, u32)>,
     key: Vec<u8>,
     key_bytes: usize,
 }
@@ -125,16 +172,13 @@ struct Table {
 impl Table {
     fn new(config: &Config) -> Self {
         Self {
-            labels: Vec::new(),
-            label_bytes: 0,
+            labels: Labels::default(),
             canonical: Vec::new(),
             groups: HashMap::new(),
             steps: config.grid.len(),
-            values: Vec::new(),
-            included: Vec::new(),
+            lanes: Lanes::default(),
             shared: HashMap::new(),
             shared_bytes: 0,
-            duplicates: HashMap::new(),
             key: Vec::new(),
             key_bytes: 0,
         }
@@ -148,12 +192,8 @@ impl Table {
             return internal_err!("{NAME}: more than {NONE} series on the build side");
         }
         self.canonical.resize(start + side.rows(), NONE);
-        let labels: Vec<_> = side.labels.iter().map(|&l| l.clone()).collect();
-        self.label_bytes += labels
-            .iter()
-            .map(Array::get_array_memory_size)
-            .sum::<usize>();
-        self.labels.push(labels);
+        self.labels
+            .push(start, side.labels.iter().map(|&l| l.clone()).collect());
         let mut key = std::mem::take(&mut self.key);
         for row in 0..side.rows() {
             let Some((lo, hi)) = side.samples(row) else {
@@ -171,21 +211,17 @@ impl Table {
                     self.shared_bytes += key.len();
                     actual
                 });
-            let base = group as usize * self.steps;
             config
                 .grid
                 .runs(&side.timestamps[lo..hi], |index, from, len| {
-                    for k in 0..len {
-                        let at = base + index + k;
-                        if self.included[at] != NONE {
-                            self.duplicates
-                                .entry(index + k)
-                                .or_insert((self.included[at], actual));
-                            continue;
-                        }
-                        self.included[at] = actual;
-                        self.values[at] = side.values[lo + from + k];
-                    }
+                    self.lanes.insert(
+                        group,
+                        actual,
+                        index,
+                        &side.values[lo + from..lo + from + len],
+                        &self.labels,
+                        self.steps,
+                    );
                 })?;
         }
         self.key = key;
@@ -197,7 +233,7 @@ impl Table {
     fn seal(&mut self, config: &Config) -> Result<()> {
         let whole = (0..config.names.len())
             .map(|column| {
-                let parts: Vec<&dyn Array> = (self.labels.iter())
+                let parts: Vec<&dyn Array> = (self.labels.batches.iter())
                     .map(|batch| &batch[column] as &dyn Array)
                     .collect();
                 match parts.is_empty() {
@@ -206,13 +242,9 @@ impl Table {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        self.label_bytes = whole.iter().map(Array::get_array_memory_size).sum();
-        self.labels = vec![whole];
-        for row in &mut self.included {
-            if *row != NONE {
-                *row = self.canonical[*row as usize];
-            }
-        }
+        self.labels = Labels::default();
+        self.labels.push(0, whole);
+        self.lanes.seal(&self.labels, &self.canonical);
         self.canonical = Vec::new();
         self.shared = HashMap::new();
         self.shared_bytes = 0;
@@ -221,7 +253,7 @@ impl Table {
 
     /// Label column `column`, once [`Table::seal`] has made it one.
     fn column(&self, column: usize) -> &StringViewArray {
-        &self.labels[0][column]
+        &self.labels.batches[0][column]
     }
 
     /// The match group of `signature`, opened empty if it is new.
@@ -232,42 +264,34 @@ impl Table {
         let group = self.groups.len() as u32;
         self.key_bytes += signature.len();
         self.groups.insert(signature.to_vec(), group);
-        self.values.resize(self.values.len() + self.steps, f64::NAN);
-        self.included.resize(self.included.len() + self.steps, NONE);
+        self.lanes.open();
         group
     }
 
     fn size(&self) -> usize {
         // Recounting all previous batches here makes building quadratic.
-        self.label_bytes
+        self.labels.size()
             + self.canonical.capacity() * size_of::<u32>()
             + self.key.capacity()
             + self.shared.capacity() * (size_of::<(Vec<u8>, u32)>() + 1)
             + self.shared_bytes
             + self.groups.capacity() * (size_of::<(Vec<u8>, u32)>() + 1)
             + self.key_bytes
-            + self.values.capacity() * size_of::<f64>()
-            + self.included.capacity() * size_of::<u32>()
-            + self.duplicates.capacity() * (size_of::<(usize, (u32, u32))>() + 1)
+            + self.lanes.size()
     }
 
     /// A duplicate can outlive this partition. Keep just its two rows,
     /// not the Arrow buffers of the entire build. Long overlaps share them.
     fn record_duplicates(&self, config: &Arc<Config>, state: &mut MatchState) {
         let mut pairs = HashMap::new();
-        for (&step, &(a, b)) in &self.duplicates {
+        for (&step, &[a, b]) in &self.lanes.duplicates {
             if state.first.as_ref().is_some_and(|first| first.step < step) {
                 continue;
             }
             let pair = pairs.entry((a, b)).or_insert_with(|| {
                 Arc::new(Duplicate {
                     config: Arc::clone(config),
-                    rows: [a, b].map(|row| {
-                        self.labels[0]
-                            .iter()
-                            .map(|column| column.value(row as usize).to_owned())
-                            .collect()
-                    }),
+                    rows: [a, b].map(|row| self.labels.row(row).map(str::to_owned).collect()),
                 })
             });
             if state.present[step] {
@@ -409,7 +433,15 @@ impl MatchState {
     fn record(&mut self, step: usize, error: MatchError) {
         // At equal steps VectorBinop sees the build duplicate before probing.
         if self.first.as_ref().is_none_or(|old| {
-            step < old.step || (step == old.step && matches!(error, MatchError::DuplicateSeries(_)))
+            step < old.step
+                || (step == old.step
+                    && match (&error, &old.error) {
+                        (MatchError::DuplicateSeries(a), MatchError::DuplicateSeries(b)) => {
+                            a.rows < b.rows
+                        }
+                        (MatchError::DuplicateSeries(_), _) => true,
+                        _ => false,
+                    })
         }) {
             self.first = Some(Failure { step, error });
         }
@@ -423,7 +455,14 @@ impl MatchState {
             self.record(failure.step, failure.error);
         }
         for (step, pair) in other.pending {
-            self.pending.entry(step).or_insert(pair);
+            self.pending
+                .entry(step)
+                .and_modify(|old| {
+                    if pair.rows < old.rows {
+                        *old = Arc::clone(&pair);
+                    }
+                })
+                .or_insert(pair);
         }
     }
 
@@ -453,17 +492,22 @@ impl Checks {
         }
     }
 
-    fn submit(&mut self, part: MatchState) -> Option<MatchState> {
+    fn submit(&mut self, part: MatchState) -> Result<Option<MatchState>> {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return internal_err!(
+                "VectorBinopExec partition submitted after completion; reset the plan before reuse"
+            );
+        };
+        self.remaining = remaining;
         match &mut self.state {
             None => self.state = Some(part),
             Some(all) => all.merge(part),
         }
-        self.remaining -= 1;
-        if self.remaining == 0 {
+        Ok(if self.remaining == 0 {
             self.state.take()
         } else {
             None
-        }
+        })
     }
 }
 
@@ -661,6 +705,8 @@ pub(super) struct Pairing {
     /// must be explicit"; with a fill for the probe side, a step left
     /// clear is one the fill answers for.
     matched: Vec<u64>,
+    /// Allocate only touched words for sparse and fill-only signatures.
+    sparse_matched: HashMap<(u32, usize), u64>,
     /// `group_left`/`group_right`: per output series, the steps it has a
     /// sample at. A second probe series reaching one is upstream's
     /// "grouping labels must ensure unique matches". The key is the
@@ -691,6 +737,7 @@ impl Pairing {
             config,
             checks,
             matched: Vec::new(),
+            sparse_matched: HashMap::new(),
             claimed: Claims::default(),
             key: Vec::new(),
             row_steps: Vec::new(),
@@ -736,18 +783,18 @@ impl Pairing {
                     continue;
                 }
             };
-            let (table, base) = (&self.table, group as usize * self.table.steps);
+            let lanes = &self.table.lanes;
             self.row_steps.clear();
             (self.config.grid).runs(&probe.timestamps[lo..hi], |index, from, len| {
                 self.state.present[index..index + len].fill(true);
                 for k in 0..len {
                     let step = index + k;
-                    let (included, build) = match table.included[base + step] {
-                        NONE => match fill_build {
+                    let (included, build) = match lanes.get(group, step) {
+                        Some(sample) => sample,
+                        None => match fill_build {
                             Some(fill) => (NONE, fill),
                             None => continue,
                         },
-                        included => (included, table.values[base + step]),
                     };
                     let at = lo + from + k;
                     pairs.push(
@@ -778,12 +825,18 @@ impl Pairing {
         let steps = self.table.steps;
         let one_to_one = self.one_to_one();
         if one_to_one || self.fills().1.is_some() {
-            let base = group as usize * steps;
-            let words = self.table.included.len().div_ceil(64);
-            self.matched.resize(words.max(self.matched.len()), 0);
+            let base = self.table.lanes.dense_base(group);
+            if let Some(base) = base {
+                let words = (base + steps).div_ceil(64);
+                self.matched.resize(words.max(self.matched.len()), 0);
+            }
             for &step in &self.row_steps {
-                let at = base + step as usize;
-                let (word, bit) = (&mut self.matched[at / 64], 1 << (at % 64));
+                let at = base.unwrap_or_default() + step as usize;
+                let word = match base {
+                    Some(_) => &mut self.matched[at / 64],
+                    None => self.sparse_matched.entry((group, at / 64)).or_default(),
+                };
+                let bit = 1 << (at % 64);
                 if one_to_one && *word & bit != 0 {
                     self.state
                         .record(step as usize, MatchError::MultipleMatches);
@@ -807,18 +860,25 @@ impl Pairing {
     /// with the fill that stands in for the probe side.
     fn unmatched(&self, fill: f64) -> Pairs {
         let (table, steps) = (&self.table, self.table.steps);
-        let matched =
-            |at: usize| (self.matched.get(at / 64)).is_some_and(|w| w >> (at % 64) & 1 == 1);
         let mut pairs = Pairs::default();
-        for group in 0..table.groups.len() {
-            for step in 0..steps {
-                let at = group * steps + step;
-                let included = table.included[at];
-                if included != NONE && !matched(at) {
-                    let timestamp = self.config.grid.timestamp(step);
-                    pairs.push(NONE, included, timestamp, fill, table.values[at]);
+        for group in 0..table.groups.len() as u32 {
+            let base = table.lanes.dense_base(group);
+            table.lanes.visit(group, steps, |step, included, value| {
+                let at = base.unwrap_or_default() + step;
+                let word = match base {
+                    Some(_) => self.matched.get(at / 64),
+                    None => self.sparse_matched.get(&(group, at / 64)),
+                };
+                if !word.is_some_and(|w| w >> (at % 64) & 1 == 1) {
+                    pairs.push(
+                        NONE,
+                        included,
+                        self.config.grid.timestamp(step),
+                        fill,
+                        value,
+                    );
                 }
-            }
+            });
             // Two match groups are never one output row.
             pairs.close();
         }
@@ -852,7 +912,7 @@ impl Matcher for Pairing {
             .checks
             .lock()
             .expect("matching checks poisoned")
-            .submit(part);
+            .submit(part)?;
         if let Some(error) = result.and_then(MatchState::into_error) {
             return Err(DataFusionError::External(Box::new(EngineError::Query(
                 error.to_string(),
@@ -870,6 +930,7 @@ impl Matcher for Pairing {
             + self.key.capacity()
             + self.row_steps.capacity() * size_of::<u32>()
             + self.matched.capacity() * size_of::<u64>()
+            + self.sparse_matched.allocation_size()
             + self.claimed.size()
     }
 }
@@ -921,6 +982,145 @@ mod tests {
     }
 
     const ALL: &[(i64, f64)] = &[(0, 1.0), (10_000, 2.0), (20_000, 3.0), (30_000, 4.0)];
+
+    #[test]
+    fn completed_checks_reject_unreset_execution() {
+        let mut checks = Checks::new(1);
+        assert!(checks.submit(MatchState::default()).unwrap().is_some());
+        assert!(matches!(
+            checks.submit(MatchState::default()),
+            Err(DataFusionError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn sliced_labels_charge_shared_buffers_only_once() {
+        let long = "shared".repeat(4096);
+        let labels = StringViewArray::from_iter_values([long.as_str(), long.as_str()]);
+        let mut held = Labels::default();
+        held.push(0, vec![labels.slice(0, 1)]);
+        let first = held.bytes;
+        assert!(first >= long.len() * 2);
+        held.push(1, vec![labels.slice(1, 1)]);
+        assert_eq!(held.bytes, first + size_of::<StringViewArray>());
+        assert_eq!(held.row(1).next(), Some(long.as_str()));
+    }
+
+    fn long_grid(matching: &'static str) -> Arc<Config> {
+        let mut config = config((Op::Add, false, matching));
+        config.grid = crate::aggregate::Grid::new(NAME, 0, 604_740_000, 60_000).unwrap();
+        Arc::new(config)
+    }
+
+    #[test]
+    fn sparse_chunks_promote_without_losing_samples_or_duplicates() {
+        let mut part = Pairing::new(long_grid("on(pod)"), Arc::new(Mutex::new(Checks::new(1))));
+        part.build(side(&[(
+            ["info", "", "a", "eu"],
+            &[(60_000, 7.0), (604_740_000, 9.0)],
+        )]))
+        .unwrap();
+        assert!(part.table.lanes.dense_base(0).is_none());
+        let chunk: Vec<_> = (0..5040).map(|i| (i * 60_000, 2.0)).collect();
+        part.build(side(&[(["info", "", "a", "us"], &chunk)]))
+            .unwrap();
+        part.built().unwrap();
+        assert!(part.table.lanes.dense_base(0).is_some());
+        assert_eq!(part.table.lanes.get(0, 10_079).unwrap().1, 9.0);
+        assert_eq!(part.table.lanes.get(0, 0).unwrap().1, 2.0);
+        part.probe(&side(&[(["requests", "", "a", ""], &[(60_000, 1.0)])]))
+            .unwrap();
+        assert!(part
+            .finish()
+            .unwrap_err()
+            .to_string()
+            .contains(DUPLICATE_SERIES));
+    }
+
+    #[test]
+    fn sparse_chunks_and_fill_only_groups_do_not_expand_to_the_grid() {
+        let mut part = Pairing::new(
+            long_grid("on(pod) fill_left(10) fill_right(20)"),
+            Arc::new(Mutex::new(Checks::new(1))),
+        );
+        let last = 604_740_000;
+        for ts in [last, 0, 60_000] {
+            part.build(side(&[(["info", "", "a", ""], &[(ts, 2.0)])]))
+                .unwrap();
+        }
+        part.built().unwrap();
+        let probe = side(&[
+            (["used", "", "a", ""], &[(60_000, 5.0), (120_000, 3.0)]),
+            (["used", "", "b", ""], &[(last, 4.0)]),
+        ]);
+        let batch = part.probe(&probe).unwrap().unwrap();
+        assert_eq!(
+            rows_of(&batch),
+            [
+                out(["", "", "a", ""], &[(60_000, 7.0)]),
+                out(["", "", "a", ""], &[(120_000, 23.0)]),
+                out(["", "", "b", ""], &[(last, 24.0)]),
+            ]
+        );
+        assert!(part.table.lanes.size() < 1024);
+        assert!(part.matched.is_empty());
+        assert_eq!(
+            rows_of(&part.finish().unwrap().unwrap()),
+            [out(["", "", "a", ""], &[(0, 12.0), (last, 12.0)])]
+        );
+    }
+
+    #[test]
+    fn duplicate_ties_are_stable_across_rows_batches_and_partitions() {
+        for sparse in [false, true] {
+            for pending in [false, true] {
+                for reverse in [false, true] {
+                    let config = if sparse {
+                        long_grid("on(pod)")
+                    } else {
+                        Arc::new(config((Op::Add, false, "on(pod)")))
+                    };
+                    let checks = Arc::new(Mutex::new(Checks::new(3)));
+                    let new_part = || Pairing::new(Arc::clone(&config), Arc::clone(&checks));
+                    let probe = side(&[(["used", "", "other", ""], &[(0, 1.0)])]);
+                    let mut parts = [new_part(), new_part()];
+                    for (part, pods) in parts.iter_mut().zip([["a", "b"], ["c", "d"]]) {
+                        let mut rows = Vec::new();
+                        for pod in pods {
+                            for zone in ["us", "eu", "au"] {
+                                rows.push(["info", "", pod, zone]);
+                            }
+                        }
+                        if reverse {
+                            rows.reverse();
+                        }
+                        for labels in rows {
+                            part.build(side(&[(labels, &[(0, 1.0)])])).unwrap();
+                        }
+                        part.built().unwrap();
+                        if !pending {
+                            part.probe(&probe).unwrap();
+                        }
+                    }
+                    if reverse {
+                        parts.reverse();
+                    }
+                    for mut part in parts {
+                        part.finish().unwrap();
+                    }
+                    let mut last = new_part();
+                    last.built().unwrap();
+                    last.probe(&probe).unwrap();
+                    let err = last.finish().unwrap_err().to_string();
+                    assert!(err.contains("{pod=\"a\"}"), "{err}");
+                    assert!(
+                        err.contains("zone=\"au\"") && err.contains("zone=\"eu\""),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
 
     /// A chunk of a probe series leaves as a chunk: nothing folds the
     /// series' rows together, and the labels `group_left` names come

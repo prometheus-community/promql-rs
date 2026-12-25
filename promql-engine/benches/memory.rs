@@ -25,6 +25,7 @@
 //! ```sh
 //! mise run bench -p promql-engine --bench memory                 # every case
 //! mise run bench -p promql-engine --bench memory -- -- streamed  # names containing "streamed"
+//! mise run bench -p promql-engine --bench memory -- -- binop_sparse_7d
 //! ```
 //!
 //! With `--features heap-profile` jemalloc sits under the counter with
@@ -176,6 +177,16 @@ fn range_tail() -> RangeQuery {
     RangeQuery::new(MINUTE_MS, 64 * 15_000, 30_000)
 }
 
+fn sparse_series() -> Arc<dyn SeriesSource> {
+    Arc::new(Generated::streamed(Shape {
+        series: 2_000_000,
+        samples: 1,
+        scrape_ms: MINUTE_MS,
+        chunk: None,
+        rows_per_batch: 8192,
+    }))
+}
+
 fn cases() -> Vec<Case> {
     let mut cases = vec![
         Case {
@@ -198,6 +209,15 @@ fn cases() -> Vec<Case> {
             source: || memory(10_000, 300, 15_000),
             range: wide_range(),
             streamed: false,
+        },
+        Case {
+            // One scrape per series. The selector's lookback covers only
+            // five of the 10,080 steps. A dense build would need 225 GiB.
+            name: "streamed/binop_sparse_7d/2M/step_1m",
+            query: "http_requests_total / http_requests_total",
+            source: sparse_series,
+            range: days(7, MINUTE_MS),
+            streamed: true,
         },
         Case {
             name: "resident/1h_10000/one_row/binop_one_to_one",

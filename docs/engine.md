@@ -131,12 +131,20 @@ to a partition. Both operands run to completion even when one is empty: a
 nested expression can fail at the end of its stream.
 
 For arithmetic and comparison the build side is the one holding at most one
-series per match group, kept as a value per signature and step. Probe series
-reaching equal output labels at different steps leave as separate rows. A
-build duplicate fails if the probe vector has **any** sample at that step,
+series per match group at a step. On a long grid, sparse groups store only
+their points, sorted once when the build finishes. Groups switch to direct
+step indexing once they cover half the grid. Small grids use direct indexing
+from the first sample. A signature seen only on the probe
+side under `fill` needs no build samples. Shared Arrow label buffers count
+once per partition, even when several batches slice the same allocation.
+
+Probe series reaching equal output labels at different steps leave as separate
+rows. A build duplicate fails if the probe vector has **any** sample at that step,
 even in another partition, or if a fill is specified. Each partition contributes
 probe presence and matching failures once, at end of stream. The last partition
 reports the earliest failure, with build duplicates taking precedence at a tie.
+Among simultaneous duplicates, the least pair of label tuples in schema order
+wins, independent of batch and partition order.
 Each partition answers `fill` for its probe side once that side is exhausted.
 
 A set operator keeps only a bit per signature and step; `or` builds its left
