@@ -457,6 +457,7 @@ functions = [
     "scalar(nonexistent) @ 600000",
     "scalar(pair) @ 0..600000/300000",
     "scalar(pair) @ 600000",
+    "scalar(single) + 1 @ 600000",
     "scalar(single) @ 0..600000/300000",
     "scalar(single) @ 600000",
     "sqrt(exp_root_log) @ 60000",

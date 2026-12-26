@@ -433,7 +433,10 @@ fn unnest_pairs(
     } else {
         whole_grid(labels, samples)
     };
-    if builder.schema().has_column_with_unqualified_name(FIRST_MEMBER) {
+    if builder
+        .schema()
+        .has_column_with_unqualified_name(FIRST_MEMBER)
+    {
         projection.push(col(FIRST_MEMBER));
     }
     Ok(builder
@@ -561,7 +564,11 @@ impl Planner<'_> {
         // Do both in the same projection so result_is_sorted sees the sort.
         let labels = if planned.marked || drop_name::has_mark(&planned.label_names) {
             drop_name::cleanup(planned.marked).alias(LABELS)
-        } else if planned.plan.schema().has_column_with_unqualified_name(FIRST_MEMBER) {
+        } else if planned
+            .plan
+            .schema()
+            .has_column_with_unqualified_name(FIRST_MEMBER)
+        {
             col(LABELS)
         } else {
             return Ok(planned.plan);
