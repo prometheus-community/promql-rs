@@ -495,10 +495,11 @@ fn vectors(samples: &SingleSeriesSamples) -> Option<Heap> {
 }
 
 /// What a series gives back ahead of a batch's charge, sealed or still
-/// being filled: vectors it was handed and has not filled, and whatever it
-/// holds past twice its samples. A single sample goes back inline.
+/// being filled: whatever it was handed and would not hold had it grown its
+/// own vectors. None or one sample goes back inline, more keep the next
+/// power of two, and a series that grew alone is left where it is.
 #[test]
-fn a_series_gives_back_the_vectors_it_has_not_filled() {
+fn a_series_gives_back_the_vectors_it_would_not_have_grown() {
     let mut untouched = handed(100, 0);
     assert_eq!(untouched.heap_size(), 100 * 16);
     untouched.trim();
@@ -515,12 +516,14 @@ fn a_series_gives_back_the_vectors_it_has_not_filled() {
     inline.trim();
     assert!(matches!(inline, SingleSeriesSamples::Inline(Some((0, v))) if v == 0.));
 
-    // Past twice its samples, a series keeps only those, and goes on from
-    // them.
+    // Ten samples of its own would sit in sixteen slots, and it goes on
+    // from those.
     let mut far = handed(100, 10);
+    assert_eq!(far.capacity(), 100);
     far.trim();
     assert_eq!(far.len(), 10);
-    assert_eq!(far.heap_size(), 10 * 16);
+    assert_eq!(far.capacity(), 16);
+    assert_eq!(far.heap_size(), 16 * 16);
     far.push(500, 10.);
     let mut output = SamplesBuilder::default();
     far.append_to(&mut output);
@@ -530,11 +533,27 @@ fn a_series_gives_back_the_vectors_it_has_not_filled() {
     assert_eq!(ts, (0..11).map(|step| 50 * step).collect::<Vec<_>>());
     assert_eq!(vs, (0..11).map(f64::from).collect::<Vec<_>>());
 
-    // Within twice its samples it keeps its vectors where they are.
-    let mut close = handed(20, 10);
-    let before = vectors(&close);
-    close.trim();
-    assert_eq!(vectors(&close), before);
+    // What it gives back is everything past that, however little.
+    for (capacity, filled, kept) in [(20, 10, 16), (17, 16, 16), (9, 8, 8), (3, 2, 2)] {
+        let mut near = handed(capacity, filled);
+        near.trim();
+        assert_eq!((near.len(), near.capacity()), (filled, kept));
+    }
+
+    // Vectors of that size stay where they are, handed or grown, so a
+    // second trim moves nothing either.
+    for mut kept in [handed(16, 10), handed(0, 10), handed(0, 2), far] {
+        let before = vectors(&kept);
+        assert!(before.is_some());
+        kept.trim();
+        assert_eq!(vectors(&kept), before);
+    }
+
+    // The capacity a series holds is its own doubling from two.
+    for filled in 2..=70 {
+        let grown = handed(0, filled);
+        assert_eq!(grown.capacity(), filled.next_power_of_two());
+    }
 }
 
 fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {
@@ -554,76 +573,68 @@ fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {
     )
 }
 
-/// What the next series writes over a finished one's label strings: all of
-/// its own value and nothing of the old one, into the old allocation.
+/// What the next series does with a finished one's label strings: it
+/// writes over a string that holds exactly its value's bytes and allocates
+/// any other to fit, so the strings always hold what an owned copy would.
 #[test]
-fn label_values_are_written_over_the_strings_of_the_last_series() {
+fn a_label_string_is_written_over_only_where_it_fits_the_value_exactly() {
     let long = "a-job-name-longer-than-the-first";
     let labels = label_rows(&[
-        ("pod", &["first-long-label-value", "b", ""]),
-        ("job", &["api", long, "x"]),
+        (
+            "pod",
+            &["first-long-label-value", "other-long-label-value", "b", ""],
+        ),
+        ("job", &["api", long, "x", "y"]),
     ]);
+    let owned = |values: &Vec<String>| {
+        assert!(values.iter().all(|value| value.capacity() == value.len()));
+        label_values_heap_size(values).unwrap()
+    };
     // Left nothing, the first series holds what an owned copy would.
     let mut values = Vec::new();
     copy_label_values_into(&labels, 0, &mut values);
     assert_eq!(values, ["first-long-label-value", "api"]);
     assert_eq!(
-        label_values_heap_size(&values).unwrap(),
+        owned(&values),
         2 * std::mem::size_of::<String>() + "first-long-label-value".len() + "api".len()
     );
     let (vector, pod) = (values.as_ptr(), values[0].as_ptr());
-    let capacity = values[0].capacity();
 
-    // One value shorter than what was there, the other longer.
+    // A value as long as the one before it goes into that string. A longer
+    // one gets its own, and nothing of the three bytes is kept beside it.
     copy_label_values_into(&labels, 1, &mut values);
-    assert_eq!(values, ["b", long]);
+    assert_eq!(values, ["other-long-label-value", long]);
+    assert_eq!((values.as_ptr(), values[0].as_ptr()), (vector, pod));
     assert_eq!(
-        (values.as_ptr(), values[0].as_ptr(), values[0].capacity()),
-        (vector, pod, capacity)
+        owned(&values),
+        2 * std::mem::size_of::<String>() + "other-long-label-value".len() + long.len()
     );
 
+    // So does a shorter one: neither long string stays with the series.
     copy_label_values_into(&labels, 2, &mut values);
-    assert_eq!(values, ["", "x"]);
-    assert_eq!(values[0].as_ptr(), pod);
-    // The charge is by capacity, so what the strings keep stays counted.
-    assert!(values[1].capacity() >= long.len());
-    assert_eq!(
-        label_values_heap_size(&values).unwrap(),
-        values.capacity() * std::mem::size_of::<String>() + capacity + values[1].capacity()
-    );
+    assert_eq!(values, ["b", "x"]);
+    assert_eq!(values.as_ptr(), vector);
+    assert_eq!(owned(&values), 2 * std::mem::size_of::<String>() + 2);
+    let job = values[1].as_ptr();
+
+    // An empty value holds nothing, and one byte goes over one byte.
+    copy_label_values_into(&labels, 3, &mut values);
+    assert_eq!(values, ["", "y"]);
+    assert_eq!((values[0].capacity(), values[1].as_ptr()), (0, job));
+    assert_eq!(owned(&values), 2 * std::mem::size_of::<String>() + 1);
 
     for row in 0..labels.len() {
         copy_label_values_into(&labels, row, &mut values);
-        assert_eq!(values, copy_label_values(&labels, row));
+        let copy = copy_label_values(&labels, row);
+        assert_eq!(values, copy);
+        assert_eq!(owned(&values), label_values_heap_size(&copy).unwrap());
     }
 
     // The vector follows the schema it is given.
     copy_label_values_into(&label_rows(&[("pod", &["only"])]), 0, &mut values);
     assert_eq!(values, ["only"]);
-    assert_eq!(values[0].as_ptr(), pod);
-}
-
-/// Ahead of a batch's charge a label string keeps at most twice its value:
-/// a long value written over by a short one gives its allocation back, and
-/// one within twice its value stays where it is.
-#[test]
-fn label_strings_give_back_what_a_longer_value_left() {
-    let labels = label_rows(&[
-        ("pod", &["first-long-label-value", "b"]),
-        ("job", &["api", "ap"]),
-    ]);
-    let mut values = Vec::new();
-    copy_label_values_into(&labels, 0, &mut values);
-    copy_label_values_into(&labels, 1, &mut values);
-    assert_eq!(values, ["b", "ap"]);
-    assert_eq!(values[0].capacity(), "first-long-label-value".len());
-    let (vector, job) = (values.as_ptr(), values[1].as_ptr());
-
-    trim_label_values(&mut values);
-    assert_eq!(values, ["b", "ap"]);
-    assert_eq!(values[0].capacity(), 1);
     assert_eq!(
-        (values.as_ptr(), values[1].as_ptr(), values[1].capacity()),
-        (vector, job, 3)
+        owned(&values),
+        values.capacity() * std::mem::size_of::<String>() + 4
     );
 }

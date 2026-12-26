@@ -889,10 +889,11 @@ async fn canonical_output_native_sum_controls_admission_including_projected_away
 
 #[tokio::test]
 async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_not_fill() {
-    // Two steps, so the first series leaves two-sample vectors. The second
-    // is under way in them, with no sample yet, when the first row goes
-    // out. The pool has room for the batch only without those vectors and
-    // without what the first label left in the second's string.
+    // Two steps, so the first series leaves two-sample vectors, and the
+    // output keeps two slots fewer than the four its first row gives it.
+    // The second series is under way in those vectors, with no sample yet,
+    // when the first row goes out. The pool has room for the batch only
+    // without them. The second's label string is its own, one byte.
     let long = "a-long-label-value";
     for projection in [0, 1, 2] {
         for fits in [false, true] {
@@ -920,17 +921,18 @@ async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_no
             let current = stream.current.as_ref().unwrap();
             assert!(!current.sealed);
             let vectors = 2 * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
-            let slack = if projection == 2 {
+            if projection == 2 {
                 assert!(current.labels.is_none());
-                0
             } else {
-                assert_eq!(current.labels.as_ref().unwrap()[0].capacity(), long.len());
-                long.len() - "b".len()
-            };
-            let kept = current.size().unwrap() - vectors - slack;
+                assert_eq!(current.labels.as_ref().unwrap()[0].capacity(), "b".len());
+            }
+            assert_eq!(current.fold.out.capacity(), 2);
+            let kept = current.size().unwrap() - vectors;
 
             let mut samples = SamplesBuilder::default();
             samples.append_samples(&[600, 650], &[1., 1.]);
+            assert_eq!(samples.sample_capacity(), 4);
+            samples.set_sample_capacity(2);
             samples.finish_row();
             let samples = samples.take_all();
             let [start, end] = BLOCK.columns(1);

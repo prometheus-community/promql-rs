@@ -927,6 +927,17 @@ pub(crate) fn sample_slices(s: &StructArray) -> (&[i64], &[f64]) {
     (ts, vs)
 }
 
+/// Room for exactly `capacity` elements, which is no less than `vector`
+/// holds.
+fn set_capacity<T>(vector: &mut Vec<T>, capacity: usize) {
+    debug_assert!(capacity >= vector.len());
+    if capacity > vector.capacity() {
+        vector.reserve_exact(capacity - vector.len());
+    } else {
+        vector.shrink_to(capacity);
+    }
+}
+
 /// Rows of a samples column under construction. Arrow in, Arrow out: the
 /// batch owner hands these buffers to the canonical column without a copy.
 /// Numerical scratch can append samples, but does not own row boundaries.
@@ -964,6 +975,12 @@ impl SamplesBuilder {
         self.vs.extend_from_slice(vs);
     }
 
+    /// The same from pairs.
+    pub(crate) fn append_pairs(&mut self, samples: &[(i64, f64)]) {
+        self.ts.extend(samples.iter().map(|sample| sample.0));
+        self.vs.extend(samples.iter().map(|sample| sample.1));
+    }
+
     /// Past `i32::MAX` samples the offsets cannot say where a row ends, and
     /// a wrapped offset would hand DataFusion a corrupt list.
     pub(crate) fn finish_row(&mut self) {
@@ -971,9 +988,50 @@ impl SamplesBuilder {
         self.offsets.push(end);
     }
 
+    /// Ends a row `beyond` samples past the ones held: those its owner
+    /// keeps elsewhere, and appends before any row is taken.
+    pub(crate) fn finish_row_past(&mut self, beyond: usize) {
+        let end = self
+            .ts
+            .len()
+            .checked_add(beyond)
+            .and_then(|end| i32::try_from(end).ok())
+            .expect("more than i32::MAX samples in one column");
+        self.offsets.push(end);
+    }
+
     /// Rows finished and not yet taken.
     pub(crate) fn rows(&self) -> usize {
         self.offsets.len() - 1
+    }
+
+    /// The samples of those rows.
+    pub(crate) fn row_samples(&self) -> usize {
+        self.offsets[self.rows()] as usize
+    }
+
+    /// The samples of those rows that the sample vectors do not hold: the
+    /// ones [`Self::finish_row_past`] counted and their owner still keeps.
+    pub(crate) fn samples_past(&self) -> usize {
+        self.row_samples().saturating_sub(self.ts.len())
+    }
+
+    /// The samples each sample vector has room for.
+    pub(crate) fn sample_capacity(&self) -> usize {
+        self.ts.capacity().min(self.vs.capacity())
+    }
+
+    /// The samples that fit before a sample vector grows.
+    pub(crate) fn sample_room(&self) -> usize {
+        self.sample_capacity() - self.ts.len()
+    }
+
+    /// Room for exactly `capacity` samples in each sample vector, for an
+    /// owner that sizes them itself rather than leave it to `Vec`'s growth.
+    /// `capacity` is no less than the samples held.
+    pub(crate) fn set_sample_capacity(&mut self, capacity: usize) {
+        set_capacity(&mut self.ts, capacity);
+        set_capacity(&mut self.vs, capacity);
     }
 
     /// Splits the first n finished rows off as the canonical samples ListArray.
