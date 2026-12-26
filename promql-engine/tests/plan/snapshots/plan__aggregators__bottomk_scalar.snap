@@ -1,0 +1,18 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "bottomk(scalar(k), x)"
+---
+Projection: promql_unnested(__pairs__.labels), promql_unnested(__pairs__.samples)
+  Unnest: lists[] structs[__pairs__]
+    Unnest: lists[__pairs__|depth=1] structs[]
+      Aggregate: groupBy=[[block_start, block_end]], aggr=[[promql_bottomk(labels, samples, __promql_k) AS __pairs__]]
+        Cross Join:
+          Projection: promql_k(samples) AS __promql_k
+            Projection: labels{}, TimestampMillisecond(-9223372036854775808, None), TimestampMillisecond(9223372036854775807, None)
+              Aggregate: scalar(samples, 600000..1200000 step 30s) over the whole range
+                Projection: labels, samples, block_start, block_end
+                  SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+                    TableScan: selector_1 k
+          Projection: labels, samples, block_start, block_end
+            SeriesEval: vector_selector(samples, 600000..1200000 step 30s, lookback 5m) per series per block
+              TableScan: selector_0 x

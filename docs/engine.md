@@ -122,6 +122,28 @@ matching uses evaluated steps, not raw block/ID keys;
 existing whole-grid binary matching is not changed by this evaluator work.
 [`engine-blocks.md`](engine-blocks.md) walks numerical block edges.
 
+`topk` and `bottomk` also use `AggregateExec`, but `aggregationK` selects
+series instead of reducing them to one group label set. Each active step
+has a worst-first heap that grows with actual winners, not the requested
+limit. A group shares label storage across the steps a series wins and
+recycles it after the last eviction. Equal values break ties by label set
+so partial aggregation and the final merge agree regardless of partition
+order. A partial emits only winning samples, still grouped into series;
+`Unnest` opens the final lists of series, never the input samples.
+
+A scalar's type does not determine when it can be evaluated. `time()`
+varies across steps but needs no input, so the planner can fold it.
+Arithmetic over `scalar(v)` instead operates on the unlabelled row that
+`funcScalar` produces at execution time. A constant operand needs only a
+projection; two changing scalar rows match on the empty label set. The
+expression type still distinguishes a scalar from `vector(scalar(v))`.
+
+A nonconstant `k` comes from a one-row scalar plan. A dictionary lets
+DataFusion's cross join repeat keys instead of copying the step grid for
+each series. The partial state carries that same parameter for the merge.
+Only a root instant selection sorts the winners by group and value; a
+range result can contain more than `k` distinct series per group.
+
 ## Kernel state
 
 A kernel reduces one step's window to a value: `range::evaluate` for a range

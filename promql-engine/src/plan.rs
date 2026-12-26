@@ -40,7 +40,9 @@ use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable};
 use datafusion::functions::string::expr_fn::concat_ws;
-use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
+use datafusion::functions_aggregate::expr_fn::min;
+use datafusion::functions_nested::expr_fn::cardinality;
+use datafusion::logical_expr::{col, lit, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
     AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, UnaryExpr,
     VectorMatchCardinality, VectorSelector,
@@ -49,6 +51,7 @@ use promql_parser::token::ItemType;
 
 use crate::absent;
 use crate::aggregate::{self, Op};
+use crate::aggregation_k;
 use crate::binary;
 use crate::buffer::Kernel;
 use crate::drop_name::{self, Reads, DROP_NAME};
@@ -70,6 +73,7 @@ use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
 
 const CLEANUP_STAGE: &str = "cleanup";
+const FIRST_MEMBER: &str = "__first_member__";
 
 /// Whether the result order is the root sort's, read through the cleanup
 /// [`Planner::cleanup`] stacks over it.
@@ -412,9 +416,33 @@ const BINARY_STAGE: &str = "binary";
 /// produces can be spelled this way.
 const PAIRS: &str = "__pairs__";
 
-/// What `Unnest` calls one field of an opened struct.
-fn pair_column(field: &str) -> Column {
-    Column::new_unqualified(format!("{PAIRS}.{field}"))
+/// Open the list, then the struct. A `get_field` instead lets projection
+/// pushdown float the read under `Unnest`, where the column is still a list.
+fn unnest_pairs(
+    builder: LogicalPlanBuilder,
+    keep_block: bool,
+) -> Result<LogicalPlanBuilder, EngineError> {
+    let field = |name: &str, alias: &str| {
+        let column = Column::new_unqualified(format!("{PAIRS}.{name}"));
+        binary::unnested_udf().call(vec![col(column)]).alias(alias)
+    };
+    let labels = field(binary::PAIR_LABELS, LABELS);
+    let samples = field(binary::PAIR_SAMPLES, SAMPLES);
+    let mut projection = if keep_block {
+        vec![labels, samples, col(BLOCK_START), col(BLOCK_END)]
+    } else {
+        whole_grid(labels, samples)
+    };
+    if builder
+        .schema()
+        .has_column_with_unqualified_name(FIRST_MEMBER)
+    {
+        projection.push(col(FIRST_MEMBER));
+    }
+    Ok(builder
+        .unnest_column(Column::new_unqualified(PAIRS))?
+        .unnest_column(Column::new_unqualified(PAIRS))?
+        .project(projection)?)
 }
 
 /// The operator a binary expression is, or the feature that stands in
@@ -532,13 +560,23 @@ impl Planner<'_> {
     /// root sort, as upstream sorts on the names it has not dropped yet;
     /// [`result_is_sorted`] looks through it.
     fn cleanup(&mut self, planned: Planned) -> Result<LogicalPlan, EngineError> {
-        if !planned.marked && !drop_name::has_mark(&planned.label_names) {
+        // A grouped instant selection also needs to hide its sort key.
+        // Do both in the same projection so result_is_sorted sees the sort.
+        let labels = if planned.marked || drop_name::has_mark(&planned.label_names) {
+            drop_name::cleanup(planned.marked).alias(LABELS)
+        } else if planned
+            .plan
+            .schema()
+            .has_column_with_unqualified_name(FIRST_MEMBER)
+        {
+            col(LABELS)
+        } else {
             return Ok(planned.plan);
-        }
+        };
         let stage = self.stage(CLEANUP_STAGE);
         Ok(LogicalPlanBuilder::from(planned.plan)
             .alias(stage)?
-            .project(canonical(drop_name::cleanup(planned.marked).alias(LABELS)))?
+            .project(canonical(labels))?
             .build()?)
     }
 
@@ -597,6 +635,7 @@ impl Planner<'_> {
             match expr {
                 Expr::VectorSelector(vs) => self.selector(vs, above, selector::Pick::Value).await,
                 Expr::Paren(p) => self.expr(&p.expr, above).await,
+                Expr::StepInvariant(e) => self.expr(e, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
                 Expr::Binary(b) => self.binary(expr, b, above.reads).await,
@@ -756,11 +795,9 @@ impl Planner<'_> {
         crate::function::check_call(call)?;
         let name = call.func.name.as_str();
         if name == "vector" {
-            return Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::fold(&call.args[0], ts))?,
-                label_names: Vec::new(),
-                marked: false,
-            });
+            // funcVector changes the result type, not the physical shape:
+            // a scalar already has one unlabelled sample at every step.
+            return self.expr(&call.args[0], Above::default()).await;
         }
         if name == "absent" {
             // `absent` reads which series exist, not their labels, so no
@@ -827,8 +864,7 @@ impl Planner<'_> {
     /// answers when `arg` reached no rows at all, and the row is stamped
     /// with the whole grid as a scalar's is. The store is not told a `by`:
     /// `scalar` reads which series exist and what they say, not their
-    /// labels. What comes out still cannot be an operand of another
-    /// operator, since those fold their scalars while planning.
+    /// labels. Scalar arithmetic composes these rows at execution time.
     async fn scalar_of(&mut self, arg: &Expr) -> Result<Planned, EngineError> {
         let input = self
             .expr(
@@ -1104,8 +1140,8 @@ impl Planner<'_> {
     /// `-x` and `+x`: upstream's `UnaryExpr` arm of `eval`
     /// (`promql/engine.go`). Minus negates every sample and drops the
     /// metric name; plus returns its operand untouched, name included,
-    /// because upstream's loop only runs for `SUB`. A scalar operand is a
-    /// value per step and folds like any other scalar. `above` passes
+    /// because upstream's loop only runs for `SUB`. A data-dependent
+    /// scalar uses the same projection as a vector. `above` passes
     /// through: the sign changes no sample's selection, so the store is
     /// told what sits over the operator.
     async fn unary(
@@ -1114,7 +1150,7 @@ impl Planner<'_> {
         u: &UnaryExpr,
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
-        if value_type(&u.expr) == ValueType::Scalar {
+        if value_type(&u.expr) == ValueType::Scalar && !scalar::needs_input(&u.expr) {
             return Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1178,8 +1214,22 @@ impl Planner<'_> {
                 self.vector_vector(b, op, return_bool, matching, reads)
                     .await
             }
-            // Two scalars are a value per step and nothing else, which
-            // is the table [`Planner::scalar_series`] already builds.
+            // scalarBinop: scalar is a result type, not a guarantee that
+            // either value is known before the store has been read.
+            (ValueType::Scalar, ValueType::Scalar) if scalar::needs_input(expr) => {
+                if let Some(rhs) = self.scalar_constant(&b.rhs)? {
+                    let lhs = self.expr(&b.lhs, Above::default()).await?;
+                    return self.apply_scalar(lhs, rhs, op, return_bool, false, None);
+                }
+                if let Some(lhs) = self.scalar_constant(&b.lhs)? {
+                    let rhs = self.expr(&b.rhs, Above::default()).await?;
+                    return self.apply_scalar(rhs, lhs, op, return_bool, true, None);
+                }
+                // Two complete scalar grids have exactly one match on the
+                // empty label set. Scalar comparisons always carry bool.
+                self.vector_vector(b, op, return_bool, binary::Matching::default(), None)
+                    .await
+            }
             _ => Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1209,6 +1259,18 @@ impl Planner<'_> {
             ..Above::default()
         };
         let input = self.expr(vector, above).await?;
+        self.apply_scalar(input, value, op, return_bool, swap, reads)
+    }
+
+    fn apply_scalar(
+        &mut self,
+        input: Planned,
+        value: f64,
+        op: binary::Op,
+        return_bool: bool,
+        swap: bool,
+        reads: Option<Reads>,
+    ) -> Result<Planned, EngineError> {
         // Rebuilt even when every label survives. Passing `col(LABELS)`
         // through keeps the input's own qualifier on the output field,
         // so the stage answers with `binary_0.labels` where every other
@@ -1338,40 +1400,23 @@ impl Planner<'_> {
 
         let left = self.operand(lhs, &names, false)?;
         let right = self.operand(rhs, &names, true)?;
-        let plan = LogicalPlanBuilder::from(left)
-            .union(right)?
-            .aggregate(
-                labels::group_exprs(&keys),
-                vec![binary::call(
-                    col(SAMPLES),
-                    col(binary::SIDE),
-                    col(LABELS),
-                    op,
-                    return_bool,
-                    &matching,
-                    self.query.start_ms,
-                    self.query.end_ms,
-                    self.query.step_ms,
-                    self.delayed_name_removal,
-                )
-                .alias(PAIRS)],
-            )?
-            // Twice: the first turns the list into one row per output
-            // series, the second opens the struct that row holds into
-            // its own columns. Reaching into it with `get_field`
-            // instead lets a projection pushdown float the read back
-            // under the `Unnest`, where the column is still a list.
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .unnest_column(Column::new_unqualified(PAIRS))?
-            .project(whole_grid(
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_LABELS))])
-                    .alias(LABELS),
-                binary::unnested_udf()
-                    .call(vec![col(pair_column(binary::PAIR_SAMPLES))])
-                    .alias(SAMPLES),
-            ))?
-            .build()?;
+        let pairs = LogicalPlanBuilder::from(left).union(right)?.aggregate(
+            labels::group_exprs(&keys),
+            vec![binary::call(
+                col(SAMPLES),
+                col(binary::SIDE),
+                col(LABELS),
+                op,
+                return_bool,
+                &matching,
+                self.query.start_ms,
+                self.query.end_ms,
+                self.query.step_ms,
+                self.delayed_name_removal,
+            )
+            .alias(PAIRS)],
+        )?;
+        let plan = unnest_pairs(pairs, false)?.build()?;
         // The aggregation builds the result labels itself, in the
         // schema both sides were widened to; which of them a given
         // query leaves empty everywhere is upstream's `resultMetric`
@@ -1410,22 +1455,33 @@ impl Planner<'_> {
     /// argument that does not move; one that does is named as the gap it
     /// is rather than silently taken at its first value.
     fn constant(&self, expr: &Expr, what: &str) -> Result<f64, EngineError> {
-        let mut folded: Option<f64> = None;
-        for ts in grid_of(self.query).steps() {
-            let v = scalar::fold(expr, ts)?;
-            match folded {
-                Some(first) if first.to_bits() != v.to_bits() => {
-                    return Err(EngineError::Unsupported(format!(
-                        "{what} with a scalar argument that changes between steps"
-                    )))
-                }
-                _ => folded = Some(v),
+        self.fold_constant(expr)?.ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "{what} with a scalar argument that changes between steps"
+            ))
+        })
+    }
+
+    /// A runtime scalar and a changing clock expression both need a grid,
+    /// but only the latter can be evaluated by `scalar::fold`.
+    fn scalar_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
+        if scalar::needs_input(expr) {
+            return Ok(None);
+        }
+        self.fold_constant(expr)
+    }
+
+    fn fold_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
+        if let Expr::NumberLiteral(n) = unwrap_arg(expr) {
+            return Ok(Some(n.val));
+        }
+        let first = scalar::fold(expr, self.query.start_ms)?;
+        for ts in grid_of(self.query).steps().skip(1) {
+            if scalar::fold(expr, ts)?.to_bits() != first.to_bits() {
+                return Ok(None);
             }
         }
-        // An empty grid cannot happen: the step check above has already
-        // refused a non-positive step, and start..=end always holds one
-        // step.
-        folded.ok_or_else(|| EngineError::Query("the query has no steps".into()))
+        Ok(Some(first))
     }
 
     /// One of the four ordering functions over an instant vector.
@@ -1704,7 +1760,99 @@ impl Planner<'_> {
         })
     }
 
+    /// `aggregationK` keeps the winners' entire label sets. In particular,
+    /// neither `by` nor `without` authorizes pruning the other labels.
+    async fn selection(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        let top = agg.op == ItemType::Topk;
+        let name = if top { "topk" } else { "bottomk" };
+        let param = agg
+            .param
+            .as_deref()
+            .ok_or_else(|| EngineError::Query(format!("{name} requires a scalar parameter")))?;
+        if value_type(param) != ValueType::Scalar || value_type(&agg.expr) != ValueType::Vector {
+            return Err(EngineError::Query(format!(
+                "{name} expects a scalar and an instant vector"
+            )));
+        }
+        let constant = self.scalar_constant(param)?;
+        if let Some(k) = constant {
+            aggregation_k::validate(&[k])?;
+        }
+        let constant = constant.map(|k| k as usize);
+        let grouping = (!agg.without).then(|| Grouping {
+            labels: agg.grouping.clone(),
+            by: true,
+        });
+        let input = self
+            .expr(
+                &agg.expr,
+                Above {
+                    func: Some(name),
+                    grouping: grouping.as_ref(),
+                    reads: None,
+                },
+            )
+            .await?;
+        let keys = labels::group_keys(&input.label_names, &agg.grouping, agg.without);
+        let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
+        group.extend(labels::group_exprs(&keys));
+        let builder = if constant.is_some() {
+            LogicalPlanBuilder::from(input.plan)
+        } else {
+            let scalar = self.expr(param, Above::default()).await?;
+            LogicalPlanBuilder::from(scalar.plan)
+                .project(vec![aggregation_k::parameter()])?
+                .cross_join(input.plan)?
+        };
+        let ordered = self.query.start_ms == self.query.end_ms
+            && matches!(self.root, Expr::Aggregate(a) if std::ptr::eq(a, agg));
+        let label_order = || {
+            // The synthetic DropName marker is not part of labels.Compare.
+            let labels = if drop_name::has_mark(&input.label_names) {
+                labels::keep(&input.label_names, |name| name != DROP_NAME).0
+            } else {
+                col(LABELS)
+            };
+            sort::Set::udf().call(vec![labels])
+        };
+        let mut aggregates = vec![aggregation_k::call(top, constant, self.query).alias(PAIRS)];
+        if ordered && !keys.is_empty() {
+            // rangeEvalAgg numbers groups on first encounter, not by key.
+            // For label-sorted input this is the smallest full label set
+            // among members present at the step, even if that member loses.
+            let first = min(label_order())
+                .filter(cardinality(col(SAMPLES)).gt(lit(0u64)))
+                .build()?
+                .alias(FIRST_MEMBER);
+            aggregates.push(first);
+        }
+        let winners = builder.aggregate(group, aggregates)?;
+        let mut builder = unnest_pairs(winners, true)?;
+        if ordered {
+            let func = if top {
+                sort::Func::SortDesc
+            } else {
+                sort::Func::Sort
+            };
+            let mut order = Vec::new();
+            if !keys.is_empty() {
+                order.push(col(FIRST_MEMBER).sort(true, false));
+            }
+            order.extend(sort::exprs(func, &[], &input.label_names));
+            order.push(label_order().sort(true, false));
+            builder = builder.sort(order)?;
+        }
+        Ok(Planned {
+            plan: builder.build()?,
+            label_names: input.label_names,
+            marked: input.marked,
+        })
+    }
+
     async fn aggregate(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
+        if matches!(agg.op, ItemType::Topk | ItemType::Bottomk) {
+            return self.selection(agg).await;
+        }
         let op = Op::from_token(agg.op)
             .ok_or_else(|| EngineError::Unsupported(format!("the {} aggregation", agg.op)))?;
         if agg.param.is_some() {
@@ -2298,8 +2446,7 @@ mod tests {
     /// evaluation time comes from the grid the planner already holds.
     /// `time()` at the top of a query is the scalar table and nothing
     /// else. `scalar(up)` is typed the same but reads a series, so the
-    /// store is asked, and an operand that needs the data is not a
-    /// constant the folds can take, which is still the gap it was.
+    /// store is asked even when an operator wraps the scalar.
     #[tokio::test]
     async fn a_scalar_returning_call_is_the_scalar_table() {
         let range = RangeQuery::new(0, 60_000, 30_000);
@@ -2309,13 +2456,12 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].func.as_deref(), Some("scalar"));
         assert_eq!(hints[0].grouping, None);
-        for query in ["scalar(up) + 1", "abs(x) + scalar(up)"] {
-            let err = plan_of(query, range).await.unwrap_err();
-            assert!(
-                matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),
-                "{query}: {err}"
-            );
+        for query in ["scalar(up) + 1", "-(scalar(up) * 2)", "vector(scalar(up))"] {
+            let hints = hints_of(query, range).await;
+            assert_eq!(hints.len(), 1, "{query}");
+            assert_eq!(hints[0].func.as_deref(), Some("scalar"), "{query}");
         }
+        assert!(hints_of("time() + pi() * 2", range).await.is_empty());
     }
 
     /// The store hears `timestamp` only when the selector is what it
@@ -2351,14 +2497,11 @@ mod tests {
             let query = format!("{op} by (pod) (up)");
             assert!(plan_of(&query, range).await.is_ok(), "{query}");
         }
-        for op in [
-            "topk",
-            "bottomk",
-            "quantile",
-            "count_values",
-            "limitk",
-            "limit_ratio",
-        ] {
+        for op in ["topk", "bottomk"] {
+            let query = format!("{op} by (pod) (1, up)");
+            assert!(plan_of(&query, range).await.is_ok(), "{query}");
+        }
+        for op in ["quantile", "count_values", "limitk", "limit_ratio"] {
             let query = format!("{op}(1, up)");
             let err = plan_of(&query, range).await.unwrap_err();
             assert!(matches!(err, EngineError::Unsupported(_)), "{query}: {err}");

@@ -10,6 +10,23 @@ const RANGE: Bounds = Bounds {
     step_ms: 30_000,
 };
 
+#[test]
+fn selection_unnests_only_final_winners() {
+    let case = Case::new(
+        RANGE,
+        &[r#"x{pod="a"} 1+1x19"#, r#"x{pod="b"} 2+3x19"#, "k 1+0x19"],
+    )
+    .blocks(300_000)
+    .partitions(4);
+    let query = "topk by (pod) (1, x)";
+    assert_snapshot!("topk_partial_final", case.physical(query), query);
+    let query = "bottomk(scalar(k), x)";
+    assert_snapshot!("bottomk_scalar", case.plan(query), query);
+    assert_snapshot!("bottomk_scalar_physical", case.physical(query), query);
+    let query = "topk(2, x)";
+    assert_snapshot!("topk_instant", case.instant().plan(query), query);
+}
+
 /// An ungrouped sum stacks on the selector aggregate: two aggregates, the
 /// lower grouped by series, the upper by nothing.
 #[test]

@@ -1,17 +1,8 @@
-//! Scalar-typed expressions, folded to a value per step.
+//! Plan-time evaluation of scalar expressions independent of storage.
 //!
-//! A scalar in PromQL is not a constant: `time()` changes with the step.
-//! But every scalar-typed expression this engine plans is a function of
-//! the step alone — no series reaches it — so the whole of it can be
-//! evaluated while planning, one `f64` per step, and needs no kernel and
-//! no DataFusion expression of its own.
-//!
-//! `scalar(v)` is the exception, and the reason [`fold`] returns a
-//! result rather than a value: it reads a vector, so it cannot be
-//! answered here and is reported as the unsupported feature it is.
-//! [`crate::to_scalar`] answers it when it is the whole of a query or the
-//! argument of a call that takes a vector; as an operand of an operator,
-//! or as a function's scalar argument, it still reaches this fold.
+//! `time()` changes with the step but is still foldable. Conversely,
+//! `scalar(v)` may be constant throughout a query but it needs the vector
+//! first. The planner leaves arithmetic over that input to execution.
 //!
 //! The arithmetic is upstream's `scalarBinop` (`promql/engine.go:3224`
 //! at 83962c35), comparisons included: between two scalars a comparison
@@ -24,6 +15,19 @@ use promql_parser::token::ItemType;
 
 use crate::error::EngineError;
 use crate::plan::describe;
+
+/// Whether a scalar-typed expression depends on a vector. Keep this
+/// separate from `fold`: an unsupported function is not a runtime input.
+pub(crate) fn needs_input(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => c.func.name == "scalar",
+        Expr::Paren(p) => needs_input(&p.expr),
+        Expr::StepInvariant(e) => needs_input(e),
+        Expr::Unary(u) => needs_input(&u.expr),
+        Expr::Binary(b) => needs_input(&b.lhs) || needs_input(&b.rhs),
+        _ => false,
+    }
+}
 
 /// The value a scalar-typed expression takes at one step.
 ///
@@ -187,10 +191,22 @@ mod tests {
         assert_eq!(at("time()", 60_000), 60.0);
     }
 
-    /// What cannot be folded is named, not guessed at: `scalar(v)`
-    /// reads a vector, which this fold never sees.
     #[test]
-    fn an_expression_that_needs_data_is_unsupported_by_name() {
+    fn reads_and_step_variation_are_independent() {
+        for (query, expected) in [
+            ("-(time() + pi())", false),
+            ("scalar(count(up))", true),
+            ("-(1 + scalar(up))", true),
+            ("scalar(up) > bool 2", true),
+        ] {
+            let expr = promql_parser::parse_expr(query).unwrap();
+            assert_eq!(needs_input(&expr), expected, "{query}");
+        }
+    }
+
+    /// Only the fold rejects this; the planner can use a runtime row.
+    #[test]
+    fn the_fold_rejects_an_expression_that_needs_data_by_name() {
         let err = fold(&promql_parser::parse_expr("scalar(up)").unwrap(), 0).unwrap_err();
         assert!(
             matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),

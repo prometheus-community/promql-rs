@@ -1,0 +1,12 @@
+---
+source: promql-engine/tests/plan/aggregators.rs
+expression: "topk(2, x)"
+---
+Sort: isnan(get_field(array_element(samples, Int64(-1)), Utf8("value"))) ASC NULLS LAST, array_element(samples, Int64(-1)).value DESC NULLS LAST, promql_labels_key(labels) ASC NULLS LAST
+  Projection: promql_unnested(__pairs__.labels), promql_unnested(__pairs__.samples)
+    Unnest: lists[] structs[__pairs__]
+      Unnest: lists[__pairs__|depth=1] structs[]
+        Aggregate: groupBy=[[block_start, block_end]], aggr=[[promql_topk(labels, samples, UInt64(2)) AS __pairs__]]
+          Projection: labels, samples, block_start, block_end
+            SeriesEval: vector_selector(samples, 600000..600000 step 1ms, lookback 5m) per series per block
+              TableScan: x

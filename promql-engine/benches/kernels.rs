@@ -831,6 +831,7 @@ impl BinaryFixture {
                 ScalarValue::Int64(Some(0)),
                 ScalarValue::Int64(Some(end_ms)),
                 ScalarValue::Int64(Some(step_ms)),
+                ScalarValue::Boolean(Some(false)),
             ]
             .into_iter()
             .map(|v| Arc::new(Literal::new(v)) as Arc<dyn PhysicalExpr>),

@@ -200,6 +200,13 @@ fn cases() -> Vec<Case> {
             streamed: false,
         },
         Case {
+            name: "resident/1h_10000/one_row/topk",
+            query: "topk(10, http_requests_total)",
+            source: || memory(10_000, 300, 15_000),
+            range: wide_range(),
+            streamed: false,
+        },
+        Case {
             name: "resident/30d_1000/chunk120_x8192/selector",
             query: SELECTOR,
             source: || Arc::new(Generated::resident(long(Some(120), 8192))),

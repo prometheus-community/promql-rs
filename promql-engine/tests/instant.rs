@@ -303,6 +303,31 @@ fn scalar_of_a_vector_is_its_one_value_or_nan() {
     assert!(scalar_over(&source, "scalar(nonexistent)", 60_000).is_nan());
 }
 
+#[test]
+fn scalar_arithmetic_uses_runtime_values_without_changing_result_type() {
+    let source = source();
+    for (query, expected) in [
+        ("scalar(count(temperature)) + 1", 3.),
+        ("scalar(count(temperature) + 1)", 3.),
+        ("10 / scalar(count(temperature))", 5.),
+        ("-(scalar(count(temperature)) + 1)", -3.),
+        ("scalar(sum(temperature)) / scalar(count(temperature))", 7.5),
+        ("scalar(count(temperature)) > bool 1", 1.),
+        ("scalar(count(temperature)) == bool 1", 0.),
+    ] {
+        assert_eq!(scalar_over(&source, query, 60_000), expected, "{query}");
+    }
+    let InstantResult::Vector(batches) =
+        instant("vector(scalar(count(temperature)) + 1)", 60_000).unwrap()
+    else {
+        panic!("vector() must return a vector");
+    };
+    let rows = series::decode(&batches).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].labels().count(), 0);
+    assert_eq!(rows[0].values(), [3.]);
+}
+
 /// The store's partitions each see part of the vector, and the Final that
 /// merges them has to count across them: two series in two partitions are
 /// still two.
@@ -345,6 +370,15 @@ fn scalar_has_a_sample_at_every_step_of_a_range_query() {
     let (ts, vs) = run(r#"scalar(temperature{city="oslo"})"#);
     assert_eq!(ts, [0, 60_000, 120_000]);
     assert_eq!(vs, [1.0, 3.0, 5.0]);
+
+    let (ts, vs) = run(r#"scalar(temperature{city="oslo"}) - time()"#);
+    assert_eq!(ts, [0, 60_000, 120_000]);
+    assert_eq!(vs, [1., -57., -115.]);
+    let (_, vs) = run(r#"scalar(temperature{city="oslo"}) > bool scalar(count(temperature))"#);
+    assert_eq!(vs, [0., 1., 1.]);
+    let (ts, vs) = run("scalar(nonexistent) + scalar(count(temperature))");
+    assert_eq!(ts, [0, 60_000, 120_000]);
+    assert!(vs.iter().all(|v| v.is_nan()));
 
     // Nothing is in reach ten minutes back, at any step.
     let (ts, vs) = run(r#"scalar(temperature{city="oslo"} offset 10m)"#);

@@ -80,6 +80,16 @@ expr = "sum by (job) (http_requests_total)"
 kernel = "Aggregate: sum by (job)"
 
 [[query]]
+name = "topk"
+expr = "topk(10, http_requests_total)"
+kernel = "promql_topk("
+
+[[query]]
+name = "bottomk_by_job"
+expr = "bottomk by (job) (1, http_requests_total)"
+kernel = "promql_bottomk("
+
+[[query]]
 name = "avg_by_job"
 expr = "avg by (job) (http_requests_total)"
 kernel = "Aggregate: avg by (job)"
