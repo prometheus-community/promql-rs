@@ -131,6 +131,13 @@ so partial aggregation and the final merge agree regardless of partition
 order. A partial emits only winning samples, still grouped into series;
 `Unnest` opens the final lists of series, never the input samples.
 
+A scalar's type does not determine when it can be evaluated. `time()`
+varies across steps but needs no input, so the planner can fold it.
+Arithmetic over `scalar(v)` instead operates on the unlabelled row that
+`funcScalar` produces at execution time. A constant operand needs only a
+projection; two changing scalar rows match on the empty label set. The
+expression type still distinguishes a scalar from `vector(scalar(v))`.
+
 A nonconstant `k` comes from a one-row scalar plan. A dictionary lets
 DataFusion's cross join repeat keys instead of copying the step grid for
 each series. The partial state carries that same parameter for the merge.

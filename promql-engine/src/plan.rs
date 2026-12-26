@@ -483,17 +483,6 @@ fn sorted(names: &[String]) -> Vec<String> {
     out
 }
 
-/// A scalar read can sit below a sign or either operand. Such a subtree
-/// must be evaluated before applying the outer operator, not folded.
-fn scalar_reads_series(expr: &Expr) -> bool {
-    match unwrap_arg(expr) {
-        Expr::Call(c) => c.func.name == "scalar",
-        Expr::Unary(u) => scalar_reads_series(&u.expr),
-        Expr::Binary(b) => scalar_reads_series(&b.lhs) || scalar_reads_series(&b.rhs),
-        _ => false,
-    }
-}
-
 /// The step grid alone, for the expressions that are a function of the
 /// step and nothing else.
 fn grid_of(query: &RangeQuery) -> Params {
@@ -639,6 +628,7 @@ impl Planner<'_> {
             match expr {
                 Expr::VectorSelector(vs) => self.selector(vs, above, selector::Pick::Value).await,
                 Expr::Paren(p) => self.expr(&p.expr, above).await,
+                Expr::StepInvariant(e) => self.expr(e, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
                 Expr::Binary(b) => self.binary(expr, b, above.reads).await,
@@ -798,11 +788,9 @@ impl Planner<'_> {
         crate::function::check_call(call)?;
         let name = call.func.name.as_str();
         if name == "vector" {
-            return Ok(Planned {
-                plan: self.scalar_series(|ts| scalar::fold(&call.args[0], ts))?,
-                label_names: Vec::new(),
-                marked: false,
-            });
+            // funcVector changes the result type, not the physical shape:
+            // a scalar already has one unlabelled sample at every step.
+            return self.expr(&call.args[0], Above::default()).await;
         }
         if name == "absent" {
             // `absent` reads which series exist, not their labels, so no
@@ -869,8 +857,7 @@ impl Planner<'_> {
     /// answers when `arg` reached no rows at all, and the row is stamped
     /// with the whole grid as a scalar's is. The store is not told a `by`:
     /// `scalar` reads which series exist and what they say, not their
-    /// labels. `selection_parameter` can compose the resulting row at
-    /// execution time; operators that fold scalars at plan time cannot.
+    /// labels. Scalar arithmetic composes these rows at execution time.
     async fn scalar_of(&mut self, arg: &Expr) -> Result<Planned, EngineError> {
         let input = self
             .expr(
@@ -1146,8 +1133,8 @@ impl Planner<'_> {
     /// `-x` and `+x`: upstream's `UnaryExpr` arm of `eval`
     /// (`promql/engine.go`). Minus negates every sample and drops the
     /// metric name; plus returns its operand untouched, name included,
-    /// because upstream's loop only runs for `SUB`. A scalar operand is a
-    /// value per step and folds like any other scalar. `above` passes
+    /// because upstream's loop only runs for `SUB`. A data-dependent
+    /// scalar uses the same projection as a vector. `above` passes
     /// through: the sign changes no sample's selection, so the store is
     /// told what sits over the operator.
     async fn unary(
@@ -1156,7 +1143,7 @@ impl Planner<'_> {
         u: &UnaryExpr,
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
-        if value_type(&u.expr) == ValueType::Scalar {
+        if value_type(&u.expr) == ValueType::Scalar && !scalar::needs_input(&u.expr) {
             return Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1220,8 +1207,22 @@ impl Planner<'_> {
                 self.vector_vector(b, op, return_bool, matching, reads)
                     .await
             }
-            // Two scalars are a value per step and nothing else, which
-            // is the table [`Planner::scalar_series`] already builds.
+            // scalarBinop: scalar is a result type, not a guarantee that
+            // either value is known before the store has been read.
+            (ValueType::Scalar, ValueType::Scalar) if scalar::needs_input(expr) => {
+                if let Some(rhs) = self.scalar_constant(&b.rhs)? {
+                    let lhs = self.expr(&b.lhs, Above::default()).await?;
+                    return self.apply_scalar(lhs, rhs, op, return_bool, false, None);
+                }
+                if let Some(lhs) = self.scalar_constant(&b.lhs)? {
+                    let rhs = self.expr(&b.rhs, Above::default()).await?;
+                    return self.apply_scalar(rhs, lhs, op, return_bool, true, None);
+                }
+                // Two complete scalar grids have exactly one match on the
+                // empty label set. Scalar comparisons always carry bool.
+                self.vector_vector(b, op, return_bool, binary::Matching::default(), None)
+                    .await
+            }
             _ => Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1348,17 +1349,6 @@ impl Planner<'_> {
         };
         let lhs = self.expr(&b.lhs, side(lhs_reads)).await?;
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
-        self.pair_vectors(lhs, rhs, op, return_bool, matching)
-    }
-
-    fn pair_vectors(
-        &mut self,
-        lhs: Planned,
-        rhs: Planned,
-        op: binary::Op,
-        return_bool: bool,
-        matching: binary::Matching,
-    ) -> Result<Planned, EngineError> {
         // The `on` labels join the schema even where neither side
         // carries them: a label both sides lack is the empty string on
         // both, which is a match, and the grouping needs a column to
@@ -1463,6 +1453,15 @@ impl Planner<'_> {
                 "{what} with a scalar argument that changes between steps"
             ))
         })
+    }
+
+    /// A runtime scalar and a changing clock expression both need a grid,
+    /// but only the latter can be evaluated by `scalar::fold`.
+    fn scalar_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
+        if scalar::needs_input(expr) {
+            return Ok(None);
+        }
+        self.fold_constant(expr)
     }
 
     fn fold_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
@@ -1754,50 +1753,6 @@ impl Planner<'_> {
         })
     }
 
-    fn selection_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
-        if scalar_reads_series(expr) {
-            Ok(None)
-        } else {
-            self.fold_constant(expr)
-        }
-    }
-
-    /// `newFParams` needs one unlabelled series on the query grid. Keep
-    /// arithmetic with a constant a projection; two changing operands have
-    /// one sample each per step and match on the empty label set.
-    fn selection_parameter<'f>(&'f mut self, expr: &'f Expr) -> Planning<'f> {
-        if !scalar_reads_series(expr) {
-            return self.expr(expr, Above::default());
-        }
-        Box::pin(async move {
-            match unwrap_arg(expr) {
-                Expr::Unary(u) => {
-                    let input = self.selection_parameter(&u.expr).await?;
-                    match u.op {
-                        ItemType::Add => Ok(input),
-                        ItemType::Sub => self.negate(input, None),
-                        op => Err(EngineError::Unsupported(format!("the unary {op} operator"))),
-                    }
-                }
-                Expr::Binary(b) => {
-                    let (op, return_bool, _) = binary_op(b)?;
-                    if let Some(rhs) = self.selection_constant(&b.rhs)? {
-                        let lhs = self.selection_parameter(&b.lhs).await?;
-                        return self.apply_scalar(lhs, rhs, op, return_bool, false, None);
-                    }
-                    if let Some(lhs) = self.selection_constant(&b.lhs)? {
-                        let rhs = self.selection_parameter(&b.rhs).await?;
-                        return self.apply_scalar(rhs, lhs, op, return_bool, true, None);
-                    }
-                    let lhs = self.selection_parameter(&b.lhs).await?;
-                    let rhs = self.selection_parameter(&b.rhs).await?;
-                    self.pair_vectors(lhs, rhs, op, return_bool, binary::Matching::default())
-                }
-                arg => self.expr(arg, Above::default()).await,
-            }
-        })
-    }
-
     /// `aggregationK` keeps the winners' entire label sets. In particular,
     /// neither `by` nor `without` authorizes pruning the other labels.
     async fn selection(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
@@ -1812,7 +1767,7 @@ impl Planner<'_> {
                 "{name} expects a scalar and an instant vector"
             )));
         }
-        let constant = self.selection_constant(param)?;
+        let constant = self.scalar_constant(param)?;
         if let Some(k) = constant {
             aggregation_k::validate(&[k])?;
         }
@@ -1837,7 +1792,7 @@ impl Planner<'_> {
         let builder = if constant.is_some() {
             LogicalPlanBuilder::from(input.plan)
         } else {
-            let scalar = self.selection_parameter(param).await?;
+            let scalar = self.expr(param, Above::default()).await?;
             LogicalPlanBuilder::from(scalar.plan)
                 .project(vec![aggregation_k::parameter()])?
                 .cross_join(input.plan)?
@@ -2484,8 +2439,7 @@ mod tests {
     /// evaluation time comes from the grid the planner already holds.
     /// `time()` at the top of a query is the scalar table and nothing
     /// else. `scalar(up)` is typed the same but reads a series, so the
-    /// store is asked, and an operand that needs the data is not a
-    /// constant the folds can take, which is still the gap it was.
+    /// store is asked even when an operator wraps the scalar.
     #[tokio::test]
     async fn a_scalar_returning_call_is_the_scalar_table() {
         let range = RangeQuery::new(0, 60_000, 30_000);
@@ -2495,13 +2449,12 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].func.as_deref(), Some("scalar"));
         assert_eq!(hints[0].grouping, None);
-        for query in ["scalar(up) + 1", "abs(x) + scalar(up)"] {
-            let err = plan_of(query, range).await.unwrap_err();
-            assert!(
-                matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),
-                "{query}: {err}"
-            );
+        for query in ["scalar(up) + 1", "-(scalar(up) * 2)", "vector(scalar(up))"] {
+            let hints = hints_of(query, range).await;
+            assert_eq!(hints.len(), 1, "{query}");
+            assert_eq!(hints[0].func.as_deref(), Some("scalar"), "{query}");
         }
+        assert!(hints_of("time() + pi() * 2", range).await.is_empty());
     }
 
     /// The store hears `timestamp` only when the selector is what it
