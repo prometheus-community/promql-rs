@@ -58,6 +58,8 @@ pub fn validate(values: &[f64]) -> std::result::Result<(), EngineError> {
             "-Inf".into()
         }
     } else {
+        // Go's %v writes e+NN; Rust's {:e} omits the plus. Only
+        // magnitudes >= 2^63 reach here, so the exponent is positive.
         format!("{value:e}").replace('e', "e+")
     };
     Err(EngineError::Query(format!(
@@ -557,8 +559,9 @@ impl GroupsAccumulator for Grouped {
         values: &[ArrayRef],
         filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        // Adaptive bypass treats each input row as a singleton group. No
-        // selection is needed until merge, even at steps where k is zero.
+        // DataFusion 56 can bypass unordered partials, including the
+        // dynamic parameter join. Each row becomes a singleton state;
+        // the final merge still has to apply k, even where it is zero.
         if filter.is_some() {
             return internal_err!("selection has no FILTER");
         }

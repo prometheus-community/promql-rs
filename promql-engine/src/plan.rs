@@ -40,7 +40,9 @@ use datafusion::catalog::Session;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable};
 use datafusion::functions::string::expr_fn::concat_ws;
-use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
+use datafusion::functions_aggregate::expr_fn::min;
+use datafusion::functions_nested::expr_fn::cardinality;
+use datafusion::logical_expr::{col, lit, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
     AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, UnaryExpr,
     VectorMatchCardinality, VectorSelector,
@@ -71,6 +73,7 @@ use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
 
 const CLEANUP_STAGE: &str = "cleanup";
+const FIRST_MEMBER: &str = "__first_member__";
 
 /// Whether the result order is the root sort's, read through the cleanup
 /// [`Planner::cleanup`] stacks over it.
@@ -425,11 +428,14 @@ fn unnest_pairs(
     };
     let labels = field(binary::PAIR_LABELS, LABELS);
     let samples = field(binary::PAIR_SAMPLES, SAMPLES);
-    let projection = if keep_block {
+    let mut projection = if keep_block {
         vec![labels, samples, col(BLOCK_START), col(BLOCK_END)]
     } else {
         whole_grid(labels, samples)
     };
+    if builder.schema().has_column_with_unqualified_name(FIRST_MEMBER) {
+        projection.push(col(FIRST_MEMBER));
+    }
     Ok(builder
         .unnest_column(Column::new_unqualified(PAIRS))?
         .unnest_column(Column::new_unqualified(PAIRS))?
@@ -475,6 +481,17 @@ fn sorted(names: &[String]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// A scalar read can sit below a sign or either operand. Such a subtree
+/// must be evaluated before applying the outer operator, not folded.
+fn scalar_reads_series(expr: &Expr) -> bool {
+    match unwrap_arg(expr) {
+        Expr::Call(c) => c.func.name == "scalar",
+        Expr::Unary(u) => scalar_reads_series(&u.expr),
+        Expr::Binary(b) => scalar_reads_series(&b.lhs) || scalar_reads_series(&b.rhs),
+        _ => false,
+    }
 }
 
 /// The step grid alone, for the expressions that are a function of the
@@ -551,13 +568,19 @@ impl Planner<'_> {
     /// root sort, as upstream sorts on the names it has not dropped yet;
     /// [`result_is_sorted`] looks through it.
     fn cleanup(&mut self, planned: Planned) -> Result<LogicalPlan, EngineError> {
-        if !planned.marked && !drop_name::has_mark(&planned.label_names) {
+        // A grouped instant selection also needs to hide its sort key.
+        // Do both in the same projection so result_is_sorted sees the sort.
+        let labels = if planned.marked || drop_name::has_mark(&planned.label_names) {
+            drop_name::cleanup(planned.marked).alias(LABELS)
+        } else if planned.plan.schema().has_column_with_unqualified_name(FIRST_MEMBER) {
+            col(LABELS)
+        } else {
             return Ok(planned.plan);
-        }
+        };
         let stage = self.stage(CLEANUP_STAGE);
         Ok(LogicalPlanBuilder::from(planned.plan)
             .alias(stage)?
-            .project(canonical(drop_name::cleanup(planned.marked).alias(LABELS)))?
+            .project(canonical(labels))?
             .build()?)
     }
 
@@ -846,8 +869,8 @@ impl Planner<'_> {
     /// answers when `arg` reached no rows at all, and the row is stamped
     /// with the whole grid as a scalar's is. The store is not told a `by`:
     /// `scalar` reads which series exist and what they say, not their
-    /// labels. What comes out still cannot be an operand of another
-    /// operator, since those fold their scalars while planning.
+    /// labels. `selection_parameter` can compose the resulting row at
+    /// execution time; operators that fold scalars at plan time cannot.
     async fn scalar_of(&mut self, arg: &Expr) -> Result<Planned, EngineError> {
         let input = self
             .expr(
@@ -1228,6 +1251,18 @@ impl Planner<'_> {
             ..Above::default()
         };
         let input = self.expr(vector, above).await?;
+        self.apply_scalar(input, value, op, return_bool, swap, reads)
+    }
+
+    fn apply_scalar(
+        &mut self,
+        input: Planned,
+        value: f64,
+        op: binary::Op,
+        return_bool: bool,
+        swap: bool,
+        reads: Option<Reads>,
+    ) -> Result<Planned, EngineError> {
         // Rebuilt even when every label survives. Passing `col(LABELS)`
         // through keeps the input's own qualifier on the output field,
         // so the stage answers with `binary_0.labels` where every other
@@ -1313,6 +1348,17 @@ impl Planner<'_> {
         };
         let lhs = self.expr(&b.lhs, side(lhs_reads)).await?;
         let rhs = self.expr(&b.rhs, side(rhs_reads)).await?;
+        self.pair_vectors(lhs, rhs, op, return_bool, matching)
+    }
+
+    fn pair_vectors(
+        &mut self,
+        lhs: Planned,
+        rhs: Planned,
+        op: binary::Op,
+        return_bool: bool,
+        matching: binary::Matching,
+    ) -> Result<Planned, EngineError> {
         // The `on` labels join the schema even where neither side
         // carries them: a label both sides lack is the empty string on
         // both, which is a match, and the grouping needs a column to
@@ -1708,6 +1754,50 @@ impl Planner<'_> {
         })
     }
 
+    fn selection_constant(&self, expr: &Expr) -> Result<Option<f64>, EngineError> {
+        if scalar_reads_series(expr) {
+            Ok(None)
+        } else {
+            self.fold_constant(expr)
+        }
+    }
+
+    /// `newFParams` needs one unlabelled series on the query grid. Keep
+    /// arithmetic with a constant a projection; two changing operands have
+    /// one sample each per step and match on the empty label set.
+    fn selection_parameter<'f>(&'f mut self, expr: &'f Expr) -> Planning<'f> {
+        if !scalar_reads_series(expr) {
+            return self.expr(expr, Above::default());
+        }
+        Box::pin(async move {
+            match unwrap_arg(expr) {
+                Expr::Unary(u) => {
+                    let input = self.selection_parameter(&u.expr).await?;
+                    match u.op {
+                        ItemType::Add => Ok(input),
+                        ItemType::Sub => self.negate(input, None),
+                        op => Err(EngineError::Unsupported(format!("the unary {op} operator"))),
+                    }
+                }
+                Expr::Binary(b) => {
+                    let (op, return_bool, _) = binary_op(b)?;
+                    if let Some(rhs) = self.selection_constant(&b.rhs)? {
+                        let lhs = self.selection_parameter(&b.lhs).await?;
+                        return self.apply_scalar(lhs, rhs, op, return_bool, false, None);
+                    }
+                    if let Some(lhs) = self.selection_constant(&b.lhs)? {
+                        let rhs = self.selection_parameter(&b.rhs).await?;
+                        return self.apply_scalar(rhs, lhs, op, return_bool, true, None);
+                    }
+                    let lhs = self.selection_parameter(&b.lhs).await?;
+                    let rhs = self.selection_parameter(&b.rhs).await?;
+                    self.pair_vectors(lhs, rhs, op, return_bool, binary::Matching::default())
+                }
+                arg => self.expr(arg, Above::default()).await,
+            }
+        })
+    }
+
     /// `aggregationK` keeps the winners' entire label sets. In particular,
     /// neither `by` nor `without` authorizes pruning the other labels.
     async fn selection(&mut self, agg: &AggregateExpr) -> Result<Planned, EngineError> {
@@ -1722,10 +1812,7 @@ impl Planner<'_> {
                 "{name} expects a scalar and an instant vector"
             )));
         }
-        let constant = match unwrap_arg(param) {
-            Expr::Call(c) if c.func.name == "scalar" => None,
-            expr => self.fold_constant(expr)?,
-        };
+        let constant = self.selection_constant(param)?;
         if let Some(k) = constant {
             aggregation_k::validate(&[k])?;
         }
@@ -1750,32 +1837,47 @@ impl Planner<'_> {
         let builder = if constant.is_some() {
             LogicalPlanBuilder::from(input.plan)
         } else {
-            let scalar = self.expr(param, Above::default()).await?;
+            let scalar = self.selection_parameter(param).await?;
             LogicalPlanBuilder::from(scalar.plan)
                 .project(vec![aggregation_k::parameter()])?
                 .cross_join(input.plan)?
         };
-        let winners = builder.aggregate(
-            group,
-            vec![aggregation_k::call(top, constant, self.query).alias(PAIRS)],
-        )?;
+        let ordered = self.query.start_ms == self.query.end_ms
+            && matches!(self.root, Expr::Aggregate(a) if std::ptr::eq(a, agg));
+        let label_order = || {
+            // The synthetic DropName marker is not part of labels.Compare.
+            let labels = if drop_name::has_mark(&input.label_names) {
+                labels::keep(&input.label_names, |name| name != DROP_NAME).0
+            } else {
+                col(LABELS)
+            };
+            sort::Set::udf().call(vec![labels])
+        };
+        let mut aggregates = vec![aggregation_k::call(top, constant, self.query).alias(PAIRS)];
+        if ordered && !keys.is_empty() {
+            // rangeEvalAgg numbers groups on first encounter, not by key.
+            // For label-sorted input this is the smallest full label set
+            // among members present at the step, even if that member loses.
+            let first = min(label_order())
+                .filter(cardinality(col(SAMPLES)).gt(lit(0u64)))
+                .build()?
+                .alias(FIRST_MEMBER);
+            aggregates.push(first);
+        }
+        let winners = builder.aggregate(group, aggregates)?;
         let mut builder = unnest_pairs(winners, true)?;
-        // Only a root instant vector has an order. Sort the surviving rows,
-        // never the candidates, and keep each grouping key contiguous.
-        if self.query.start_ms == self.query.end_ms
-            && matches!(self.root, Expr::Aggregate(a) if std::ptr::eq(a, agg))
-        {
+        if ordered {
             let func = if top {
                 sort::Func::SortDesc
             } else {
                 sort::Func::Sort
             };
-            let mut order: Vec<_> = keys
-                .iter()
-                .map(|key| labels::field(&input.label_names, key).sort(true, false))
-                .collect();
+            let mut order = Vec::new();
+            if !keys.is_empty() {
+                order.push(col(FIRST_MEMBER).sort(true, false));
+            }
             order.extend(sort::exprs(func, &[], &input.label_names));
-            order.push(sort::Set::udf().call(vec![col(LABELS)]).sort(true, false));
+            order.push(label_order().sort(true, false));
             builder = builder.sort(order)?;
         }
         Ok(Planned {

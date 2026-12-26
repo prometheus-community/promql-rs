@@ -219,6 +219,76 @@ fn selection_uses_the_scalar_at_each_step() {
 }
 
 #[test]
+fn selection_evaluates_wrapped_scalar_parameters_before_validating_k() {
+    let source = MemorySeriesSource::from_descriptions(
+        &load(&[
+            "k 1 2 3",
+            "neg -1 -2 -3",
+            r#"x{id="a"} 1 1 1"#,
+            r#"x{id="b"} 2 2 2"#,
+            r#"x{id="c"} 3 3 3"#,
+        ]),
+        1.,
+    );
+    let engine = Engine::blocking().unwrap();
+    for (param, expected) in [
+        ("scalar(k) + 1", [2., 3., 3.]),
+        ("-scalar(neg)", [1., 2., 3.]),
+        ("4 - (scalar(k) * 1)", [3., 2., 1.]),
+        ("scalar(k) - time()", [1., 1., 1.]),
+        ("scalar(k) + scalar(neg) + 2", [2., 2., 2.]),
+    ] {
+        for op in ["topk", "bottomk"] {
+            let q = format!("count({op}({param}, x))");
+            let batches = engine
+                .range_query(&source, &q, &RangeQuery::new(0, 2000, 1000))
+                .unwrap();
+            let rows = promql_engine::series::decode(&batches).unwrap();
+            assert_eq!(rows[0].values(), expected, "{q}");
+        }
+    }
+}
+
+#[test]
+fn instant_selection_orders_groups_by_first_present_member_even_when_it_loses() {
+    use std::num::NonZeroUsize;
+
+    // The first present label set is in z, but a sorts first both by
+    // grouping key and by smallest winning label set. Row 0 is filtered.
+    let source = MemorySeriesSource::from_descriptions(
+        &load(&[
+            r#"x{a="0",g="a"} 0"#,
+            r#"x{a="1",g="z"} 5"#,
+            r#"x{a="2",g="a"} 4"#,
+            r#"x{a="3",g="a"} 7"#,
+            r#"x{a="4",g="z"} 6"#,
+            r#"x{a="5",g="z"} 8"#,
+            r#"x{a="6",g="z"} 1"#,
+            r#"x{a="7",g="z"} 2"#,
+        ]),
+        1.,
+    )
+    .partitions(NonZeroUsize::new(4).unwrap());
+    let engine = Engine::blocking().unwrap();
+    for (op, expected) in [
+        ("topk by (g)", ["5", "4", "3", "2"]),
+        ("bottomk without (a)", ["6", "7", "2", "3"]),
+    ] {
+        let q = format!("{op} (2, x > 0)");
+        let promql_engine::InstantResult::Vector(batches) =
+            engine.instant_query(&source, &q, 0).unwrap()
+        else {
+            panic!("expected an instant vector");
+        };
+        let rows = promql_engine::series::decode(&batches).unwrap();
+        assert_eq!(
+            rows.iter().map(|s| s.label("a")).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn selection_orders_instant_winners() {
     let out = query(
         "bottomk(9999999999, http_requests_total)",
@@ -245,6 +315,7 @@ fn selection_checks_the_parameter_even_for_an_empty_vector() {
     for (param, msg) in [
         ("NaN", "Parameter value is NaN"),
         ("scalar(missing)", "Parameter value is NaN"),
+        ("scalar(missing) + 1", "Parameter value is NaN"),
         ("+Inf", "Scalar value +Inf overflows int64"),
         ("1e20", "Scalar value 1e+20 overflows int64"),
         ("(time()-1)*1e20", "Scalar value -1e+20 underflows int64"),

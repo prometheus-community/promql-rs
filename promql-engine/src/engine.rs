@@ -594,6 +594,68 @@ mod tests {
         assert_eq!(config.batch_size(), 17);
     }
 
+    /// The scalar cross join leaves the partial aggregation unordered,
+    /// unlike a block-ordered selector. Force the native skip probe to
+    /// switch after the first batch and verify k=0 still drops that step.
+    #[tokio::test]
+    async fn dynamic_selection_merges_bypassed_rows() {
+        let execution = ExecutionOptions::new()
+            .with_target_partitions(NonZeroUsize::new(2).unwrap())
+            .with_batch_size(NonZeroUsize::new(4).unwrap());
+        let engine = Engine::with_options(EngineOptions::new().with_execution_options(execution));
+        {
+            let state = engine.ctx.state_ref();
+            let mut state = state.write();
+            let config = &mut state.config_mut().options_mut().execution;
+            config.skip_partial_aggregation_probe_rows_threshold = 1;
+            config.skip_partial_aggregation_probe_ratio_threshold = 0.01;
+        }
+        let source = MemorySeriesSource::try_new(
+            (0..64)
+                .map(|id| {
+                    Series::new(
+                        &[("__name__", "x"), ("pod", &id.to_string())],
+                        vec![0, 1000],
+                        vec![1., 2.],
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+        .partitions(NonZeroUsize::new(2).unwrap());
+        let prepared = engine
+            .prepare_async(
+                &source,
+                "topk by (pod) (time(), x)",
+                &RangeQuery::new(0, 1000, 1000),
+            )
+            .await
+            .unwrap();
+        let plan = reset_plan_states(Arc::clone(prepared.physical_plan())).unwrap();
+        let batches = physical_plan::collect(plan.clone(), engine.ctx.task_ctx())
+            .await
+            .unwrap();
+        let mut stack = vec![&plan];
+        let mut skipped = 0;
+        while let Some(node) = stack.pop() {
+            if let Some(rows) = node
+                .metrics()
+                .and_then(|m| m.sum_by_name("skipped_aggregation_rows"))
+            {
+                skipped += rows.as_usize();
+            }
+            stack.extend(node.children());
+        }
+        assert!(skipped > 0, "expected partial aggregation bypass");
+        let rows = series::decode(&batches).unwrap();
+        assert_eq!(rows.len(), 64);
+        for row in rows {
+            assert_eq!(row.timestamps(), [1000]);
+            assert_eq!(row.values(), [2.]);
+        }
+    }
+
     #[derive(Debug)]
     struct CountedSource {
         inner: MemorySeriesSource,
