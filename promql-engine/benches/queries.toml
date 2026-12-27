@@ -18,8 +18,9 @@
 # path changing. A short text such as `or` is a trap: `vector_selector`
 # contains it.
 #
-# The source answers only `http_requests_total` without label matchers. Its
-# series carry `instance` (one per series) and `job` (16 values). Every case
+# The source answers float `http_requests_total` and native histogram
+# `http_request_duration_seconds` without label matchers. Both carry
+# `instance` (one per series) and `job` (16 values). Every case
 # is a range query, whose plan drops `sort` and `sort_by_label` as Prometheus
 # does, so those have no entry.
 
@@ -34,6 +35,12 @@ name = "rate"
 expr = "rate(http_requests_total[5m])"
 kernel = 'SeriesEval: rate(floats[5m], '
 covers = "increase"
+
+# histogram_count ensures a float-only selection cannot pass the result check.
+[[query]]
+name = "native_rate"
+expr = "histogram_count(rate(http_request_duration_seconds[5m]))"
+kernel = ['SeriesEval: rate(floats[5m], ', 'http_request_duration_seconds']
 
 [[query]]
 name = "max_over_time"

@@ -14,7 +14,7 @@ pub fn range() -> RangeQuery {
     RangeQuery::new(end - 3_600_000, end, 30_000)
 }
 
-fn histogram_at(series: usize, sample: usize) -> FloatHistogram {
+pub fn histogram_at(series: usize, sample: usize) -> FloatHistogram {
     // Bucket b gains 1 + (series + b) % 5 observations per scrape.
     let buckets: Vec<_> = (0..BUCKETS)
         .map(|b| ((sample + 1) * (1 + (series + b) % 5)) as f64)

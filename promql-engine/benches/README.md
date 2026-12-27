@@ -20,8 +20,11 @@ The benchmark targets measure different parts of query evaluation:
   and `--series 10,100k,2M`, `--range` and `--step` to change the size. Each
   series count has a `source=drain` case that pulls the batches of a `[5m]`
   select without a query, so the generator's share of a query's time reads off
-  directly; it should stay near one percent. `MB/s` counts 16 bytes per sample
-  the query's selects hand over, and a `# … peak pool` line just above each
+  directly; it should stay near one percent. `mise run bench-engine native_rate`
+  measures `histogram_count(rate(http_request_duration_seconds[5m]))` with
+  the same series, range, step and CPU controls. `MB/s` counts 16 bytes per
+  float or 205 bytes per 20-bucket native histogram, excluding spans and
+  list offsets. A `# … peak pool` line just above each
   query case's result gives the DataFusion memory pool's high water. A
   duration `-benchtime` prints extra peak lines during calibration.
   `--cpu` sets source partitions, runtime workers and DataFusion partitions

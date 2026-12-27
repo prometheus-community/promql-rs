@@ -45,9 +45,8 @@ use promql_engine::{
     explain_physical_plan, explain_plan, Engine, EngineOptions, InstantResult, MemorySeriesSource,
     RangeQuery, Series, SeriesIdEncoding, SeriesSource,
 };
-#[path = "support/native.rs"]
-mod native;
 use promql_parser::ParserOptions;
+use scale::{native, HISTOGRAM_BYTES};
 
 #[path = "support/focused.rs"]
 mod focused;
@@ -783,8 +782,6 @@ const HISTOGRAM_SHAPE: Shape = Shape {
     series: native::SERIES,
     samples: native::SAMPLES,
 };
-// Scalars and bucket counts, excluding spans and list offsets.
-const HISTOGRAM_BYTES: u64 = 45 + 8 * native::BUCKETS as u64;
 
 /// `http_requests_total` float counters, one per pod. With
 /// `one_histogram`, one more series of that name is a native histogram,
@@ -977,7 +974,7 @@ fn register_histograms<'a>(mut suite: Suite<'a>) -> Suite<'a> {
 /// parallel per partition, and counts rows: the generator's own cost, to read
 /// next to each query's.
 ///
-/// `MB/s` counts 16 bytes per sample the query's selects hand over, counted
+/// `MB/s` counts 16 bytes per float or `HISTOGRAM_BYTES` per histogram, counted
 /// in a first untimed run, so a binary query's two selects both count. Each
 /// run of a query case prints a `# … peak pool` comment line, which
 /// `benchstat` ignores: the high water of DataFusion memory reservations, not
@@ -1109,12 +1106,12 @@ fn register_queries<'a>(mut suite: Suite<'a>, flags: &Flags, width: usize) -> Su
                 // need, outside the timed loop, and fails a query that
                 // answers nothing before it is timed doing so.
                 let bytes = *bytes.get_or_insert_with(|| {
-                    let before = source.emitted();
+                    let before = source.emitted_bytes();
                     let out = rt
                         .block_on(engine.range_query_async(source, &query, &range))
                         .unwrap_or_else(|e| panic!("{name}: {e}"));
                     assert!(points(&out) > 0, "{name}: no result");
-                    (source.emitted() - before) * SAMPLE_BYTES
+                    source.emitted_bytes() - before
                 });
                 let (ctx, pool) = tracked_ctx(width);
                 b.set_bytes(bytes);
