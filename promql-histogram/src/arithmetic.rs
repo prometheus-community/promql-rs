@@ -237,19 +237,21 @@ impl FloatHistogram {
     /// Prometheus `FloatHistogram.DetectReset`: whether this histogram is a
     /// counter reset relative to `previous`. Both sides are read at this
     /// histogram's schema and zero threshold, as upstream reads them at
-    /// `h`'s, so the comparison is symmetric.
-    ///
-    /// The custom-bucket arm returns here instead of falling through as
-    /// upstream's does. Upstream branches out only for bounds that do not
-    /// match and otherwise compares with the generic bucket iterators, but
-    /// with matching bounds the intersected remap is the identity, so the
-    /// two paths agree and one is enough. One side custom and the other not
-    /// is a reset either way: upstream reaches that through
-    /// `h.Schema > previous.Schema`, no exponential schema being as low as
-    /// the custom one.
+    /// `h`'s. Missing and explicitly zero buckets compare differently.
     pub fn detect_reset(&self, previous: &Self) -> bool {
         HistogramRef::from(self).detect_reset(previous.into())
     }
+}
+
+/// `detectReset` distinguishes an absent bucket from an explicit zero:
+/// a missing bucket resets even a negative or NaN count (Go's `!= 0`).
+fn bucket_reset(current: &BTreeMap<i32, f64>, previous: &BTreeMap<i32, f64>) -> bool {
+    previous
+        .iter()
+        .any(|(index, &count)| match current.get(index) {
+            None => count != 0.0,
+            Some(&now) => now < count,
+        })
 }
 
 impl HistogramRef<'_> {
@@ -268,6 +270,15 @@ impl HistogramRef<'_> {
             return true;
         }
         if self.uses_custom_buckets() {
+            if self.custom_values == previous.custom_values {
+                let side = |h: HistogramRef<'_>| {
+                    crate::buckets::bucket_indices(h.positive_spans, h.positive_buckets)
+                        .collect::<BTreeMap<_, _>>()
+                };
+                return bucket_reset(&side(self), &side(previous));
+            }
+            // detectResetWithMismatchedCustomBounds compares rollup sums
+            // at shared bounds. An empty rollup really is zero here.
             let bounds = intersect_bounds(self.custom_values, previous.custom_values);
             let current = remap_custom(self, &bounds);
             let previous = remap_custom(previous, &bounds);
@@ -293,10 +304,7 @@ impl HistogramRef<'_> {
         for positive in [true, false] {
             let current = self.side_at_schema(positive, self.schema, self.zero_threshold);
             let previous = previous.side_at_schema(positive, self.schema, self.zero_threshold);
-            if previous
-                .iter()
-                .any(|(index, count)| current.get(index).copied().unwrap_or(0.0) < *count)
-            {
+            if bucket_reset(&current, &previous) {
                 return true;
             }
         }
@@ -614,10 +622,12 @@ impl HistogramRef<'_> {
             (self.negative_spans, self.negative_buckets)
         };
         for (index, count) in crate::buckets::bucket_indices(spans, buckets) {
-            if crate::buckets::exponential_bound(index, self.schema) <= threshold {
+            // FloatHistogram.Add reduces before addBuckets filters. A fine
+            // bucket at the threshold can belong to a coarse one above it.
+            let target = target_index(index, self.schema, schema);
+            if crate::buckets::exponential_bound(target, schema) <= threshold {
                 continue;
             }
-            let target = target_index(index, self.schema, schema);
             *result.entry(target).or_default() += count;
         }
         result
@@ -634,10 +644,10 @@ impl FloatHistogram {
         let mut result = BTreeMap::new();
         let mut compensation = BTreeMap::new();
         for (index, count) in side_map(self, positive) {
-            if crate::buckets::exponential_bound(index, self.schema) <= threshold {
+            let target = target_index(index, self.schema, schema);
+            if crate::buckets::exponential_bound(target, schema) <= threshold {
                 continue;
             }
-            let target = target_index(index, self.schema, schema);
             let (sum, c) = kahan_inc(
                 count,
                 result.get(&target).copied().unwrap_or(0.0),

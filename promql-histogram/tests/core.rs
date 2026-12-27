@@ -233,6 +233,25 @@ fn add_and_sub_reduce_to_the_lower_schema() {
 }
 
 #[test]
+fn add_buckets_tests_the_reduced_bound_against_the_zero_threshold() {
+    let fine = exponential(1, 1, vec![2., 3.]);
+    let mut coarse = exponential(0, 2, vec![8.]);
+    // Use Prometheus's exact table entry, not Rust's rounded sqrt(2).
+    coarse.zero_threshold = fine.positive_buckets_iter().next().unwrap().upper;
+    let mut added = coarse.clone();
+    added.add(&fine).unwrap();
+    // reconcileZeroBuckets counts the first fine bucket, but addBuckets
+    // sees the combined (1, 2] bucket, which clears the threshold.
+    assert_eq!(added.zero_count, 2.);
+    assert_eq!(added.positive_buckets, [5., 8.]);
+    let mut sum = KahanSum::new(coarse.clone());
+    sum.add(&fine).unwrap();
+    assert_eq!(sum.finish().unwrap().positive_buckets, [5., 8.]);
+    coarse.sub(&fine).unwrap();
+    assert_eq!(coarse.positive_buckets, [-5., 8.]);
+}
+
+#[test]
 fn custom_bounds_are_reconciled_to_the_intersection() {
     let mut value = custom(vec![1.0, 2.0, 4.0], vec![1.0, 2.0, 3.0, 4.0]);
     let other = custom(vec![1.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]);
@@ -309,6 +328,31 @@ fn detects_bucket_resets_and_honors_reset_hints() {
     let mut current = custom(vec![1.0, 3.0], vec![3.0, 4.0, 2.0]);
     current.count = previous.count;
     assert!(current.detect_reset(&previous));
+}
+
+#[test]
+fn missing_and_explicit_zero_buckets_are_distinct_for_reset_detection() {
+    for count in [f64::NAN, -1., 0., -0., 1.] {
+        for mut previous in [
+            exponential(0, 1, vec![count]),
+            custom(vec![1.], vec![count]),
+        ] {
+            // Isolate the bucket check from the total-count fast path.
+            previous.count = 1.;
+            let mut current = previous.clone();
+            current.positive_buckets[0] = 0.;
+            assert_eq!(current.detect_reset(&previous), count > 0.);
+            current.positive_buckets.clear();
+            current.positive_spans.clear();
+            assert_eq!(current.detect_reset(&previous), count != 0.);
+            if current.uses_custom_buckets() {
+                // Different bounds take detectResetWithMismatchedCustomBounds,
+                // which compares sums rather than testing for missing buckets.
+                current.custom_values = vec![2.];
+                assert_eq!(current.detect_reset(&previous), count > 0.);
+            }
+        }
+    }
 }
 
 #[test]
