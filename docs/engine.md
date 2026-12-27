@@ -262,8 +262,9 @@ built `labels` for the column. Every operator that rebuilds `labels`
 (`label_replace`, an elementwise function, unary minus, arithmetic or a
 comparison with a scalar) reads each field from the struct below with
 `get_field`, so a stack of them multiplies the expression by the label count at
-each level. Planning then takes time and memory exponential in the depth. The price is that
-the keys of a grouped aggregation do not reach the source as a projection.
+each level. Planning then takes time and memory exponential in the depth. The
+price is that the keys of a grouped aggregation do not reach the source as a
+projection.
 
 ## Delayed name removal
 

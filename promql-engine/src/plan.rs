@@ -1461,9 +1461,10 @@ impl Planner<'_> {
                 },
             )
             .await?;
-        // Only the root sort orders the result (`result_is_sorted`); a nested
-        // one would only add a node DataFusion's `push_down_leaf_projections`
-        // fails over when a label read above it was added below it.
+        // Only the root sort orders the result (`result_is_sorted`). A nested
+        // one would only add a node, and with the leaf-expression pushdown on,
+        // DataFusion's `push_down_leaf_projections` fails over that node when a
+        // label read above it was added below it.
         let is_root = self.is_root_call(call);
         if self.query.start_ms != self.query.end_ms || !is_root {
             return Ok(input);

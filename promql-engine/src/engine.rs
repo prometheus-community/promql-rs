@@ -225,7 +225,9 @@ impl Engine {
             .with_default_features()
             .with_config(config)
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
-            // Idle while the leaf-expression pushdown is off. It folds the
+            // No known query needs this while the leaf-expression pushdown is
+            // off; `label_fields_fold_only_under_the_pushdown` pins the closest
+            // ones. Keep it for when the pushdown is on again: it folds the
             // copies the pushdown makes, without which a source is not asked
             // for narrower labels.
             .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
@@ -612,6 +614,53 @@ mod tests {
         let config = engine.ctx.copied_config();
         assert_eq!(config.target_partitions(), 3);
         assert_eq!(config.batch_size(), 17);
+    }
+
+    /// `SimplifyLabelFields` rewrites only what the leaf-expression pushdown
+    /// inlines. `abs(abs(x))` over one label is the near miss: its two
+    /// projections do merge, but in the physical plan, after this rule ran.
+    #[tokio::test]
+    async fn label_fields_fold_only_under_the_pushdown() {
+        let source = MemorySeriesSource::try_new(vec![Series::new(
+            &[("__name__", "x"), ("job", "a")],
+            vec![0],
+            vec![1.0],
+        )
+        .unwrap()])
+        .unwrap();
+        let engine = Engine::new();
+        let rewrites = async |query: &str, pushdown: bool| {
+            let plan = engine
+                .plan_async(&source, query, &RangeQuery::new(0, 0, 1000))
+                .await
+                .unwrap();
+            let mut state = engine.ctx.state();
+            state
+                .config_mut()
+                .options_mut()
+                .optimizer
+                .enable_leaf_expression_pushdown = pushdown;
+            let mut before = plan.clone();
+            let mut rewrites = 0;
+            state
+                .optimizer()
+                .optimize(plan, &state, |after, rule| {
+                    if rule.name() == "simplify_promql_label_fields" && *after != before {
+                        rewrites += 1;
+                    }
+                    before = after.clone();
+                })
+                .unwrap();
+            rewrites
+        };
+        for query in [
+            "abs(abs(x))",
+            "sum by (job) (abs(abs(x)))",
+            r#"sum by (b) (label_replace(label_replace(x, "a", "$1", "job", "(.*)"), "b", "$1", "a", "(.*)"))"#,
+        ] {
+            assert_eq!(rewrites(query, false).await, 0, "{query}");
+        }
+        assert_ne!(rewrites("sum by (job) (abs(abs(x)))", true).await, 0);
     }
 
     #[derive(Debug)]
