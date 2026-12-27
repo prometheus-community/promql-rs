@@ -164,9 +164,9 @@ impl Accumulator for Buckets {
                 DataType::Utf8 => le.as_string::<i32>().value(row),
                 _ => return None,
             };
-            // Go's `strconv.ParseFloat`, which Rust's parser agrees with on
-            // decimals, exponents and the spellings of infinity.
-            text.parse::<f64>().ok()
+            // `le` is a label, not a PromQL number token: Go accepts hex
+            // floats here but does not interpret leading zeroes as octal.
+            promql_parser::go_parse_float(text)
         };
         let (ts, vs) = series::sample_slices(floats.values().as_struct());
         let offsets = floats.value_offsets();
@@ -450,6 +450,20 @@ mod tests {
         .unwrap();
         // Half of ten observations is the fifth, the top of the first bucket.
         assert_eq!(samples(acc.evaluate().unwrap()), vec![(0, 1.0), (60, 1.0)]);
+    }
+
+    #[test]
+    fn classic_bounds_use_parse_float_not_number_literal_syntax() {
+        for (le_text, expected) in [("0x1p-3", 0.125), ("010", 10.), ("1_0.5", 10.5)] {
+            let mut acc = buckets(Func::Quantile(0.5));
+            acc.update_batch(&[
+                column(&[&[(0, 1.)], &[(0, 2.)], &[(0, 2.)]]),
+                none(3),
+                le(&[le_text, "20", "+Inf"]),
+            ])
+            .unwrap();
+            assert_eq!(samples(acc.evaluate().unwrap()), [(0, expected)]);
+        }
     }
 
     #[test]
