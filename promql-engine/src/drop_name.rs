@@ -137,9 +137,7 @@ pub fn any_marked() -> Expr {
 
 /// `cleanupMetricLabels`: `promql_drop_name(labels, all)`, the metadata
 /// labels emptied on every row if `all`, else where the mark is set, and the
-/// mark gone. One call over the whole struct: with the leaf-expression pushdown
-/// on, a per-field `get_field` above a root sort trips DataFusion's
-/// `push_down_leaf_projections`.
+/// mark gone. One call over the whole struct.
 pub fn cleanup(all: bool) -> Expr {
     ScalarUDF::new_from_impl(Cleanup::default()).call(vec![col(LABELS), lit(all)])
 }

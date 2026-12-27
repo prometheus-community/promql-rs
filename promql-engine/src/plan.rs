@@ -508,6 +508,10 @@ struct Above<'a> {
     /// calls that map each series to one series and keep its labels.
     /// `func` stays the node nearest the selector, so under `rate` the
     /// store hears `func=rate` with the `by` of the `sum` above it.
+    ///
+    /// Labels not listed here are dropped at the selector
+    /// ([`Above::labels_read`]). A call that needs other labels, such as
+    /// `label_replace`, must not pass this down.
     grouping: Option<&'a Grouping>,
     /// What the operators above read of a name-dropping call's metadata,
     /// carried as far as `grouping` is, plus through vector operators.
@@ -515,10 +519,8 @@ struct Above<'a> {
 }
 
 impl Above<'_> {
-    /// The labels of `input` that the operators above can read: those the
-    /// nearest `by` names, else all of them. Dropping the rest right above
-    /// the evaluation lets the projection reach the store. It merges no
-    /// series there: the evaluation tells them apart by `series_id`.
+    /// The labels in `input` that the nearest `by` names, or all of them
+    /// without a `by`.
     fn labels_read(&self, input: &[String]) -> Vec<String> {
         match self.grouping {
             Some(grouping) => labels::group_keys(input, &grouping.labels, !grouping.by),
@@ -1479,9 +1481,7 @@ impl Planner<'_> {
             )
             .await?;
         // Only the root sort orders the result (`result_is_sorted`). A nested
-        // one would only add a node, and with the leaf-expression pushdown on,
-        // DataFusion's `push_down_leaf_projections` fails over that node when a
-        // label read above it was added below it.
+        // one adds a useless node.
         let is_root = self.is_root_call(call);
         if self.query.start_ms != self.query.end_ms || !is_root {
             return Ok(input);
@@ -1812,8 +1812,8 @@ fn canonical(labels: datafusion::logical_expr::Expr) -> Vec<datafusion::logical_
     vec![labels, col(SAMPLES), col(BLOCK_START), col(BLOCK_END)]
 }
 
-/// The `labels` column with only the labels in `read`, and their names. The
-/// column itself when that is all of `input`, so nothing is rebuilt.
+/// `labels` with only the names in `read`, or the column as it is if that is
+/// all of them.
 fn narrow(input: Vec<String>, read: Vec<String>) -> (datafusion::logical_expr::Expr, Vec<String>) {
     if read.len() == input.len() {
         return (col(LABELS), input);

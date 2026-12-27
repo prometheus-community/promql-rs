@@ -1,19 +1,13 @@
-//! Planning stays linear in the depth of stacked label rewrites.
-//!
-//! One test to a binary: the optimizer is synchronous and cannot be
-//! interrupted, so a regression leaves its thread planning, at about 20 GB a
-//! minute, until the process exits. Here the failing test ends the process.
+//! This test needs its own binary. The optimizer can't be interrupted, so if
+//! planning gets slow again, its thread keeps allocating memory until the
+//! process exits.
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
 use promql_engine::{series, Engine, MemorySeriesSource, RangeQuery, Series};
 
-/// Each `label_replace` rebuilds `labels` by reading every label of its input
-/// with `get_field`. With DataFusion's leaf-expression pushdown on, the
-/// optimizer copied the input's struct into each of those reads. Over 27
-/// labels, issue #128 measured 1.7 s to plan three levels and 70 s to plan
-/// four, in an optimized build. Passing takes well under a second even in a
-/// debug build.
+/// Four levels took 70 s in issue #128. Eight now take well under a second,
+/// even in a debug build. `docs/engine.md` explains the cause.
 #[test]
 fn nested_label_replace_plans_in_linear_time() {
     let mut labels: Vec<(String, String)> = (0..24)
@@ -56,12 +50,12 @@ fn nested_label_replace_plans_in_linear_time() {
                 .prepare_async(&source, &query, &RangeQuery::new(0, 0, 1000))
                 .await
                 .unwrap();
-            // Sent before executing, so the deadline covers planning alone.
+            // Sent before executing, to time only the planning.
             planned.send(()).unwrap();
             series::decode(&engine.execute_async(&prepared).await.unwrap()).unwrap()
         })
     });
-    // A disconnect is the thread panicking, which the join reports.
+    // If the thread panicked, the join below reports it.
     if finished.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout) {
         panic!("eight nested label_replace calls did not plan within 10 s");
     }

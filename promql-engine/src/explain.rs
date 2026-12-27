@@ -584,9 +584,8 @@ fn render_get_field<A: Arg>(args: &[A], single_scan: bool) -> Option<String> {
 }
 
 /// `get_field(promql_labels(…, 'job', get_field(labels, 'job'), …), 'job')`
-/// as `labels.job`. DataFusion's physical optimizer builds this where it
-/// merges two projections that each rebuild `labels`, which it does while
-/// the struct is read once, as under `abs(abs(x))` over series left with a
+/// as `labels.job`. DataFusion builds the longer form when it merges two
+/// projections that rebuild `labels`, as in `abs(abs(x))` over series with a
 /// single label.
 ///
 /// Printing the field alone is exact only because the value is read

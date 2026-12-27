@@ -48,10 +48,8 @@ fn an_elementwise_function_over_a_selector() {
     );
 }
 
-/// With one label left after __name__, DataFusion's physical optimizer
-/// merges the two projections, building the second struct over a read of
-/// the first. It prints as the field it reads, not as that struct spelled
-/// out.
+/// DataFusion merges the two projections when only one label is left. The
+/// label prints as `labels.city`, not as the whole merged expression.
 #[test]
 fn stacked_elementwise_functions_over_a_single_label() {
     let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);

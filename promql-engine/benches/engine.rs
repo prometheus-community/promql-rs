@@ -12,9 +12,8 @@
 //! prebuilt logical and physical plans without planning.
 //! `EngineExecutePreplanned` resets physical templates over preconstructed
 //! selected batches and drains DataFusion outputs without planning or API
-//! result collection. `EnginePrepare` times all of `prepare_async`, including
-//! DataFusion's optimizer, on queries that nest `label_replace` calls over
-//! series with many labels.
+//! result collection. `EnginePrepare` times planning, including DataFusion's
+//! optimizer, for nested `label_replace` calls.
 //! `EngineFocused*` covers adverse scaling shapes (see
 //! `benches/README.md`). All raw executions reset plan state before each run.
 //!
@@ -264,12 +263,9 @@ fn register_plan<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     suite
 }
 
-/// Optimization and physical planning on top of [`register_plan`]'s logical
-/// planning, for a `group_left` join under a stack of `label_replace` calls
-/// that copy labels into new names. The series have about as many labels as
-/// issue #128's, where DataFusion's leaf-expression pushdown took 1.7 s to
-/// plan depth 3 and 70 s to plan depth 4, so depth 8 finishes only if
-/// planning stays linear.
+/// Unlike [`register_plan`], this includes DataFusion's optimizer. The series
+/// have about as many labels as in issue #128, where depth 4 took 70 s to plan.
+/// Depth 8 finishes only if planning stays linear.
 fn register_prepare<'a>(mut suite: Suite<'a>) -> Suite<'a> {
     static SOURCE: OnceLock<MemorySeriesSource> = OnceLock::new();
     let source = || {

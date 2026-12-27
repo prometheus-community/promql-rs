@@ -112,8 +112,7 @@ name = "label_replace_name"
 expr = 'label_replace(http_requests_total, "__name__", "errors", "job", "job-0.")'
 kernel = '__name__: promql_label_replace('
 
-# Each call rebuilds `labels` from the one below, under a grouping that reads
-# it: the stack whose planning `EnginePrepare` times over wide series.
+# `EnginePrepare` times the planning of nested calls over more labels.
 [[query]]
 name = "label_replace_nested"
 expr = 'sum by (job) (label_replace(label_replace(label_replace(http_requests_total, "a", "$1", "instance", "i-(.+)"), "b", "$1", "a", "(.*)"), "c", "$1", "b", "(.*)"))'

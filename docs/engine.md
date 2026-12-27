@@ -256,18 +256,18 @@ and file-scan repartitioning stay off: a raw-row or byte-range split can cut
 through an identity. Parallelism below evaluation is the source's partition
 count and `SelectHints.shard`, never `target_partitions`.
 
-DataFusion's leaf-expression pushdown is off. It would move each
-`get_field(labels, k)` towards the source by substituting the projection that
-built `labels` for the column. Every operator that rebuilds `labels`
-(`label_replace`, an elementwise function, unary minus, arithmetic or a
-comparison with a scalar) reads each field from the struct below with
-`get_field`, so a stack of them multiplies the expression by the label count at
-each level. Planning then takes time and memory exponential in the depth.
+DataFusion's leaf-expression pushdown is off. It moves each label read, such as
+`get_field(labels, 'job')`, towards the source by replacing `labels` with the
+expression that built it. `label_replace`, elementwise functions, unary minus and
+operators with a scalar rebuild `labels` by reading every label, and each read
+gets its own copy of that expression. Nested calls put copies inside copies, so
+planning takes exponential time and memory.
 
-The planner narrows labels itself instead. Under a `by`, it drops the labels the
-`by` does not name right above `SeriesEval`, and that projection reaches the
-source. It goes as far as the `grouping` hint does, so `without`, and a `by` over
-`label_replace` or a binary operator, do not narrow what the source is asked for.
+The planner drops unused labels itself. Under a `by`, it keeps only the labels the
+`by` names, right above `SeriesEval`, and the source is asked for nothing else.
+This works wherever the `grouping` hint reaches the selector. `without`, and a
+`by` over `label_replace`, a sort or a binary operator, still ask for more labels
+than they need. A query that reads no labels, such as `sum(x)`, asks for none.
 
 ## Delayed name removal
 

@@ -62,8 +62,6 @@ async fn source_projection_preserves_identity_matchers_and_answers() {
     let range = RangeQuery::new(300_000, 300_000, 60_000);
     let full = &["__name__", "env", "instance", "job"][..];
     for (accept, source) in [(false, &memory as &dyn SeriesSource), (true, &accepting)] {
-        // `count` needs no labels, so the source is asked for none, and
-        // `sum by(job)` only for `job`.
         for (query, narrowed, labels, value) in [
             (r#"count(x{env="prod"})"#, &[][..], &[][..], 2.),
             (
@@ -104,8 +102,8 @@ async fn source_projection_preserves_identity_matchers_and_answers() {
     }
 }
 
-/// Which labels each query shape asks an accepting source for. The answers must
-/// match those over a source that declines and keeps every label.
+/// Checks which labels each query asks the source for. The answers must match a
+/// source that returns every label.
 #[tokio::test]
 async fn a_by_narrows_the_labels_asked_of_the_source() {
     let rows = [
@@ -129,13 +127,19 @@ async fn a_by_narrows_the_labels_asked_of_the_source() {
         ("sum by(__name__)(x)", &["__name__"]),
         ("sum by(job, missing)(x)", &["job"]),
         ("sum by(job)(max by(env, job)(x))", &["env", "job"]),
-        // The `grouping` hint stops at these, and the narrowing with it.
+        // These ask for more labels than they need.
         ("sum by(job)(rate(x[5m]) * 2)", unnamed),
         ("sum without(instance)(rate(x[5m]))", unnamed),
+        ("sum by(job)(sort(x))", full),
         (
             r#"sum by(to)(label_replace(x, "to", "$1", "job", "(.*)"))"#,
             full,
         ),
+        // Nothing reads a label here.
+        ("sum(x * 2)", &[]),
+        ("count(sort(x))", &[]),
+        (r#"sum(label_replace(x, "to", "$1", "job", "(.*)"))"#, &[]),
+        ("absent(sum(x) > 1e9)", &[]),
     ] {
         let mut answers = Vec::new();
         for source in [&accepting as &dyn SeriesSource, &memory] {

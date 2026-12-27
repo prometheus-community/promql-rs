@@ -198,19 +198,9 @@ impl Engine {
         // Do not rehash an already satisfied upper-aggregation distribution
         // merely to reach the session's target partition count.
         config.options_mut().optimizer.subset_repartition_threshold = 1;
-        // DataFusion 56's leaf-expression pushdown (`ExtractLeafExpressions`,
-        // `PushDownLeafProjections`) moves `get_field(labels, k)` below the
-        // projection that built `labels` by substituting that projection's
-        // `promql_labels(…)` for the column. Each operator that rebuilds
-        // `labels` (`label_replace`, an elementwise function, unary minus,
-        // arithmetic or a comparison with a scalar) reads every field from
-        // the struct below with `get_field`, so each level of a stack
-        // multiplies the rewritten expression by the label count: four
-        // nested `label_replace`s over 27 labels took 70 s and 22 GB to
-        // plan. Off for every query, since whoever runs the engine need not
-        // control its queries. The planner narrows the labels a source is
-        // asked for under a `by` itself (`Above::labels_read`); the cost is
-        // that `without` and operators with a scalar do not narrow them.
+        // DataFusion 56's leaf-expression pushdown takes exponential time to
+        // plan stacked label rewrites. `docs/engine.md` says why, and which
+        // queries ask a source for labels they don't need.
         // apache/datafusion#25459 tracks the rules' bugs.
         config
             .options_mut()
@@ -226,11 +216,8 @@ impl Engine {
             .with_default_features()
             .with_config(config)
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
-            // No known query needs this while the leaf-expression pushdown is
-            // off; `label_fields_fold_only_under_the_pushdown` pins the closest
-            // ones. Keep it for when the pushdown is on again: it folds the
-            // copies the pushdown makes, without which a source is not asked
-            // for narrower labels.
+            // Only needed with the leaf-expression pushdown on, see
+            // `label_fields_fold_only_under_the_pushdown`.
             .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
         let ctx = SessionContext::new_with_state(state);
@@ -617,9 +604,8 @@ mod tests {
         assert_eq!(config.batch_size(), 17);
     }
 
-    /// `SimplifyLabelFields` rewrites only what the leaf-expression pushdown
-    /// inlines. `abs(abs(x))` over one label is the near miss: its two
-    /// projections do merge, but in the physical plan, after this rule ran.
+    /// The projections of `abs(abs(x))` also merge with the pushdown off, but
+    /// in the physical plan, after `SimplifyLabelFields` has run.
     #[tokio::test]
     async fn label_fields_fold_only_under_the_pushdown() {
         let source = MemorySeriesSource::try_new(vec![Series::new(
