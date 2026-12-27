@@ -13,7 +13,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use promql_engine::histogram::HISTOGRAMS;
 use promql_engine::series::{coalesce, decode};
 use promql_engine::{
-    explain_plan, Engine, EngineError, MemorySeriesSource, RangeQuery, Series, SeriesIdEncoding,
+    explain_plan, Engine, EngineError, EngineOptions, MemorySeriesSource, RangeQuery, Series,
+    SeriesIdEncoding,
 };
 use promql_histogram::{CounterResetHint, FloatHistogram, Span};
 use promql_parser::SeriesDescription;
@@ -374,6 +375,65 @@ fn trims_cut_a_histogram_and_drop_a_float() {
     let paired = run(&source, "t </ on() x", &at);
     assert_eq!(counts(&paired[0]), vec![(M, 3.0)]);
     assert!(run(&source, "f </ on() x", &at).is_empty());
+}
+
+#[test]
+fn sorting_floats_out_of_a_mixed_vector_preserves_delayed_name_removal() {
+    let source = source(&[
+        r#"a{job="a",__type__="counter",__unit__="seconds"} 1+1x5"#,
+        r#"h{job="h"} {{schema:0 sum:2 count:1 buckets:[1]}}x5"#,
+    ]);
+    let engine =
+        Engine::blocking_with_options(EngineOptions::new().with_delayed_name_removal(true))
+            .unwrap();
+    for query in [
+        r#"sort(rate({__name__=~"a|h"}[5m]))"#,
+        r#"sort_desc({__name__=~"a|h"} * 2)"#,
+        r#"sort(-{__name__=~"a|h"})"#,
+    ] {
+        let batches = engine
+            .range_query(&source, query, &RangeQuery::new(5 * M, 5 * M, M))
+            .unwrap();
+        let rows = decode(&batches).unwrap();
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(
+            rows[0].labels().collect::<Vec<_>>(),
+            [("job", "a")],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn classic_histogram_functions_mark_all_metadata_after_grouping() {
+    let source = source(&[
+        r#"x_bucket{job="a",le="1",__type__="histogram",__unit__="seconds"} 0+1x5"#,
+        r#"x_bucket{job="a",le="+Inf",__type__="histogram",__unit__="seconds"} 0+2x5"#,
+    ]);
+    let engine =
+        Engine::blocking_with_options(EngineOptions::new().with_delayed_name_removal(true))
+            .unwrap();
+    let at = RangeQuery::new(5 * M, 5 * M, M);
+    for query in [
+        "histogram_quantile(0.5, x_bucket)",
+        "histogram_fraction(0, 1, x_bucket)",
+        "histogram_quantile(0.5, rate(x_bucket[5m]))",
+    ] {
+        let batches = engine.range_query(&source, query, &at).unwrap();
+        let rows = decode(&batches).unwrap();
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(
+            rows[0].labels().collect::<Vec<_>>(),
+            [("job", "a")],
+            "{query}"
+        );
+        // Dropping the metadata unconditionally breaks a parent that reads it.
+        let wrapped = format!(r#"label_replace({query}, "original", "$1", "__name__", "(.+)")"#);
+        let batches = engine.range_query(&source, &wrapped, &at).unwrap();
+        let rows = decode(&batches).unwrap();
+        assert_eq!(rows[0].label("original"), "x_bucket", "{wrapped}");
+        assert!(rows[0].label("__unit__").is_empty(), "{wrapped}");
+    }
 }
 
 #[test]

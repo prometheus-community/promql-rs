@@ -934,25 +934,29 @@ impl Planner<'_> {
         what: ToFloat,
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
-        let input = self
-            .expr(
-                vector,
-                Above {
-                    func: Some(name),
-                    ..above
-                },
-            )
-            .await?;
         let classic = match what {
             ToFloat::Quantile(q) => Some(histogram_classic::Func::Quantile(q)),
             ToFloat::Fraction(lower, upper) => {
                 Some(histogram_classic::Func::Fraction(lower, upper))
             }
             _ => None,
-        }
+        };
+        // The classic signature reads metadata even if nothing above the
+        // function does. Do not prune it from e.g. rate(x_bucket[5m]).
+        let input = self
+            .expr(
+                vector,
+                Above {
+                    func: Some(name),
+                    reads: if classic.is_some() { None } else { above.reads },
+                    ..above
+                },
+            )
+            .await?;
         // A float without `le` is not a bucket, and a vector without
         // floats holds none.
-        .filter(|_| input.floats && input.label_names.iter().any(|n| n == BUCKET_LABEL));
+        let classic =
+            classic.filter(|_| input.floats && input.label_names.iter().any(|n| n == BUCKET_LABEL));
         let Some(classic) = classic else {
             let (labels_expr, label_names, marked) =
                 drop_name::mark(&input.label_names, self.reads(above.reads));
@@ -978,15 +982,15 @@ impl Planner<'_> {
             });
         };
 
-        // `signatureToMetricWithBuckets` keys on the label set without
-        // `le`, the name included, and answers without either.
+        // `signatureToMetricWithBuckets` groups before `DropReserved`.
+        // DropName is bookkeeping, not part of that signature.
         let keys: Vec<String> = input
             .label_names
             .iter()
-            .filter(|n| *n != BUCKET_LABEL)
+            .filter(|n| *n != BUCKET_LABEL && *n != DROP_NAME)
             .cloned()
             .collect();
-        let answered: Vec<String> = keys.iter().filter(|n| *n != METRIC_NAME).cloned().collect();
+        let (_, answered, marked) = drop_name::mark(&keys, self.reads(above.reads));
         let mut group = vec![col(BLOCK_START), col(BLOCK_END)];
         group.extend(labels::group_exprs(&keys));
         let histograms = match input.histograms {
@@ -1006,7 +1010,10 @@ impl Planner<'_> {
             )?
             .project(canonical(labels::regroup(&answered).alias(LABELS), false))?
             .build()?;
-        Ok(Planned::floats(plan, answered))
+        Ok(Planned {
+            marked,
+            ..Planned::floats(plan, answered)
+        })
     }
 
     /// `scalar(v)`: upstream's `funcScalar` over the instant vector `arg`,
@@ -1824,12 +1831,14 @@ impl Planner<'_> {
         let input = if func.by_label() || !input.histograms {
             input
         } else {
-            Planned::floats(
-                LogicalPlanBuilder::from(input.plan)
+            Planned {
+                plan: LogicalPlanBuilder::from(input.plan)
                     .project(canonical(col(LABELS), false))?
                     .build()?,
-                input.label_names,
-            )
+                floats: true,
+                histograms: false,
+                ..input
+            }
         };
         if self.query.start_ms != self.query.end_ms || !self.is_root_call(call) {
             return Ok(input);
