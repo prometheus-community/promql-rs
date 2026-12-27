@@ -118,9 +118,9 @@ fn grouped_aggregation_with_every_group_in_every_partition() {
 }
 
 /// Twelve labels per series, grouped by three, the shape a wide store
-/// produces at scale: the range function rebuilds every label but __name__
-/// once, and the aggregate reads each group key as one field of that struct.
-/// The struct renders folded, its run of keys having reached eight.
+/// produces at scale: the projection above the range function keeps only
+/// those three, and the aggregate reads each group key as one field of that
+/// struct.
 #[test]
 fn grouped_aggregation_over_a_wide_label_set() {
     let case = Case::new(

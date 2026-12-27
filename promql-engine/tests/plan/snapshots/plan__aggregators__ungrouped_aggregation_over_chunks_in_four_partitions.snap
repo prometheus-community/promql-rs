@@ -4,6 +4,6 @@ expression: "sum(rate(x[5m]))"
 ---
 Projection: labels{}
   Aggregate: sum(samples, 600000..1200000 step 30s) per block
-    Projection: labels{pod}
+    Projection: labels{}
       SeriesEval: rate(samples[5m], 600000..1200000 step 30s) per series per block
         TableScan: x
