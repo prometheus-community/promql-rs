@@ -311,29 +311,29 @@ series_value -> Result<f64, ()>:
   ;
 
 histogram_series_value -> Result<actions::DescribedHistogram, ()>:
-    'OPEN_HIST' histogram_desc_map 'SPACE' 'CLOSE_HIST' { Ok(actions::build_histogram($2?)) }
-  | 'OPEN_HIST' histogram_desc_map 'CLOSE_HIST' { Ok(actions::build_histogram($2?)) }
+    'OPEN_HIST' histogram_desc_map 'SPACE' 'CLOSE_HIST' { Ok(actions::build_histogram(*$2?)) }
+  | 'OPEN_HIST' histogram_desc_map 'CLOSE_HIST' { Ok(actions::build_histogram(*$2?)) }
   | 'OPEN_HIST' 'SPACE' 'CLOSE_HIST' { Ok(actions::build_histogram(actions::HistogramDesc::default())) }
   | 'OPEN_HIST' 'CLOSE_HIST' { Ok(actions::build_histogram(actions::HistogramDesc::default())) }
   ;
 
-histogram_desc_map -> Result<actions::HistogramDesc, ()>:
-    histogram_desc_map 'SPACE' histogram_desc_item { actions::merge_histogram_desc($1?, $3?) }
+histogram_desc_map -> Result<Box<actions::HistogramDesc>, ()>:
+    histogram_desc_map 'SPACE' histogram_desc_item { actions::merge_histogram_desc($1?, *$3?) }
   | histogram_desc_item { $1 }
   ;
 
-histogram_desc_item -> Result<actions::HistogramDesc, ()>:
-    'SCHEMA_DESC' 'COLON' int { Ok(actions::HistogramDesc { schema: Some($3?), ..Default::default() }) }
-  | 'SUM_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc { sum: Some($3?), ..Default::default() }) }
-  | 'COUNT_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc { count: Some($3?), ..Default::default() }) }
-  | 'ZERO_BUCKET_DESC' 'COLON' signed_or_unsigned_number { Ok(actions::HistogramDesc { zero_count: Some($3?), ..Default::default() }) }
-  | 'ZERO_BUCKET_WIDTH_DESC' 'COLON' number { Ok(actions::HistogramDesc { zero_threshold: Some($3?), ..Default::default() }) }
-  | 'CUSTOM_VALUES_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc { custom_values: Some($3?), ..Default::default() }) }
-  | 'BUCKETS_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc { buckets: Some($3?), ..Default::default() }) }
-  | 'OFFSET_DESC' 'COLON' int { Ok(actions::HistogramDesc { offset: Some($3?), ..Default::default() }) }
-  | 'NEGATIVE_BUCKETS_DESC' 'COLON' bucket_set { Ok(actions::HistogramDesc { negative_buckets: Some($3?), ..Default::default() }) }
-  | 'NEGATIVE_OFFSET_DESC' 'COLON' int { Ok(actions::HistogramDesc { negative_offset: Some($3?), ..Default::default() }) }
-  | 'COUNTER_RESET_HINT_DESC' 'COLON' counter_reset_hint { Ok(actions::HistogramDesc { counter_reset_hint: Some($3?), ..Default::default() }) }
+histogram_desc_item -> Result<Box<actions::HistogramDesc>, ()>:
+    'SCHEMA_DESC' 'COLON' int { Ok(Box::new(actions::HistogramDesc { schema: Some($3?), ..Default::default() })) }
+  | 'SUM_DESC' 'COLON' signed_or_unsigned_number { Ok(Box::new(actions::HistogramDesc { sum: Some($3?), ..Default::default() })) }
+  | 'COUNT_DESC' 'COLON' signed_or_unsigned_number { Ok(Box::new(actions::HistogramDesc { count: Some($3?), ..Default::default() })) }
+  | 'ZERO_BUCKET_DESC' 'COLON' signed_or_unsigned_number { Ok(Box::new(actions::HistogramDesc { zero_count: Some($3?), ..Default::default() })) }
+  | 'ZERO_BUCKET_WIDTH_DESC' 'COLON' number { Ok(Box::new(actions::HistogramDesc { zero_threshold: Some($3?), ..Default::default() })) }
+  | 'CUSTOM_VALUES_DESC' 'COLON' bucket_set { Ok(Box::new(actions::HistogramDesc { custom_values: Some($3?), ..Default::default() })) }
+  | 'BUCKETS_DESC' 'COLON' bucket_set { Ok(Box::new(actions::HistogramDesc { buckets: Some($3?), ..Default::default() })) }
+  | 'OFFSET_DESC' 'COLON' int { Ok(Box::new(actions::HistogramDesc { offset: Some($3?), ..Default::default() })) }
+  | 'NEGATIVE_BUCKETS_DESC' 'COLON' bucket_set { Ok(Box::new(actions::HistogramDesc { negative_buckets: Some($3?), ..Default::default() })) }
+  | 'NEGATIVE_OFFSET_DESC' 'COLON' int { Ok(Box::new(actions::HistogramDesc { negative_offset: Some($3?), ..Default::default() })) }
+  | 'COUNTER_RESET_HINT_DESC' 'COLON' counter_reset_hint { Ok(Box::new(actions::HistogramDesc { counter_reset_hint: Some($3?), ..Default::default() })) }
   ;
 
 bucket_set -> Result<Vec<f64>, ()>:

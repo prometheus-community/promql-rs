@@ -161,7 +161,7 @@ fn merge(load: &[LoadedSeries<'_>]) -> Vec<promql_engine::Series> {
             let samples = merged.entry(labels).or_default();
             for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
                 let t = i as i64 * interval_ms;
-                match &v.histogram {
+                match v.histogram.as_deref() {
                     Some(h) => {
                         samples.insert(t, Value::Histogram(h.clone()));
                     }

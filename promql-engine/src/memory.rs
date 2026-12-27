@@ -232,7 +232,7 @@ impl MemorySeriesSource {
             }
             let samples = merged.entry(labels).or_default();
             for (i, v) in sd.values.iter().enumerate().filter(|(_, v)| !v.omitted) {
-                let value = match &v.histogram {
+                let value = match v.histogram.as_deref() {
                     Some(h) => Value::Histogram(h.clone().into()),
                     None => Value::Float(v.value),
                 };

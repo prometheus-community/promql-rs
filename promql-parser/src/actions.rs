@@ -1079,6 +1079,11 @@ pub fn extend_values(
     if acc.len() + item.len() > MAX_DESCRIPTION_VALUES {
         return Err(());
     }
+    // The first run already owns its backing storage. In particular,
+    // avoid allocating and moving a whole `0+1x1000` line a second time.
+    if acc.is_empty() {
+        return Ok(item);
+    }
     acc.extend(item);
     Ok(acc)
 }
@@ -1142,19 +1147,20 @@ pub struct HistogramDesc {
     pub counter_reset_hint: Option<CounterResetHint>,
 }
 
-/// A built histogram and upstream's `lastHistogramCounterResetHintSet`,
-/// which is parser state there and travels with the value here.
+/// A built histogram and upstream's `lastHistogramCounterResetHintSet`.
+/// Box large grammar values: the generated LR stack reserves the size of
+/// its largest variant for every entry, even outside series descriptions.
 #[derive(Debug, Clone)]
 pub struct DescribedHistogram {
-    pub histogram: FloatHistogram,
+    pub histogram: Box<FloatHistogram>,
     pub counter_reset_hint_set: bool,
 }
 
 /// Upstream `mergeMaps`.
 pub fn merge_histogram_desc(
-    mut left: HistogramDesc,
+    mut left: Box<HistogramDesc>,
     right: HistogramDesc,
-) -> Result<HistogramDesc, ()> {
+) -> Result<Box<HistogramDesc>, ()> {
     macro_rules! merge {
         ($($field:ident),*) => {$(
             if right.$field.is_some() {
@@ -1204,7 +1210,7 @@ pub fn build_histogram(desc: HistogramDesc) -> DescribedHistogram {
     let (negative_buckets, negative_spans) = side(desc.negative_buckets, desc.negative_offset);
     DescribedHistogram {
         counter_reset_hint_set: desc.counter_reset_hint.is_some(),
-        histogram: FloatHistogram {
+        histogram: Box::new(FloatHistogram {
             counter_reset_hint: desc.counter_reset_hint.unwrap_or_default(),
             schema: desc.schema.unwrap_or(0) as i32,
             count: desc.count.unwrap_or(0.0),
@@ -1216,13 +1222,17 @@ pub fn build_histogram(desc: HistogramDesc) -> DescribedHistogram {
             positive_spans,
             positive_buckets,
             custom_values: desc.custom_values.unwrap_or_default(),
-        },
+        }),
     }
 }
 
 /// Upstream `newHistogramSequenceValue`.
 pub fn histogram_value(h: DescribedHistogram) -> SequenceValue {
-    SequenceValue::histogram(h.histogram, h.counter_reset_hint_set)
+    SequenceValue {
+        histogram: Some(h.histogram),
+        counter_reset_hint_set: h.counter_reset_hint_set,
+        ..SequenceValue::default()
+    }
 }
 
 /// `{{...}}x<count>`: `count + 1` copies, as [`series_repeat`].
@@ -1242,7 +1252,7 @@ pub fn histogram_series(
 ) -> Result<Vec<SequenceValue>, ()> {
     let hint_set = inc.counter_reset_hint_set;
     let mut out = Vec::with_capacity(count as usize + 1);
-    let mut cur = base.histogram;
+    let mut cur = *base.histogram;
     out.push(SequenceValue::histogram(cur.clone(), hint_set));
     for _ in 0..count {
         if cur.schema > inc.histogram.schema {

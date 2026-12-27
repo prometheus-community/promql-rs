@@ -192,8 +192,8 @@ fn native_histogram_runs_and_mixed_sequences() {
     assert_eq!(sd.values[4].value, 5.0);
     assert!(sd.values[4].histogram.is_none() && sd.values[5].histogram.is_none());
     assert_eq!(
-        sd.values[6].histogram,
-        Some(promql_histogram::FloatHistogram::default())
+        sd.values[6].histogram.as_deref(),
+        Some(&promql_histogram::FloatHistogram::default())
     );
     assert_eq!(sd.values[6], sd.values[7]);
 }

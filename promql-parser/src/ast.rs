@@ -185,7 +185,9 @@ fn is_go_print(r: char) -> bool {
 pub struct SequenceValue {
     pub value: f64,
     pub omitted: bool,
-    pub histogram: Option<FloatHistogram>,
+    /// A float-only `load` can expand to thousands of points. As in Go's
+    /// `*FloatHistogram`, only a histogram pays for the bucket vectors.
+    pub histogram: Option<Box<FloatHistogram>>,
     /// Upstream's `CounterResetHintSet`: the descriptor spelled a
     /// `counter_reset_hint`, so a comparison must match it. An unspelled
     /// hint is "don't care", not `unknown`.
@@ -210,7 +212,7 @@ impl SequenceValue {
 
     pub fn histogram(histogram: FloatHistogram, counter_reset_hint_set: bool) -> Self {
         Self {
-            histogram: Some(histogram),
+            histogram: Some(Box::new(histogram)),
             counter_reset_hint_set,
             ..Self::default()
         }

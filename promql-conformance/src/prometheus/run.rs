@@ -612,7 +612,7 @@ fn expected_rows(eval: &Eval, start_ms: i64, step_ms: i64) -> Vec<Expected1> {
                 .filter_map(|(i, v)| {
                     Some(ExpectedHistogram {
                         t: start_ms + i as i64 * step_ms,
-                        h: v.histogram.clone()?,
+                        h: v.histogram.as_deref()?.clone(),
                         hint_set: v.counter_reset_hint_set,
                     })
                 })
