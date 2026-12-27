@@ -62,14 +62,13 @@ async fn source_projection_preserves_identity_matchers_and_answers() {
     let range = RangeQuery::new(300_000, 300_000, 60_000);
     let full = &["__name__", "env", "instance", "job"][..];
     for (accept, source) in [(false, &memory as &dyn SeriesSource), (true, &accepting)] {
-        // `count` needs no labels, so the source is asked for none. `sum by(job)`
-        // only needs `job`, but the source is still asked for every label except
-        // `__name__`, because the grouping is not pushed down to it.
+        // `count` needs no labels, so the source is asked for none, and
+        // `sum by(job)` only for `job`.
         for (query, narrowed, labels, value) in [
             (r#"count(x{env="prod"})"#, &[][..], &[][..], 2.),
             (
                 r#"sum by(job)(rate(x{env="prod"}[5m]))"#,
-                &["env", "instance", "job"][..],
+                &["job"][..],
                 &[("job", "api")][..],
                 3.,
             ),
@@ -102,5 +101,62 @@ async fn source_projection_preserves_identity_matchers_and_answers() {
             source_labels(prepared.physical_plan()),
             vec![full.to_vec(); count]
         );
+    }
+}
+
+/// Which labels each query shape asks an accepting source for. The answers must
+/// match those over a source that declines and keeps every label.
+#[tokio::test]
+async fn a_by_narrows_the_labels_asked_of_the_source() {
+    let rows = [
+        r#"x{env="prod",instance="i1",job="api"} 100 160 220 60 120 180"#,
+        r#"x{env="prod",instance="i2",job="api"} 200+120x5"#,
+        r#"x{env="dev",instance="i3",job="web"} 0+180x5"#,
+    ]
+    .map(|line| promql_parser::parse_series_desc(line).unwrap());
+    let memory = MemorySeriesSource::from_descriptions(&rows, 60.).chunked(0);
+    let accepting = ProjectingSource(&memory);
+    let engine = Engine::new();
+    let range = RangeQuery::new(300_000, 300_000, 60_000);
+    let full = &["__name__", "env", "instance", "job"][..];
+    let unnamed = &["env", "instance", "job"][..];
+    for (query, asked) in [
+        ("sum by(job)(x)", &["job"][..]),
+        ("sum by(job)(timestamp(x))", &["job"]),
+        ("sum by(job)(rate(x[5m]))", &["job"]),
+        ("sum by(job)(last_over_time(x[5m]))", &["job"]),
+        ("sum by(job)(abs(-rate(x[5m])))", &["job"]),
+        ("sum by(__name__)(x)", &["__name__"]),
+        ("sum by(job, missing)(x)", &["job"]),
+        ("sum by(job)(max by(env, job)(x))", &["env", "job"]),
+        // The `grouping` hint stops at these, and the narrowing with it.
+        ("sum by(job)(rate(x[5m]) * 2)", unnamed),
+        ("sum without(instance)(rate(x[5m]))", unnamed),
+        (
+            r#"sum by(to)(label_replace(x, "to", "$1", "job", "(.*)"))"#,
+            full,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for source in [&accepting as &dyn SeriesSource, &memory] {
+            let prepared = engine.prepare_async(source, query, &range).await.unwrap();
+            if answers.is_empty() {
+                assert_eq!(
+                    source_labels(prepared.physical_plan()),
+                    [asked.to_vec()],
+                    "{query}"
+                );
+            }
+            let batches = engine.execute_async(&prepared).await.unwrap();
+            let mut rows: Vec<String> = series::decode(&batches)
+                .unwrap()
+                .iter()
+                .map(|row| format!("{:?} {:?}", row.labels().collect::<Vec<_>>(), row.values()))
+                .collect();
+            rows.sort();
+            assert!(!rows.is_empty(), "{query}");
+            answers.push(rows);
+        }
+        assert_eq!(answers[0], answers[1], "{query}");
     }
 }

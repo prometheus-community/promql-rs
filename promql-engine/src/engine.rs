@@ -208,8 +208,9 @@ impl Engine {
         // multiplies the rewritten expression by the label count: four
         // nested `label_replace`s over 27 labels took 70 s and 22 GB to
         // plan. Off for every query, since whoever runs the engine need not
-        // control its queries; the cost is that a grouping does not narrow
-        // the labels a source is asked for.
+        // control its queries. The planner narrows the labels a source is
+        // asked for under a `by` itself (`Above::labels_read`); the cost is
+        // that `without` and operators with a scalar do not narrow them.
         // apache/datafusion#25459 tracks the rules' bugs.
         config
             .options_mut()

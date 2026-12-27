@@ -262,9 +262,12 @@ built `labels` for the column. Every operator that rebuilds `labels`
 (`label_replace`, an elementwise function, unary minus, arithmetic or a
 comparison with a scalar) reads each field from the struct below with
 `get_field`, so a stack of them multiplies the expression by the label count at
-each level. Planning then takes time and memory exponential in the depth. The
-price is that the keys of a grouped aggregation do not reach the source as a
-projection.
+each level. Planning then takes time and memory exponential in the depth.
+
+The planner narrows labels itself instead. Under a `by`, it drops the labels the
+`by` does not name right above `SeriesEval`, and that projection reaches the
+source. It goes as far as the `grouping` hint does, so `without`, and a `by` over
+`label_replace` or a binary operator, do not narrow what the source is asked for.
 
 ## Delayed name removal
 

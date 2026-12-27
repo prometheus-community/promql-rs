@@ -514,6 +514,19 @@ struct Above<'a> {
     reads: Option<Reads>,
 }
 
+impl Above<'_> {
+    /// The labels of `input` that the operators above can read: those the
+    /// nearest `by` names, else all of them. Dropping the rest right above
+    /// the evaluation lets the projection reach the store. It merges no
+    /// series there: the evaluation tells them apart by `series_id`.
+    fn labels_read(&self, input: &[String]) -> Vec<String> {
+        match self.grouping {
+            Some(grouping) => labels::group_keys(input, &grouping.labels, !grouping.by),
+            None => input.to_vec(),
+        }
+    }
+}
+
 impl Planner<'_> {
     /// What a marking call may keep: `reads`, or nothing at all where
     /// removal is not delayed, so the call drops the metadata at once.
@@ -703,11 +716,15 @@ impl Planner<'_> {
         let (builder, label_names) = self.scan(vs, hints).await?;
         let eval = SeriesEval::try_new(builder.build()?, kernel, params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
+        let read = above.labels_read(&label_names);
         let (labels_expr, label_names, marked) = match pick {
-            selector::Pick::Value => (col(LABELS), label_names, false),
+            selector::Pick::Value => {
+                let (expr, names) = narrow(label_names, read);
+                (expr, names, false)
+            }
             // `funcTimestamp` emits with `DropName`.
             selector::Pick::Timestamp => {
-                let (expr, names, marked) = drop_name::mark(&label_names, self.reads(above.reads));
+                let (expr, names, marked) = drop_name::mark(&read, self.reads(above.reads));
                 (expr.alias(LABELS), names, marked)
             }
         };
@@ -1609,18 +1626,19 @@ impl Planner<'_> {
             },
         );
         let (builder, input_names) = self.scan(vs, hints).await?;
+        let read = above.labels_read(&input_names);
         let drops_metric_name = op.drops_metric_name();
         let eval = SeriesEval::try_new(builder.build()?, Kernel::Range(op), params)?.into_plan();
         let builder = LogicalPlanBuilder::from(eval);
         if !drops_metric_name {
+            let (labels_expr, label_names) = narrow(input_names, read);
             return Ok(Planned {
-                plan: builder.project(canonical(col(LABELS)))?.build()?,
-                label_names: input_names,
+                plan: builder.project(canonical(labels_expr))?.build()?,
+                label_names,
                 marked: false,
             });
         }
-        let (labels_expr, label_names, marked) =
-            drop_name::mark(&input_names, self.reads(above.reads));
+        let (labels_expr, label_names, marked) = drop_name::mark(&read, self.reads(above.reads));
         let plan = builder
             .project(canonical(labels_expr.alias(LABELS)))?
             .build()?;
@@ -1792,6 +1810,16 @@ fn whole_grid(
 /// of that name to choose from.
 fn canonical(labels: datafusion::logical_expr::Expr) -> Vec<datafusion::logical_expr::Expr> {
     vec![labels, col(SAMPLES), col(BLOCK_START), col(BLOCK_END)]
+}
+
+/// The `labels` column with only the labels in `read`, and their names. The
+/// column itself when that is all of `input`, so nothing is rebuilt.
+fn narrow(input: Vec<String>, read: Vec<String>) -> (datafusion::logical_expr::Expr, Vec<String>) {
+    if read.len() == input.len() {
+        return (col(LABELS), input);
+    }
+    let (expr, names) = labels::keep(&read, |_| true);
+    (expr.alias(LABELS), names)
 }
 
 fn offset_ms(vs: &VectorSelector) -> Result<i64, EngineError> {
