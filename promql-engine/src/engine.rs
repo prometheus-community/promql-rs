@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -45,7 +46,7 @@ use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_sca
 /// option goes here with its upstream default, so `Engine::new` keeps
 /// behaving as it did and a caller opts in by name:
 /// `EngineOptions::new().with_parser_options(ParserOptions::all())`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[must_use]
 pub struct EngineOptions {
     /// What the engine's parser accepts. Every query path parses with
@@ -59,9 +60,34 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
+    /// The step of a subquery written without one, `x[1h:]`:
+    /// `NoStepSubqueryIntervalFn` in Go Prometheus, which sets it to
+    /// `global.evaluation_interval`, so a server that evaluates rules should
+    /// pass its own interval, or a rule and the same query run by hand give
+    /// different answers. A duration and not a function of the range:
+    /// Go Prometheus ignores that argument.
+    ///
+    /// No effect yet: every subquery is refused until the engine can evaluate
+    /// one, see <https://github.com/prometheus-community/promql-rs/issues/140>.
+    pub no_step_subquery_interval: Duration,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            parser: ParserOptions::default(),
+            execution: ExecutionOptions::default(),
+            delayed_name_removal: false,
+            no_step_subquery_interval: Self::DEFAULT_NO_STEP_SUBQUERY_INTERVAL,
+        }
+    }
 }
 
 impl EngineOptions {
+    /// Go Prometheus's default `global.evaluation_interval`, and what
+    /// promqltest runs with.
+    pub const DEFAULT_NO_STEP_SUBQUERY_INTERVAL: Duration = Duration::from_secs(60);
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -78,6 +104,13 @@ impl EngineOptions {
 
     pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
         self.delayed_name_removal = delayed_name_removal;
+        self
+    }
+
+    /// Below 1ms, a subquery without a step is a query error. No effect until
+    /// subqueries are evaluated, see [`Self::no_step_subquery_interval`].
+    pub fn with_no_step_subquery_interval(mut self, interval: Duration) -> Self {
+        self.no_step_subquery_interval = interval;
         self
     }
 }
@@ -276,6 +309,7 @@ impl Engine {
             expr,
             range,
             self.options.delayed_name_removal,
+            self.options.no_step_subquery_interval,
         )
         .await
     }
@@ -306,6 +340,7 @@ impl Engine {
             expr,
             at_ms,
             self.options.delayed_name_removal,
+            self.options.no_step_subquery_interval,
         )
         .await
     }
@@ -442,6 +477,7 @@ impl Engine {
             expr,
             at_ms,
             self.options.delayed_name_removal,
+            self.options.no_step_subquery_interval,
         )
         .await?;
         let prepared = self.prepare_plan(plan).await?;

@@ -547,9 +547,16 @@ mod tests {
         // and so cannot be told to use more than one partition. Register the
         // same evaluation extension planner while keeping this test's parallelism.
         let (partitions, rendered, values) = rt.block_on(async {
-            let plan = crate::plan::plan(&ctx.state(), &source, &expr, &INSTANT, true)
-                .await
-                .expect("the query plans");
+            let plan = crate::plan::plan(
+                &ctx.state(),
+                &source,
+                &expr,
+                &INSTANT,
+                true,
+                crate::EngineOptions::DEFAULT_NO_STEP_SUBQUERY_INTERVAL,
+            )
+            .await
+            .expect("the query plans");
             let physical = ctx
                 .state()
                 .create_physical_plan(&plan)
