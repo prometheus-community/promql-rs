@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -30,13 +31,17 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use promql_parser::ast::Expr;
 use promql_parser::{Parser, ParserOptions};
 
-use crate::error::EngineError;
+use crate::error::{EngineError, QueryPhase};
 use crate::labelset;
 pub use crate::plan::RangeQuery;
 use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
 use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_scalar};
+
+mod deadline;
+
+use deadline::Deadline;
 
 /// The knobs of Prometheus's `promql.EngineOpts` that this engine honours,
 /// one field each, under a name that follows upstream's.
@@ -45,6 +50,7 @@ use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_sca
 /// option goes here with its upstream default, so `Engine::new` keeps
 /// behaving as it did and a caller opts in by name:
 /// `EngineOptions::new().with_parser_options(ParserOptions::all())`.
+/// [`Self::timeout`] is the exception: `--query.timeout` defaults to 2m there.
 #[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct EngineOptions {
@@ -59,6 +65,27 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
+    /// Upstream's `Timeout`: how long one call may take, over parsing,
+    /// planning and execution together. Past it the call drops its work and
+    /// returns [`EngineError::Timeout`].
+    ///
+    /// Unset is no limit. Zero is a deadline that has already passed: every
+    /// query is refused, as with `--query.timeout=0s` in Prometheus.
+    ///
+    /// Every method that plans or executes takes its own deadline when it
+    /// starts. [`Engine::prepare_async`] and each [`Engine::execute_async`]
+    /// are separate calls: the time a caller holds a prepared query counts for
+    /// neither. [`Engine::parse`] has no deadline, nor does a plan that the
+    /// caller runs through DataFusion.
+    ///
+    /// The deadline is seen when the query yields to Tokio or a phase ends, so
+    /// code that does neither, such as one large sort, can run past it. A task
+    /// on another thread stops at its next yield, which can be just after the
+    /// call returns.
+    ///
+    /// When set, the `*_async` methods need a Tokio runtime with a timer
+    /// (`enable_time` or `enable_all` on its builder), and panic without one.
+    pub timeout: Option<Duration>,
 }
 
 impl EngineOptions {
@@ -78,6 +105,12 @@ impl EngineOptions {
 
     pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
         self.delayed_name_removal = delayed_name_removal;
+        self
+    }
+
+    /// Set [`Self::timeout`], which then needs a Tokio runtime with a timer.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 }
@@ -258,13 +291,27 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<LogicalPlan, EngineError> {
-        self.plan_expr_async(source, &self.parse(query)?, range)
+        let deadline = self.deadline();
+        let expr = self.parse_by(deadline, query)?;
+        deadline
+            .bound(QueryPhase::Plan, self.plan_range(source, &expr, range))
             .await
     }
 
     /// [`Self::plan_async`] over an expression [`Self::parse`] returned,
     /// which the caller may have changed in between.
     pub async fn plan_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<LogicalPlan, EngineError> {
+        self.deadline()
+            .bound(QueryPhase::Plan, self.plan_range(source, expr, range))
+            .await
+    }
+
+    async fn plan_range(
         &self,
         source: &dyn SeriesSource,
         expr: &Expr,
@@ -288,13 +335,27 @@ impl Engine {
         query: &str,
         at_ms: i64,
     ) -> Result<LogicalPlan, EngineError> {
-        self.plan_instant_expr_async(source, &self.parse(query)?, at_ms)
+        let deadline = self.deadline();
+        let expr = self.parse_by(deadline, query)?;
+        deadline
+            .bound(QueryPhase::Plan, self.plan_instant(source, &expr, at_ms))
             .await
     }
 
     /// [`Self::plan_instant_async`] over a parsed expression, see
     /// [`Self::plan_expr_async`].
     pub async fn plan_instant_expr_async(
+        &self,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<LogicalPlan, EngineError> {
+        self.deadline()
+            .bound(QueryPhase::Plan, self.plan_instant(source, expr, at_ms))
+            .await
+    }
+
+    async fn plan_instant(
         &self,
         source: &dyn SeriesSource,
         expr: &Expr,
@@ -319,6 +380,19 @@ impl Engine {
             .map_err(EngineError::Parse)
     }
 
+    fn deadline(&self) -> Deadline {
+        Deadline::after(self.options.timeout)
+    }
+
+    /// [`Self::parse`], then the deadline. A query that does not parse is
+    /// reported as such even past it: upstream parses in `NewRangeQuery`,
+    /// before the timeout starts.
+    fn parse_by(&self, deadline: Deadline, query: &str) -> Result<Expr, EngineError> {
+        let expr = self.parse(query)?;
+        deadline.check(QueryPhase::Parse)?;
+        Ok(expr)
+    }
+
     /// Prepare a range query without executing it or losing its result-order policy.
     ///
     /// Selects once per selector; executing the prepared query does not select or
@@ -331,8 +405,9 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<PreparedQuery, EngineError> {
-        self.prepare_expr_async(source, &self.parse(query)?, range)
-            .await
+        let deadline = self.deadline();
+        let expr = self.parse_by(deadline, query)?;
+        self.prepare_by(deadline, source, &expr, range).await
     }
 
     /// [`Self::prepare_async`] over a parsed expression, see
@@ -343,8 +418,21 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<PreparedQuery, EngineError> {
-        let plan = self.plan_expr_async(source, expr, range).await?;
-        self.prepare_plan(plan).await
+        self.prepare_by(self.deadline(), source, expr, range).await
+    }
+
+    async fn prepare_by(
+        &self,
+        deadline: Deadline,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<PreparedQuery, EngineError> {
+        let work = async {
+            self.prepare_plan(self.plan_range(source, expr, range).await?)
+                .await
+        };
+        deadline.bound(QueryPhase::Plan, work).await
     }
 
     // Both public query paths capture ordering before optimization and execute
@@ -388,8 +476,9 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        self.range_query_expr_async(source, &self.parse(query)?, range)
-            .await
+        let deadline = self.deadline();
+        let expr = self.parse_by(deadline, query)?;
+        self.range_query_by(deadline, source, &expr, range).await
     }
 
     /// [`Self::range_query_async`] over a parsed expression, see
@@ -400,8 +489,19 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        let prepared = self.prepare_expr_async(source, expr, range).await?;
-        self.execute_async(&prepared).await
+        self.range_query_by(self.deadline(), source, expr, range)
+            .await
+    }
+
+    async fn range_query_by(
+        &self,
+        deadline: Deadline,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        let prepared = self.prepare_by(deadline, source, expr, range).await?;
+        self.execute_by(deadline, &prepared).await
     }
 
     /// Evaluate a query at one instant and answer with the type the
@@ -421,8 +521,9 @@ impl Engine {
         query: &str,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
-        self.instant_query_expr_async(source, &self.parse(query)?, at_ms)
-            .await
+        let deadline = self.deadline();
+        let expr = self.parse_by(deadline, query)?;
+        self.instant_query_by(deadline, source, &expr, at_ms).await
     }
 
     /// [`Self::instant_query_async`] over a parsed expression, see
@@ -433,19 +534,28 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
+        self.instant_query_by(self.deadline(), source, expr, at_ms)
+            .await
+    }
+
+    async fn instant_query_by(
+        &self,
+        deadline: Deadline,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<InstantResult, EngineError> {
+        // A string has no plan to bound, and upstream refuses it too.
+        deadline.check(QueryPhase::Plan)?;
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }
-        let plan = crate::plan::plan_instant(
-            &self.ctx.state(),
-            source,
-            expr,
-            at_ms,
-            self.options.delayed_name_removal,
-        )
-        .await?;
-        let prepared = self.prepare_plan(plan).await?;
-        let batches = self.execute_async(&prepared).await?;
+        let work = async {
+            self.prepare_plan(self.plan_instant(source, expr, at_ms).await?)
+                .await
+        };
+        let prepared = deadline.bound(QueryPhase::Plan, work).await?;
+        let batches = self.execute_by(deadline, &prepared).await?;
         match value_type(expr) {
             ValueType::Vector => Ok(InstantResult::Vector(batches)),
             ValueType::Matrix => Ok(InstantResult::Matrix(batches)),
@@ -496,14 +606,26 @@ impl Engine {
         &self,
         prepared: &PreparedQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        // Never execute the template: resetting only after collection would
-        // miss cancellation and let concurrent executions share exchange state.
-        // SeriesSetExec::reset_state also resets its protected source subtree.
-        let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
-        let batches = physical_plan::collect(exec, self.ctx.task_ctx())
-            .await
-            .map_err(lift)?;
-        labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
+        self.execute_by(self.deadline(), prepared).await
+    }
+
+    async fn execute_by(
+        &self,
+        deadline: Deadline,
+        prepared: &PreparedQuery,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        let work = async {
+            // Never execute the template: resetting only after collection would
+            // miss cancellation and let concurrent executions share exchange state.
+            // SeriesSetExec::reset_state also resets its protected source subtree.
+            let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
+            let batches = physical_plan::collect(exec, self.ctx.task_ctx())
+                .await
+                .map_err(lift)?;
+            // Inside the deadline: it sorts the whole result.
+            labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
+        };
+        deadline.bound(QueryPhase::Execute, work).await
     }
 
     /// [`Self::range_query_async`], blocking on the engine's own runtime.

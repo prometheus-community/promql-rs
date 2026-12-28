@@ -32,6 +32,29 @@ impl From<String> for SeriesError {
     }
 }
 
+/// The part of a query in which [`EngineError::Timeout`] saw the deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueryPhase {
+    Parse,
+    /// Logical and physical planning, including the store's
+    /// [`select`](crate::SeriesSource::select).
+    Plan,
+    /// Running the plan, and the checks and sort of its result.
+    Execute,
+}
+
+impl std::fmt::Display for QueryPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            QueryPhase::Parse => "query parsing",
+            QueryPhase::Plan => "query planning",
+            // Upstream's `env`. It has no name for the other two.
+            QueryPhase::Execute => "query execution",
+        })
+    }
+}
+
 /// `#[non_exhaustive]` so a new failure mode is not a breaking change for
 /// callers that already match on the variants they care about.
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +120,14 @@ pub enum EngineError {
     /// The runtime of [`EngineError::Runtime`] could not be built.
     #[error("runtime: {0}")]
     RuntimeBuild(#[source] std::io::Error),
+
+    /// The deadline of [`EngineOptions::timeout`] passed: upstream's
+    /// `ErrQueryTimeout`, with its text. Not a user error: Prometheus answers
+    /// it with a 503.
+    ///
+    /// [`EngineOptions::timeout`]: crate::EngineOptions::timeout
+    #[error("query timed out in {0}")]
+    Timeout(QueryPhase),
 }
 
 impl From<SeriesError> for EngineError {
@@ -193,6 +224,7 @@ impl EngineError {
             EngineError::Runtime(m) => EngineError::Runtime(m.clone()),
             EngineError::Arrow(e) => EngineError::Arrow(copied_arrow(e)?),
             EngineError::RuntimeBuild(e) => EngineError::RuntimeBuild(copied_io(e)),
+            EngineError::Timeout(phase) => EngineError::Timeout(*phase),
             EngineError::DataFusion(_) => return None,
         })
     }
@@ -394,6 +426,7 @@ mod tests {
             EngineError::Arrow(ArrowError::ComputeError("x".into())),
             EngineError::Runtime("x".into()),
             EngineError::DataFusion(DataFusionError::Execution("x".into())),
+            EngineError::Timeout(QueryPhase::Execute),
         ] {
             assert!(!other.is_user_error(), "{other:?}");
         }

@@ -47,6 +47,11 @@ including the union of the selection's label names, must be known for planning
 and fixed across all blocks and partitions. `SelectorTable` makes the returned
 physical plan an ordinary DataFusion table scan.
 
+**A query can be dropped at any await.** `EngineOptions::timeout` drops the
+`select` future or the running streams when the deadline passes. Tasks that a
+store spawns itself keep running unless it aborts them on drop, as
+`tokio::task::JoinSet` does.
+
 The matchers arrive as parsed, including `__name__` synthesized from a bare
 metric name. An absent label compares as `""`, and regexes are anchored to the
 whole value: `k!="v"` and `k=~".*"` match a series without `k`, while `k=~".+"`

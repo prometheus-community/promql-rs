@@ -38,6 +38,8 @@ futures = { workspace = true }
 insta = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A paused clock, so the timeout tests do not depend on how fast they run.
+tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 
 [[bench]]

@@ -130,8 +130,9 @@ for _ in 0..2 {
 Reset before **every** raw execution, including the first. The raw task context
 must provide the runtime resources required by the source plan; the default
 context above is only an example. Raw streaming does not apply the engine's
-final result validation, empty-row removal, duplicate checks, ordering policy or
-error lifting. Use `execute_async` when those API guarantees are required.
+final result validation, empty-row removal, duplicate checks, ordering policy,
+error lifting or `EngineOptions::timeout`. Use `execute_async` when those API
+guarantees are required.
 
 Metrics belong to the reset execution tree. The template exposed by
 `PreparedQuery::physical_plan()` is not the tree run by `execute_async`, so its
