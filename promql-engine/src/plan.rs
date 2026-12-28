@@ -508,11 +508,13 @@ struct Above<'a> {
     /// calls that map each series to one series and keep its labels.
     /// `func` stays the node nearest the selector, so under `rate` the
     /// store hears `func=rate` with the `by` of the `sum` above it.
-    ///
-    /// Labels not listed here are dropped at the selector
+    grouping: Option<&'a Grouping>,
+    /// The same `by`, carried further than the store hears it: through a
+    /// sort and an operator with a scalar too, which keep each series'
+    /// labels as those calls do. Labels not listed here are dropped at the selector
     /// ([`Above::labels_read`]). A call that needs other labels, such as
     /// `label_replace`, must not pass this down.
-    grouping: Option<&'a Grouping>,
+    kept: Option<&'a Grouping>,
     /// What the operators above read of a name-dropping call's metadata,
     /// carried as far as `grouping` is, plus through vector operators.
     reads: Option<Reads>,
@@ -522,8 +524,8 @@ impl Above<'_> {
     /// The labels in `input` that the nearest `by` names, or all of them
     /// without a `by`.
     fn labels_read(&self, input: &[String]) -> Vec<String> {
-        match self.grouping {
-            Some(grouping) => labels::group_keys(input, &grouping.labels, !grouping.by),
+        match self.kept {
+            Some(kept) => labels::group_keys(input, &kept.labels, !kept.by),
             None => input.to_vec(),
         }
     }
@@ -614,7 +616,7 @@ impl Planner<'_> {
                 Expr::Paren(p) => self.expr(&p.expr, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
-                Expr::Binary(b) => self.binary(expr, b, above.reads).await,
+                Expr::Binary(b) => self.binary(expr, b, above).await,
                 Expr::Unary(u) => self.unary(expr, u, above).await,
                 // A number is a scalar, and a scalar is one unlabelled
                 // series over the grid, as `time()` is. A sign over a
@@ -786,8 +788,8 @@ impl Planner<'_> {
             // `by` above it describes what the store should read.
             let above = Above {
                 func: Some(name),
-                grouping: None,
                 reads: Some(Reads::default()),
+                ..Above::default()
             };
             let input = self.expr(&call.args[0], above).await?;
             return self.absent(&call.args[0], input);
@@ -831,7 +833,7 @@ impl Planner<'_> {
             return self.elementwise(call, func, above).await;
         }
         if let Some(func) = sort::Func::parse(name) {
-            return self.sort(call, func).await;
+            return self.sort(call, func, above).await;
         }
         if let Some(func) = relabel::Func::parse(name) {
             return self.relabel(call, func).await;
@@ -1181,16 +1183,17 @@ impl Planner<'_> {
         &mut self,
         expr: &Expr,
         b: &BinaryExpr,
-        reads: Option<Reads>,
+        above: Above<'_>,
     ) -> Result<Planned, EngineError> {
+        let reads = above.reads;
         let (op, return_bool, matching) = binary_op(b)?;
         match (value_type(&b.lhs), value_type(&b.rhs)) {
             (ValueType::Vector, ValueType::Scalar) => {
-                self.vector_scalar(&b.lhs, &b.rhs, op, return_bool, false, reads)
+                self.vector_scalar(&b.lhs, &b.rhs, op, return_bool, false, above)
                     .await
             }
             (ValueType::Scalar, ValueType::Vector) => {
-                self.vector_scalar(&b.rhs, &b.lhs, op, return_bool, true, reads)
+                self.vector_scalar(&b.rhs, &b.lhs, op, return_bool, true, above)
                     .await
             }
             (ValueType::Vector, ValueType::Vector) => {
@@ -1219,12 +1222,16 @@ impl Planner<'_> {
         op: binary::Op,
         return_bool: bool,
         swap: bool,
-        reads: Option<Reads>,
+        above: Above<'_>,
     ) -> Result<Planned, EngineError> {
         let what = format!("the {} operator", op.as_str());
         let value = self.constant(scalar, &what)?;
+        let reads = above.reads;
+        // Each series keeps its labels, so the `by` above still names all
+        // that is read of them. The store hears no `by` through an operator.
         let above = Above {
             reads,
+            kept: above.kept,
             ..Above::default()
         };
         let input = self.expr(vector, above).await?;
@@ -1453,7 +1460,12 @@ impl Planner<'_> {
     /// label set regardless, so these are inert there — `funcSort` only
     /// ever sees the one-step vector. Equal bounds is how the one entry
     /// point this engine has spells an instant query.
-    async fn sort(&mut self, call: &Call, func: sort::Func) -> Result<Planned, EngineError> {
+    async fn sort(
+        &mut self,
+        call: &Call,
+        func: sort::Func,
+        above: Above<'_>,
+    ) -> Result<Planned, EngineError> {
         let name = func.as_str();
         let (vector, args) = call.args.split_first().ok_or_else(|| {
             EngineError::Query(format!("{name} expects a vector argument, got none"))
@@ -1476,6 +1488,9 @@ impl Planner<'_> {
                 vector,
                 Above {
                     func: Some(name),
+                    // Only a sort at the root reads labels, and no `by` is
+                    // above that one.
+                    kept: above.kept,
                     ..Above::default()
                 },
             )
@@ -1745,6 +1760,7 @@ impl Planner<'_> {
                 Above {
                     func: Some(op.as_str()),
                     grouping: grouping.as_ref(),
+                    kept: grouping.as_ref(),
                     // Every aggregation planned here answers with its group
                     // labels only.
                     reads: Some(Reads::kept_by(&agg.grouping, !agg.without)),
@@ -2237,13 +2253,22 @@ mod tests {
         assert_eq!(hints.len(), 2);
         assert!(hints.iter().all(|h| h.grouping.is_none()));
 
-        for query in [
-            "sum by (pod)(absent(x))",
-            "sum by (pod)(absent_over_time(x[5m]))",
-            "sum by (pod)(sort(x))",
-            "rate(x[5m])",
+        for (query, func) in [
+            ("sum by (pod)(absent(x))", Some("absent")),
+            (
+                "sum by (pod)(absent_over_time(x[5m]))",
+                Some("absent_over_time"),
+            ),
+            // A sort and an operator with a scalar: the selector still drops
+            // the other labels, but the store hears no `by` through them.
+            // Through the operator it does not hear the `sum` either.
+            ("sum by (pod)(sort(x))", Some("sort")),
+            ("sum by (pod)(x * 2)", None),
+            ("sum by (pod)(rate(x[5m]) > 0)", Some("rate")),
+            ("rate(x[5m])", Some("rate")),
         ] {
             let hints = hints_of(query, range).await;
+            assert_eq!(hints[0].func.as_deref(), func, "{query}");
             assert_eq!(hints[0].grouping, None, "{query}");
         }
     }

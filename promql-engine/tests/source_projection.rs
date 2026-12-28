@@ -127,10 +127,13 @@ async fn a_by_narrows_the_labels_asked_of_the_source() {
         ("sum by(__name__)(x)", &["__name__"]),
         ("sum by(job, missing)(x)", &["job"]),
         ("sum by(job)(max by(env, job)(x))", &["env", "job"]),
+        ("sum by(job)(rate(x[5m]) * 2)", &["job"]),
+        ("sum by(job)(2 * abs(x))", &["job"]),
+        ("count by(job)(x > 100)", &["job"]),
+        ("sum by(job)(sort(x))", &["job"]),
+        ("sum by(job)(sort_desc(x) * 2)", &["job"]),
         // These ask for more labels than they need.
-        ("sum by(job)(rate(x[5m]) * 2)", unnamed),
         ("sum without(instance)(rate(x[5m]))", unnamed),
-        ("sum by(job)(sort(x))", full),
         (
             r#"sum by(to)(label_replace(x, "to", "$1", "job", "(.*)"))"#,
             full,

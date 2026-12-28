@@ -265,9 +265,10 @@ planning takes exponential time and memory.
 
 The planner drops unused labels itself. Under a `by`, it keeps only the labels the
 `by` names, right above `SeriesEval`, and the source is asked for nothing else.
-This works wherever the `grouping` hint reaches the selector. `without`, and a
-`by` over `label_replace`, a sort or a binary operator, still ask for more labels
-than they need. A query that reads no labels, such as `sum(x)`, asks for none.
+This works wherever the `grouping` hint reaches the selector, and through a sort
+or an operator with a scalar. `without`, and a `by` over `label_replace` or an
+operator between two vectors, still ask for more labels than they need. A query
+that reads no labels, such as `sum(x)`, asks for none.
 
 ## Delayed name removal
 
