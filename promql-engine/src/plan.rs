@@ -509,11 +509,11 @@ struct Above<'a> {
     /// `func` stays the node nearest the selector, so under `rate` the
     /// store hears `func=rate` with the `by` of the `sum` above it.
     grouping: Option<&'a Grouping>,
-    /// The same `by`, carried further than the store hears it: through a
-    /// sort and an operator with a scalar too, which keep each series'
-    /// labels as those calls do. Labels not listed here are dropped at the selector
-    /// ([`Above::labels_read`]). A call that needs other labels, such as
-    /// `label_replace`, must not pass this down.
+    /// The labels to keep at the selector ([`Above::labels_read`]), from the
+    /// same `by` as `grouping`. Sorts and operators with a scalar pass this
+    /// down but not `grouping`, so the store isn't told about the `by`.
+    /// A call that needs other labels, such as `label_replace`, must not
+    /// pass this down.
     kept: Option<&'a Grouping>,
     /// What the operators above read of a name-dropping call's metadata,
     /// carried as far as `grouping` is, plus through vector operators.
@@ -1227,8 +1227,8 @@ impl Planner<'_> {
         let what = format!("the {} operator", op.as_str());
         let value = self.constant(scalar, &what)?;
         let reads = above.reads;
-        // Each series keeps its labels, so the `by` above still names all
-        // that is read of them. The store hears no `by` through an operator.
+        // The operator reads no labels, so only the ones the `by` names are
+        // needed. The store isn't told about the `by`.
         let above = Above {
             reads,
             kept: above.kept,
@@ -2259,9 +2259,9 @@ mod tests {
                 "sum by (pod)(absent_over_time(x[5m]))",
                 Some("absent_over_time"),
             ),
-            // A sort and an operator with a scalar: the selector still drops
-            // the other labels, but the store hears no `by` through them.
-            // Through the operator it does not hear the `sum` either.
+            // Under a sort or an operator with a scalar, the store isn't told
+            // about the `by`, but the selector still drops the other labels.
+            // Under the operator, it isn't told about the `sum` either.
             ("sum by (pod)(sort(x))", Some("sort")),
             ("sum by (pod)(x * 2)", None),
             ("sum by (pod)(rate(x[5m]) > 0)", Some("rate")),
