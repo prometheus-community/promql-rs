@@ -218,6 +218,9 @@ When output needs labels, the fold copies their values once per identity in
 schema order. It shares field names and metadata without retaining input arrays.
 Samples-only output skips that copy.
 
+The memory pool is the caller's: `ExecutionOptions::with_runtime_env` sets it, for
+all queries of an engine together, and there is no limit without it.
+
 A DataFusion reservation charges owned ID/label capacities, numerical state,
 compact results and output construction. Raw input and canonical output use
 Arrow's native size estimates. Finish checkpoints charge result/output storage
