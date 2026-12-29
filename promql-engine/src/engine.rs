@@ -65,12 +65,12 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
-    /// Upstream's `Timeout`: how long one call may take, over parsing,
+    /// `Timeout` in Go Prometheus: how long one call may take, over parsing,
     /// planning and execution together. Past it the call drops its work and
     /// returns [`EngineError::Timeout`].
     ///
     /// Unset is no limit. Zero is a deadline that has already passed: every
-    /// query is refused, as with `--query.timeout=0s` in Prometheus.
+    /// query is refused, as with `--query.timeout=0s` in Go Prometheus.
     ///
     /// Every method that plans or executes takes its own deadline when it
     /// starts. [`Engine::prepare_async`] and each [`Engine::execute_async`]
@@ -385,8 +385,8 @@ impl Engine {
     }
 
     /// [`Self::parse`], then the deadline. A query that does not parse is
-    /// reported as such even past it: upstream parses in `NewRangeQuery`,
-    /// before the timeout starts.
+    /// reported as such even past it: Go Prometheus parses in
+    /// `NewRangeQuery`, before the timeout starts.
     fn parse_by(&self, deadline: Deadline, query: &str) -> Result<Expr, EngineError> {
         let expr = self.parse(query)?;
         deadline.check(QueryPhase::Parse)?;
@@ -545,7 +545,7 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
-        // A string has no plan to bound, and upstream refuses it too.
+        // A string has no plan to bound, and Go Prometheus refuses it too.
         deadline.check(QueryPhase::Plan)?;
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));

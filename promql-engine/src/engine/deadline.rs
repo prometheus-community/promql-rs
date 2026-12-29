@@ -9,10 +9,10 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::error::{EngineError, QueryPhase};
 
-/// Prometheus sets the same deadline as a context in `query.executionContext`
-/// and reads it in `contextDone` (`promql/engine.go` at ccdfcea8). Taken once
-/// at the start of a call and passed down, so a slow phase leaves less time to
-/// the next one.
+/// Go Prometheus sets the same deadline as a context in
+/// `query.executionContext` and reads it in `contextDone`. Taken once at the
+/// start of a call and passed down, so a slow phase leaves less time to the
+/// next one.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Deadline(Option<Instant>);
 

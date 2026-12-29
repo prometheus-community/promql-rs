@@ -329,7 +329,7 @@ async fn zero_has_already_passed() {
     assert_eq!(phase(result), QueryPhase::Execute);
     assert_eq!(source.started.load(Ordering::SeqCst), 0);
 
-    // Upstream parses before its timeout starts.
+    // Go Prometheus parses before its timeout starts.
     let invalid = engine.range_query_async(&source, "x{", &RANGE).await;
     assert!(matches!(invalid, Err(EngineError::Parse(_))), "{invalid:?}");
 }
@@ -510,7 +510,7 @@ fn no_timeout_needs_no_timer() {
 }
 
 #[test]
-fn the_error_reads_as_upstream_s() {
+fn the_error_reads_as_in_go_prometheus() {
     let text = |phase| EngineError::Timeout(phase).to_string();
     // `ErrQueryTimeout("query execution")` in promql/engine.go.
     let execution = "query timed out in query execution";

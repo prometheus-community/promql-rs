@@ -49,7 +49,7 @@ impl std::fmt::Display for QueryPhase {
         f.write_str(match self {
             QueryPhase::Parse => "query parsing",
             QueryPhase::Plan => "query planning",
-            // Upstream's `env`. It has no name for the other two.
+            // `env` in Go Prometheus, which has no name for the other two.
             QueryPhase::Execute => "query execution",
         })
     }
@@ -121,9 +121,9 @@ pub enum EngineError {
     #[error("runtime: {0}")]
     RuntimeBuild(#[source] std::io::Error),
 
-    /// The deadline of [`EngineOptions::timeout`] passed: upstream's
-    /// `ErrQueryTimeout`, with its text. Not a user error: Prometheus answers
-    /// it with a 503.
+    /// The deadline of [`EngineOptions::timeout`] passed:
+    /// `ErrQueryTimeout` in Go Prometheus, with its text. Not a user error: Go
+    /// Prometheus answers it with a 503.
     ///
     /// [`EngineOptions::timeout`]: crate::EngineOptions::timeout
     #[error("query timed out in {0}")]
