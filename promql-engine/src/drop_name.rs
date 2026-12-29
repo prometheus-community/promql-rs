@@ -27,7 +27,7 @@ use crate::series::{self, LABELS, SAMPLES};
 pub const DROP_NAME: &str = "__promql_drop_name__";
 
 /// The value [`DROP_NAME`] holds on a row whose name is to be dropped.
-const DROP: &str = "1";
+pub(crate) const DROP: &str = "1";
 
 /// The labels upstream's `schema.IsMetadataLabel` is true of, which
 /// `DropReserved` removes together.
