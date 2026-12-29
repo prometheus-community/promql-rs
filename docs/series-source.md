@@ -183,6 +183,9 @@ resets the private source plan, including stateful exchanges.
 
 `SeriesSetExec` forwards `try_swapping_with_projection` to the store. A source
 may narrow `labels` without changing `series_id`, or return `Ok(None)`.
+`sum by (job) (rate(x[5m]))` asks the store only for `job`.
+[`engine.md`](engine.md#physical-properties-and-session-flags) says which queries
+ask for more labels than they need.
 An accepted plan must match the projected schema exactly and keep the original
 partition count: parent operators may already depend on that width.
 

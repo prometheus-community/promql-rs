@@ -198,6 +198,14 @@ impl Engine {
         // Do not rehash an already satisfied upper-aggregation distribution
         // merely to reach the session's target partition count.
         config.options_mut().optimizer.subset_repartition_threshold = 1;
+        // DataFusion 56's leaf-expression pushdown takes exponential time to
+        // plan stacked label rewrites. `docs/engine.md` says why, and which
+        // queries ask a source for labels they don't need.
+        // apache/datafusion#25459 tracks the rules' bugs.
+        config
+            .options_mut()
+            .optimizer
+            .enable_leaf_expression_pushdown = false;
         if let Some(partitions) = options.execution.target_partitions {
             config = config.with_target_partitions(partitions.get());
         }
@@ -208,6 +216,8 @@ impl Engine {
             .with_default_features()
             .with_config(config)
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            // Only needed with the leaf-expression pushdown on, see
+            // `label_fields_fold_only_under_the_pushdown`.
             .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
         let ctx = SessionContext::new_with_state(state);
@@ -592,6 +602,52 @@ mod tests {
         let config = engine.ctx.copied_config();
         assert_eq!(config.target_partitions(), 3);
         assert_eq!(config.batch_size(), 17);
+    }
+
+    /// The projections of `abs(abs(x))` also merge with the pushdown off, but
+    /// in the physical plan, after `SimplifyLabelFields` has run.
+    #[tokio::test]
+    async fn label_fields_fold_only_under_the_pushdown() {
+        let source = MemorySeriesSource::try_new(vec![Series::new(
+            &[("__name__", "x"), ("job", "a")],
+            vec![0],
+            vec![1.0],
+        )
+        .unwrap()])
+        .unwrap();
+        let engine = Engine::new();
+        let rewrites = async |query: &str, pushdown: bool| {
+            let plan = engine
+                .plan_async(&source, query, &RangeQuery::new(0, 0, 1000))
+                .await
+                .unwrap();
+            let mut state = engine.ctx.state();
+            state
+                .config_mut()
+                .options_mut()
+                .optimizer
+                .enable_leaf_expression_pushdown = pushdown;
+            let mut before = plan.clone();
+            let mut rewrites = 0;
+            state
+                .optimizer()
+                .optimize(plan, &state, |after, rule| {
+                    if rule.name() == "simplify_promql_label_fields" && *after != before {
+                        rewrites += 1;
+                    }
+                    before = after.clone();
+                })
+                .unwrap();
+            rewrites
+        };
+        for query in [
+            "abs(abs(x))",
+            "sum by (job) (abs(abs(x)))",
+            r#"sum by (b) (label_replace(label_replace(x, "a", "$1", "job", "(.*)"), "b", "$1", "a", "(.*)"))"#,
+        ] {
+            assert_eq!(rewrites(query, false).await, 0, "{query}");
+        }
+        assert_ne!(rewrites("sum by (job) (abs(abs(x)))", true).await, 0);
     }
 
     #[derive(Debug)]

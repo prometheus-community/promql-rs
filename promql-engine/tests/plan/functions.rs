@@ -48,6 +48,19 @@ fn an_elementwise_function_over_a_selector() {
     );
 }
 
+/// DataFusion merges the two projections when only one label is left. The
+/// label prints as `labels.city`, not as the whole merged expression.
+#[test]
+fn stacked_elementwise_functions_over_a_single_label() {
+    let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
+    let query = "abs(abs(temperature))";
+    assert_snapshot!(
+        "stacked_elementwise_functions_over_a_single_label_physical",
+        case.physical(query),
+        query
+    );
+}
+
 /// vector(s) asks no store: it is the scalar's value under an empty label
 /// set, which is the table a scalar plan already is.
 #[test]

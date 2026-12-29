@@ -266,6 +266,20 @@ and file-scan repartitioning stay off: a raw-row or byte-range split can cut
 through an identity. Parallelism below evaluation is the source's partition
 count and `SelectHints.shard`, never `target_partitions`.
 
+DataFusion's leaf-expression pushdown is off. It moves each label read, such as
+`get_field(labels, 'job')`, towards the source by replacing `labels` with the
+expression that built it. `label_replace`, elementwise functions, unary minus and
+operators with a scalar rebuild `labels` by reading every label, and each read
+gets its own copy of that expression. Nested calls put copies inside copies, so
+planning takes exponential time and memory.
+
+The planner drops unused labels itself. Under a `by`, it keeps only the labels the
+`by` names, right above `SeriesEval`, and the source is asked for nothing else.
+This works wherever the `grouping` hint reaches the selector, and through a sort
+or an operator with a scalar. `without`, and a `by` over `label_replace` or an
+operator between two vectors, still ask for more labels than they need. A query
+that reads no labels, such as `sum(x)`, asks for none.
+
 ## Delayed name removal
 
 Prometheus runs `promqltest` with `EnableDelayedNameRemoval`: an operator
