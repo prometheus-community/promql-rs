@@ -680,23 +680,7 @@ fn coalesce_samples(run: &[Series]) -> Result<StructArray, SeriesError> {
     let len = spans.iter().map(|(ts, _)| ts.len()).sum();
     let mut timestamps = Vec::with_capacity(len);
     let mut values = Vec::with_capacity(len);
-    let mut heads: BinaryHeap<_> = spans
-        .iter()
-        .enumerate()
-        .filter_map(|(row, (ts, _))| ts.first().map(|&t| Reverse((t, row, 0usize))))
-        .collect();
-    while let Some(Reverse((t, row, point))) = heads.pop() {
-        if timestamps.last() == Some(&t) {
-            return Err(invalid!("{}", crate::labelset::SAME_LABELSET));
-        }
-        timestamps.push(t);
-        // Copy, never recompute: signed zero and NaN payloads belong to
-        // the evaluated result just as much as ordinary finite values do.
-        values.push(spans[row].1[point]);
-        if let Some(&next) = spans[row].0.get(point + 1) {
-            heads.push(Reverse((next, row, point + 1)));
-        }
-    }
+    merge_samples(&spans, &mut timestamps, &mut values)?;
     Ok(StructArray::try_new(
         run[0].samples.fields().clone(),
         vec![
@@ -705,6 +689,36 @@ fn coalesce_samples(run: &[Series]) -> Result<StructArray, SeriesError> {
         ],
         None,
     )?)
+}
+
+/// Appends the samples of `spans` in time order, each span ascending. Two
+/// samples at one time are Go Prometheus's same-labelset error: `spans` are
+/// the parts of one label set.
+fn merge_samples(
+    spans: &[(&[i64], &[f64])],
+    timestamps: &mut Vec<i64>,
+    values: &mut Vec<f64>,
+) -> Result<(), SeriesError> {
+    let mut heads: BinaryHeap<_> = spans
+        .iter()
+        .enumerate()
+        .filter_map(|(row, (ts, _))| ts.first().map(|&t| Reverse((t, row, 0usize))))
+        .collect();
+    let mut previous = None;
+    while let Some(Reverse((t, row, point))) = heads.pop() {
+        if previous == Some(t) {
+            return Err(invalid!("{}", crate::labelset::SAME_LABELSET));
+        }
+        previous = Some(t);
+        timestamps.push(t);
+        // Copy, never recompute: signed zero and NaN payloads belong to
+        // the evaluated result just as much as ordinary finite values do.
+        values.push(spans[row].1[point]);
+        if let Some(&next) = spans[row].0.get(point + 1) {
+            heads.push(Reverse((next, row, point + 1)));
+        }
+    }
+    Ok(())
 }
 
 /// A canonical batch with every empty-samples row removed.
@@ -962,6 +976,11 @@ impl SamplesBuilder {
         debug_assert_eq!(ts.len(), vs.len());
         self.ts.extend_from_slice(ts);
         self.vs.extend_from_slice(vs);
+    }
+
+    /// Appends rows of one label set to the open row, in time order.
+    pub(crate) fn merge(&mut self, spans: &[(&[i64], &[f64])]) -> Result<(), SeriesError> {
+        merge_samples(spans, &mut self.ts, &mut self.vs)
     }
 
     /// Past `i32::MAX` samples the offsets cannot say where a row ends, and

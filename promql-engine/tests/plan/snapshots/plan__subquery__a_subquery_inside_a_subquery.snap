@@ -1,0 +1,13 @@
+---
+source: promql-engine/tests/plan/subquery.rs
+expression: "max_over_time(sum_over_time(x[2m:30s] offset 1m)[10m:1m] @ end())"
+---
+Projection: labels{pod}
+  SeriesEval: max_over_time(samples[10m] @ 1200000, 600000..1200000 step 30s) per series per block
+    EvalSubquery
+      Projection: labels{__name__, pod}
+        SeriesEval: sum_over_time(samples[2m] offset 1m, 660000..1200000 step 1m) per series per block
+          EvalSubquery
+            Projection: labels, samples, block_start, block_end
+              SeriesEval: vector_selector(samples, 510000..1140000 step 30s, lookback 5m) per series per block
+                TableScan: x

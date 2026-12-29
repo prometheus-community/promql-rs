@@ -1,4 +1,5 @@
-//! The step grid a subquery evaluates its inner expression on.
+//! The step grid a subquery evaluates its inner expression on, and in
+//! [`eval`] the operator that hands the inner result to the function over it.
 //!
 //! `inner[1h:1m]` is a range query of its own, and the function over it
 //! reads the inner steps as it reads stored samples. The outer steps share
@@ -15,6 +16,7 @@ use crate::error::EngineError;
 use crate::params::Params;
 use crate::plan::{check_steps, check_time_bound, duration_ms, RangeQuery};
 
+pub(crate) mod eval;
 #[cfg(test)]
 mod tests;
 

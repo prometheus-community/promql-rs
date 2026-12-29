@@ -98,6 +98,8 @@ mod operators;
 mod range_queries;
 #[path = "plan/selectors.rs"]
 mod selectors;
+#[path = "plan/subquery.rs"]
+mod subquery;
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).expect("a count of at least one")

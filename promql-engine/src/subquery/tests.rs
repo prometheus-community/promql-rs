@@ -1,7 +1,5 @@
 //! The grid each subquery is planned on, read from what its selectors ask
-//! the store for. Only unit tests plan a subquery; `tests/subquery.rs` checks
-//! that the engine itself refuses one first. A query that plans still ends in
-//! that refusal here.
+//! the store for. `tests/subquery.rs` checks the answers.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,13 +51,12 @@ impl SeriesSource for Recorder {
     }
 }
 
-/// Plans `query` and hands back the refusal with what the store was asked
-/// for on the way to it.
+/// Plans `query` and hands back what the store was asked for on the way.
 async fn plan(
     options: EngineOptions,
     query: &str,
     (start_ms, end_ms, step_ms): Grid,
-) -> (EngineError, Vec<(String, SelectHints)>) {
+) -> (Result<(), EngineError>, Vec<(String, SelectHints)>) {
     let engine = Engine::with_options(options);
     let source = Recorder::default();
     let planned = match step_ms {
@@ -69,12 +66,7 @@ async fn plan(
             engine.plan_async(&source, query, &range).await
         }
     };
-    let err = planned.expect_err("a subquery is not evaluated yet");
-    (err, source.seen.into_inner().unwrap())
-}
-
-fn is_the_refusal(err: &EngineError) -> bool {
-    matches!(err, EngineError::Unsupported(what) if what == "a subquery")
+    (planned.map(drop), source.seen.into_inner().unwrap())
 }
 
 /// The times a selector is evaluated at, less its offset.
@@ -169,8 +161,8 @@ async fn every_grid_is_the_one_go_prometheus_evaluates() {
         ),
     ];
     for (query, range, want) in cases {
-        let (err, seen) = plan(EngineOptions::new(), query, range).await;
-        assert!(is_the_refusal(&err), "{query}: {err}");
+        let (planned, seen) = plan(EngineOptions::new(), query, range).await;
+        planned.unwrap_or_else(|err| panic!("{query}: {err}"));
         let got: Vec<_> = seen
             .iter()
             .map(|(name, hints)| (name.as_str(), evaluated(hints)))
@@ -245,7 +237,7 @@ async fn every_entry_point_plans_with_the_option() {
         engine.range_query_async(&source, query, &range).await.err(),
         engine.instant_query_async(&source, query, at).await.err(),
     ];
-    assert!(errors.iter().flatten().all(is_the_refusal), "{errors:?}");
+    assert!(errors.iter().all(Option::is_none), "{errors:?}");
     let seen = source.seen.into_inner().unwrap();
     let steps: Vec<_> = seen.iter().map(|(_, hints)| hints.step_ms).collect();
     assert_eq!(steps, [Some(25_000); 5]);
@@ -259,7 +251,7 @@ async fn a_selector_inside_a_subquery_keeps_the_lookback_of_the_query() {
     range.lookback_ms = 120_000;
     let engine = Engine::new();
     let planned = engine.plan_async(&source, "max_over_time(a[5m:1m])", &range);
-    assert!(is_the_refusal(&planned.await.unwrap_err()));
+    planned.await.unwrap();
     assert_eq!(source.seen.into_inner().unwrap()[0].1.window_ms, 120_000);
 }
 
@@ -320,7 +312,8 @@ async fn a_grid_the_engine_cannot_walk_is_a_query_error() {
         ),
     ] {
         let options = EngineOptions::new().with_no_step_subquery_interval(interval);
-        let (err, seen) = plan(options, query, instant(600_000)).await;
+        let (planned, seen) = plan(options, query, instant(600_000)).await;
+        let err = planned.expect_err(query);
         assert!(
             matches!(&err, EngineError::Query(m) if m.contains(says)),
             "{query}: {err}"
@@ -334,11 +327,12 @@ async fn a_grid_the_engine_cannot_walk_is_a_query_error() {
 #[tokio::test]
 async fn a_mistake_inside_a_subquery_is_reported() {
     let query = r#"max_over_time(label_replace(a, "", "", "", "")[30s:1m])"#;
-    let (err, _) = plan(EngineOptions::new(), query, instant(60_000)).await;
+    let (planned, _) = plan(EngineOptions::new(), query, instant(60_000)).await;
+    let err = planned.unwrap_err();
     assert!(
         matches!(&err, EngineError::Query(m) if m.contains("invalid destination label name")),
         "{err}"
     );
-    let (err, _) = plan(EngineOptions::new(), query, instant(90_000)).await;
-    assert!(is_the_refusal(&err), "{err}");
+    let (planned, _) = plan(EngineOptions::new(), query, instant(90_000)).await;
+    planned.unwrap();
 }

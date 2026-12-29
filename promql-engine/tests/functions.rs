@@ -419,13 +419,12 @@ fn absent_carries_the_labels_the_selector_asked_for() {
     );
 }
 
-/// A subquery under `absent_over_time` is the gap it is everywhere
-/// else, named as such rather than answered with the wrong labels.
 #[test]
 fn absent_over_time_of_a_subquery_is_still_unsupported() {
     let err = error("absent_over_time(rate(temperature[1m])[5m:30s])");
     assert!(
-        matches!(&err, EngineError::Unsupported(f) if f == "a subquery"),
+        matches!(&err, EngineError::Unsupported(f)
+            if f == "the absent_over_time function over a subquery"),
         "{err}"
     );
 }

@@ -65,9 +65,6 @@ pub struct EngineOptions {
     /// `global.evaluation_interval`. Pass that interval here to get its
     /// answers. A duration and not a function of the range: Go Prometheus
     /// ignores that argument.
-    ///
-    /// No effect yet: every subquery is refused until the engine can evaluate
-    /// one, see <https://github.com/prometheus-community/promql-rs/issues/140>.
     pub no_step_subquery_interval: Duration,
 }
 
@@ -106,8 +103,8 @@ impl EngineOptions {
         self
     }
 
-    /// Below 1ms, a subquery without a step is a query error. No effect until
-    /// subqueries are evaluated, see [`Self::no_step_subquery_interval`].
+    /// See [`Self::no_step_subquery_interval`]. Below 1ms, a subquery without
+    /// a step is a query error.
     pub fn with_no_step_subquery_interval(mut self, interval: Duration) -> Self {
         self.no_step_subquery_interval = interval;
         self

@@ -560,7 +560,10 @@ fn charge_overflow() -> datafusion::error::DataFusionError {
 // SamplesBuilder uses canonical fields. The boundary promises the source's
 // nested metadata too, even if samples are projected away. Rewrap only Arrow
 // headers: copying the finished payload would add a second output allocation.
-fn samples_with_declared_fields(samples: ListArray, item: &FieldRef) -> Result<ListArray> {
+pub(crate) fn samples_with_declared_fields(
+    samples: ListArray,
+    item: &FieldRef,
+) -> Result<ListArray> {
     if samples.data_type() == &DataType::List(item.clone()) {
         return Ok(samples);
     }
