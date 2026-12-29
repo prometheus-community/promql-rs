@@ -6,8 +6,9 @@
 //! Owned label capacities are measured at capture. Output builders copy those
 //! values again while the current series still lives. Finalized samples coexist
 //! with input window capacity until the executor's release checkpoint.
-//! Empty/singleton fold results stay inline. The batch owner alone creates Arrow
-//! row boundaries, including rows with no evaluated samples.
+//! A fold handed no vectors keeps empty/singleton results inline. The batch
+//! owner alone creates Arrow row boundaries, including rows with no evaluated
+//! samples.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -33,6 +34,16 @@ pub(crate) struct SeriesFold {
     pub(crate) out: SingleSeriesSamples,
 }
 
+/// The sample vectors of a finished series, emptied, for the next series to
+/// fill rather than grow its own from nothing. They keep the longest capacity
+/// of the current batch, and are dropped when the batch fills, at a block
+/// edge, and at the end of the input.
+#[derive(Default)]
+pub(crate) struct SpareSamples {
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
+}
+
 /// Arrow row boundaries belong to the batch owner, not a numerical fold.
 pub(crate) enum SingleSeriesSamples {
     Inline(Option<(i64, f64)>),
@@ -42,6 +53,55 @@ pub(crate) enum SingleSeriesSamples {
     },
 }
 impl SingleSeriesSamples {
+    /// A series starts on the heap in the vectors `spare` holds. Left none,
+    /// it starts inline, as a stream's first series does.
+    fn with_spare(spare: SpareSamples) -> Self {
+        let SpareSamples { timestamps, values } = spare;
+        if timestamps.capacity() == 0 {
+            Self::Inline(None)
+        } else {
+            Self::Heap { timestamps, values }
+        }
+    }
+
+    fn into_spare(self) -> SpareSamples {
+        match self {
+            Self::Inline(_) => SpareSamples::default(),
+            Self::Heap {
+                mut timestamps,
+                mut values,
+            } => {
+                timestamps.clear();
+                values.clear();
+                SpareSamples { timestamps, values }
+            }
+        }
+    }
+
+    /// Ahead of a batch's charge the series, sealed or still being filled,
+    /// keeps at most twice the samples it holds, as
+    /// [`SamplesBuilder::take_first`] does, and none or one goes back
+    /// inline. It regrows from there at most once: `poll_inner` sends a
+    /// batch only once it has a row, and a batch gets its rows from series
+    /// that close, so no second batch goes out while this series is filled.
+    pub(crate) fn trim(&mut self) {
+        let Self::Heap { timestamps, values } = self else {
+            return;
+        };
+        match timestamps.len() {
+            0 => *self = Self::Inline(None),
+            1 => *self = Self::Inline(Some((timestamps[0], values[0]))),
+            len => {
+                if timestamps.capacity() > len.saturating_mul(2) {
+                    timestamps.shrink_to_fit();
+                }
+                if values.capacity() > len.saturating_mul(2) {
+                    values.shrink_to_fit();
+                }
+            }
+        }
+    }
+
     fn push(&mut self, timestamp: i64, value: f64) {
         match self {
             Self::Inline(None) => *self = Self::Inline(Some((timestamp, value))),
@@ -84,12 +144,42 @@ impl SingleSeriesSamples {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn copy_label_values(labels: &StructArray, row: usize) -> Vec<String> {
-    labels
-        .columns()
-        .iter()
-        .map(|column| column.as_string_view().value(row).to_owned())
-        .collect()
+    let mut values = Vec::new();
+    copy_label_values_into(labels, row, &mut values);
+    values
+}
+
+/// `row`'s label values written over `values`, the strings a finished
+/// series left behind. Each string keeps its allocation, so a series whose
+/// values are no longer than the ones before it allocates nothing here.
+/// What was left empty is allocated to fit, so a stream's first series
+/// holds what an owned copy of its values would.
+pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &mut Vec<String>) {
+    let columns = labels.columns();
+    if values.capacity() == 0 {
+        values.reserve_exact(columns.len());
+    }
+    values.resize_with(columns.len(), String::new);
+    for (value, column) in values.iter_mut().zip(columns) {
+        let label = column.as_string_view().value(row);
+        value.clear();
+        if value.capacity() == 0 {
+            value.reserve_exact(label.len());
+        }
+        value.push_str(label);
+    }
+}
+
+/// Ahead of a batch's charge: a string keeps at most twice its value, so
+/// one long value does not stay with every series after it.
+pub(crate) fn trim_label_values(values: &mut [String]) {
+    for value in values {
+        if value.capacity() > value.len().saturating_mul(2) {
+            value.shrink_to_fit();
+        }
+    }
 }
 
 pub(crate) fn label_values_heap_size(values: &Vec<String>) -> Result<usize> {
@@ -144,11 +234,22 @@ pub(crate) fn emit_label_rows<'a>(
 }
 
 impl SeriesFold {
+    #[cfg(test)]
     pub(crate) fn new(context: &EvalContext) -> Self {
+        Self::with_spare(context, SpareSamples::default())
+    }
+
+    /// A fold whose output goes into `spare`, the vectors [`Self::into_spare`]
+    /// took from the series before it, rather than into vectors of its own.
+    pub(crate) fn with_spare(context: &EvalContext, spare: SpareSamples) -> Self {
         Self {
             iterator: Some(BufferedSeriesIterator::new(context)),
-            out: SingleSeriesSamples::Inline(None),
+            out: SingleSeriesSamples::with_spare(spare),
         }
+    }
+
+    pub(crate) fn into_spare(self) -> SpareSamples {
+        self.out.into_spare()
     }
 
     pub(crate) fn heap_size(&self) -> usize {

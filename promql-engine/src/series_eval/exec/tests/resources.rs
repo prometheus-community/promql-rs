@@ -886,3 +886,110 @@ async fn canonical_output_native_sum_controls_admission_including_projected_away
         }
     }
 }
+
+#[tokio::test]
+async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_not_fill() {
+    // Two steps, so the first series leaves two-sample vectors. The second
+    // is under way in them, with no sample yet, when the first row goes
+    // out. The pool has room for the batch only without those vectors and
+    // without what the first label left in the second's string.
+    let long = "a-long-label-value";
+    for projection in [0, 1, 2] {
+        for fits in [false, true] {
+            let source = Raw(vec![batch(
+                &[
+                    (BLOCK, 1, long, &[(590, 1.)]),
+                    (BLOCK, 2, "b", &[(640, 2.)]),
+                ],
+                false,
+            )]);
+            let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 650, 50)).await;
+            let base = lower(&physical);
+            let mut exec =
+                SeriesEvalExec::try_new(base.input.clone(), base.kernel, base.grid).unwrap();
+            if projection != 0 {
+                let columns = if projection == 1 { vec![0] } else { vec![] };
+                exec = exec.with_projection(columns).unwrap();
+            }
+            let limit = 1_000_000;
+            let ctx = limited_context(limit);
+            let mut stream = private_stream(&exec, &ctx, 8);
+            assert!(matches!(futures::poll!(stream.next()), Poll::Pending));
+            assert_charged(&stream);
+
+            let current = stream.current.as_ref().unwrap();
+            assert!(!current.sealed);
+            let vectors = 2 * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
+            let slack = if projection == 2 {
+                assert!(current.labels.is_none());
+                0
+            } else {
+                assert_eq!(current.labels.as_ref().unwrap()[0].capacity(), long.len());
+                long.len() - "b".len()
+            };
+            let kept = current.size().unwrap() - vectors - slack;
+
+            let mut samples = SamplesBuilder::default();
+            samples.append_samples(&[600, 650], &[1., 1.]);
+            samples.finish_row();
+            let samples = samples.take_all();
+            let [start, end] = BLOCK.columns(1);
+            let labels = (projection != 2).then(|| {
+                let mut builder = StringViewBuilder::with_capacity(0);
+                builder.append_value(long);
+                StructArray::new(
+                    stream.fields.clone(),
+                    vec![Arc::new(builder.finish())],
+                    None,
+                )
+            });
+            let arrays = samples.get_array_memory_size()
+                + start.get_array_memory_size()
+                + end.get_array_memory_size()
+                + labels
+                    .as_ref()
+                    .map_or(0, |labels| labels.get_array_memory_size());
+            let output = stream.output.as_ref().unwrap();
+            let empty_label_bytes = output.labels.as_ref().map_or(0, |builders| {
+                builders.capacity() * std::mem::size_of::<StringViewBuilder>()
+            });
+            let expected = std::mem::size_of::<SeriesStream>()
+                + std::mem::size_of::<i32>()
+                + empty_label_bytes
+                + kept
+                + arrays;
+            let extra = if fits { expected } else { expected - 1 };
+            let other =
+                MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
+            other.try_resize(limit - extra).unwrap();
+
+            let emitted = stream.emit();
+            if fits {
+                let batch = emitted.unwrap();
+                assert_eq!(batch.num_rows(), 1);
+                let current = stream.current.as_ref().unwrap();
+                assert!(matches!(
+                    current.fold.out,
+                    state::SingleSeriesSamples::Inline(None)
+                ));
+                if let Some(labels) = &current.labels {
+                    assert_eq!((labels[0].as_str(), labels[0].capacity()), ("b", 1));
+                }
+                assert_charged(&stream);
+                // The second series is whole: its row follows.
+                assert!(stream.finish_series().unwrap());
+                let batch = stream.emit().unwrap();
+                assert_eq!(batch.num_rows(), 1);
+            } else {
+                assert!(emitted
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Resources exhausted"));
+            }
+            stream.release();
+            assert_eq!(ctx.runtime_env().memory_pool.reserved(), other.size());
+            drop(other);
+            assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+        }
+    }
+}
