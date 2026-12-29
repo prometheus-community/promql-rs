@@ -62,18 +62,32 @@ impl MemoryPool for PeakPool {
     }
 }
 
-fn runtime(limit: usize) -> Arc<RuntimeEnv> {
+fn runtime_with_pool(pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
     let no_files = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
     RuntimeEnvBuilder::new()
-        .with_memory_limit(limit, 1.0)
+        .with_memory_pool(pool)
         .with_disk_manager_builder(no_files)
         .build_arc()
         .unwrap()
 }
 
+fn runtime(limit: usize) -> Arc<RuntimeEnv> {
+    runtime_with_pool(Arc::new(GreedyMemoryPool::new(limit)))
+}
+
 fn engine(runtime: &Arc<RuntimeEnv>) -> Engine {
     let execution = ExecutionOptions::new().with_runtime_env(Arc::clone(runtime));
     Engine::blocking_with_options(EngineOptions::new().with_execution_options(execution)).unwrap()
+}
+
+fn assert_resources_exhausted(error: EngineError) {
+    let EngineError::DataFusion(error) = error else {
+        panic!("{error}");
+    };
+    assert!(
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
 }
 
 const QUERY: &str = "sum by (pod) (rate(x[1m]))";
@@ -82,28 +96,35 @@ fn range() -> RangeQuery {
     RangeQuery::new(0, 900_000, 15_000)
 }
 
-const LIMIT: usize = 5 << 19;
-
 #[test]
 fn a_query_over_the_memory_limit_fails_and_gives_its_memory_back() {
     let source = source();
-    // Enough for the evaluator to take in the samples, not for its answer too.
-    let pool = Arc::new(PeakPool {
-        pool: GreedyMemoryPool::new(LIMIT),
+    // Measure the query's own peak first so the limit tracks actual
+    // reservations rather than pinning a hard-coded byte count.
+    let measure = Arc::new(PeakPool {
+        pool: GreedyMemoryPool::new(usize::MAX),
         peak: AtomicUsize::new(0),
     });
-    let small = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool) as _);
-    let engine = engine(&small.build_arc().unwrap());
+    let unbounded = engine(&runtime_with_pool(Arc::clone(&measure) as _));
+    unbounded.range_query(&source, QUERY, &range()).unwrap();
+    let full_peak = measure.peak.load(Ordering::Relaxed);
+    assert!(full_peak > 0, "expected the query to reserve memory");
+    assert_eq!(measure.reserved(), 0);
+
+    let limit = full_peak / 2;
+    let pool = Arc::new(PeakPool {
+        pool: GreedyMemoryPool::new(limit),
+        peak: AtomicUsize::new(0),
+    });
+    let engine = engine(&runtime_with_pool(Arc::clone(&pool) as _));
     for _ in 0..2 {
         let error = engine.range_query(&source, QUERY, &range()).unwrap_err();
-        let EngineError::DataFusion(error) = error else {
-            panic!("{error}");
-        };
+        assert_resources_exhausted(error);
+        let peak = pool.peak.swap(0, Ordering::Relaxed);
         assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
+            peak > 0,
+            "expected reservations before failure (limit {limit}, full peak {full_peak})"
         );
-        assert!(pool.peak.swap(0, Ordering::Relaxed) > LIMIT / 2);
         assert_eq!(pool.reserved(), 0);
     }
     // A query that fits still runs.
@@ -125,7 +146,8 @@ fn engines_with_one_runtime_share_its_limit() {
     let held = MemoryConsumer::new("held").register(&shared.memory_pool);
     held.try_grow((64 << 20) - (64 << 10)).unwrap();
     for engine in [&one, &two] {
-        engine.range_query(&source, QUERY, &range()).unwrap_err();
+        let error = engine.range_query(&source, QUERY, &range()).unwrap_err();
+        assert_resources_exhausted(error);
     }
 }
 
@@ -134,20 +156,13 @@ async fn every_kind_of_query_has_the_limit() {
     let source = source();
     let small = ExecutionOptions::new().with_runtime_env(runtime(64 << 10));
     let engine = Engine::with_options(EngineOptions::new().with_execution_options(small));
-    let refused = |answer: Result<(), EngineError>| match answer.unwrap_err() {
-        EngineError::DataFusion(error) => assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        ),
-        error => panic!("{error}"),
-    };
     let range = range();
     let answer = engine.range_query_async(&source, QUERY, &range).await;
-    refused(answer.map(drop));
+    assert_resources_exhausted(answer.unwrap_err());
     let answer = engine.instant_query_async(&source, QUERY, 900_000).await;
-    refused(answer.map(drop));
+    assert_resources_exhausted(answer.unwrap_err());
     let prepared = engine.prepare_async(&source, QUERY, &range).await.unwrap();
-    refused(engine.execute_async(&prepared).await.map(drop));
+    assert_resources_exhausted(engine.execute_async(&prepared).await.unwrap_err());
 }
 
 /// Counts the selections made in a session with `runtime`, and the others.

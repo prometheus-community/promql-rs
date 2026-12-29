@@ -219,7 +219,9 @@ schema order. It shares field names and metadata without retaining input arrays.
 Samples-only output skips that copy.
 
 The memory pool is the caller's: `ExecutionOptions::with_runtime_env` sets it, for
-all queries of an engine together, and there is no limit without it.
+all queries of an engine together (raw execution of `PreparedQuery::physical_plan`
+must pass a `TaskContext` built from the same `RuntimeEnv`), and there is no limit
+without it.
 
 A DataFusion reservation charges owned ID/label capacities, numerical state,
 compact results and output construction. Raw input and canonical output use

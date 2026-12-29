@@ -84,8 +84,12 @@ impl EngineOptions {
 }
 
 /// Execution settings. Unset fields retain their DataFusion defaults.
+///
+/// `#[non_exhaustive]` so adding an option later is not a breaking change;
+/// build with [`Self::new`] and the `with_*` methods.
 #[derive(Debug, Clone, Default)]
 #[must_use]
+#[non_exhaustive]
 pub struct ExecutionOptions {
     /// Target number of partitions for query execution.
     pub target_partitions: Option<NonZeroUsize>,
@@ -99,6 +103,9 @@ pub struct ExecutionOptions {
     /// writes temporary files where an operator can and the disk manager
     /// allows it. The pool counts what operators reserve, not all they
     /// allocate: see "Memory and output ownership" in `docs/engine.md`.
+    /// Raw execution of [`PreparedQuery::physical_plan`] uses the caller's own
+    /// `TaskContext`, which must carry the same `RuntimeEnv` for this pool to
+    /// apply.
     pub runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
@@ -187,8 +194,10 @@ impl PreparedQuery {
     /// Raw execution bypasses PromQL result finalization. Callers using DataFusion
     /// directly must reset execution state with `reset_plan_states` before each
     /// execution, including the first; cloning the Arc does not reset exchanges.
-    /// [`Engine::execute_async`] does this automatically. Its execution metrics
-    /// belong to the reset tree, not to this template.
+    /// [`Engine::execute_async`] does this automatically. Raw execution also uses
+    /// the caller's `TaskContext`, so pass one built from the same `RuntimeEnv`
+    /// for the engine's memory pool to apply. Its execution metrics belong to
+    /// the reset tree, not to this template.
     pub fn physical_plan(&self) -> &Arc<dyn ExecutionPlan> {
         &self.physical_plan
     }
