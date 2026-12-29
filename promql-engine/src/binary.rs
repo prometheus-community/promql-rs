@@ -458,11 +458,8 @@ pub struct Matching {
     /// of dropping the sample. `fill(v)` writes both.
     ///
     /// Left and right here are the operands as the query wrote them and
-    /// *not* the many/one sides: upstream swaps the operands for
-    /// `group_right` and leaves `FillValues` alone
-    /// (`promql/engine.go:2976-2979` at 83962c35), so under
-    /// `group_right` it is `fill_right` that stands in for the left
-    /// operand. Mirrored, quirk and all.
+    /// *not* the many/one sides; [`Matching::fill_one`] and
+    /// [`Matching::fill_many`] map one to the other.
     pub fill_lhs: Option<f64>,
     pub fill_rhs: Option<f64>,
 }
@@ -548,14 +545,22 @@ impl Matching {
     }
 
     /// The value to stand in for the side that holds at most one series
-    /// per match group, and for the side that may hold many. See
-    /// [`Matching::fill_lhs`] for why neither follows the swap.
+    /// per match group. `VectorBinop` swaps the fill values along with the
+    /// operands under `group_right` (`promql/engine.go:3957-3962` at
+    /// ccdfcea8).
     fn fill_one(&self) -> Option<f64> {
-        self.fill_rhs
+        match self.one_side() {
+            LHS => self.fill_lhs,
+            _ => self.fill_rhs,
+        }
     }
 
+    /// The same for the side that may hold many.
     fn fill_many(&self) -> Option<f64> {
-        self.fill_lhs
+        match self.one_side() {
+            LHS => self.fill_rhs,
+            _ => self.fill_lhs,
+        }
     }
 
     /// Which side of the union holds at most one series per group.
@@ -5625,8 +5630,8 @@ mod tests {
                 on: true,
                 labels: names(&["pod"]),
                 include: names(&["zone"]),
-                fill_rhs: Some(10.0),
-                fill_lhs: None,
+                fill_lhs: Some(10.0),
+                fill_rhs: None,
             },
         );
         gr_rhs_only
@@ -5644,8 +5649,8 @@ mod tests {
                 on: true,
                 labels: names(&["pod"]),
                 include: names(&["zone"]),
-                fill_lhs: Some(4.0),
-                fill_rhs: None,
+                fill_lhs: None,
+                fill_rhs: Some(4.0),
             },
         );
         gr_lhs_only

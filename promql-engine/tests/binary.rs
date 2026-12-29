@@ -726,6 +726,44 @@ fn a_fill_value_answers_for_a_side_with_no_series() {
         .all(|(labels, _)| labels.iter().all(|(k, _)| k == "pod")));
 }
 
+/// `VectorBinop` swaps the fill values with the operands under
+/// `group_right`, so each still stands in for the operand it names. The
+/// values of the vendored `fill-modifier.test`.
+#[test]
+fn a_fill_value_stays_with_its_operand_under_group_right() {
+    let source = MemorySeriesSource::from_descriptions(
+        &load(&[
+            r#"many{pod="a", x="0"} 1"#,
+            r#"many{pod="b", x="0"} 1"#,
+            r#"one{pod="a"} 100"#,
+            r#"one{pod="c"} 300"#,
+        ]),
+        30.0,
+    );
+    let at = |query: &str| {
+        vector_of(&source, query, &RangeQuery::new(0, 0, 30_000))
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        at("one - on(pod) group_right fill_left(5) many"),
+        [99.0, 4.0]
+    );
+    assert_eq!(
+        at("one - on(pod) group_right fill_right(7) many"),
+        [99.0, 293.0]
+    );
+    assert_eq!(
+        at("one - on(pod) group_right fill_left(5) fill_right(7) many"),
+        [99.0, 4.0, 293.0]
+    );
+    assert_eq!(
+        at("many - on(pod) group_left fill_left(7) fill_right(5) one"),
+        [-99.0, -4.0, -293.0]
+    );
+}
+
 /// A match group only one side ever reached is not a match, so its
 /// duplicates are nobody's error -- until a fill gives it the other
 /// side and it becomes one.
