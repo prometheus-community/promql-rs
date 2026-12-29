@@ -1797,11 +1797,21 @@ fn offset_ms(vs: &VectorSelector) -> Result<i64, EngineError> {
     duration_ms("the offset", vs.original_offset_secs)
 }
 
-/// A range or offset given as float seconds. Non-finite or `i64`-sized
-/// input is a query error rather than the clamped value `as i64` gives.
+/// A range or offset given as float seconds, in milliseconds as Go has it:
+/// the parser rounds to a `time.Duration` in nanoseconds, and
+/// `durationMilliseconds` (`engine.go`) then drops what is below the
+/// millisecond, toward zero. Rounding to the millisecond at once would read
+/// `offset 0.0006` as 1ms. Non-finite or `i64`-sized input is a query error
+/// rather than the clamped value `as i64` gives.
 fn duration_ms(what: &str, secs: f64) -> Result<i64, EngineError> {
-    promql_common::model::secs_to_millis(secs)
-        .ok_or_else(|| EngineError::Query(format!("{what} {secs}s is out of range")))
+    let ns = (secs * 1e9).round();
+    // `i64::MAX as f64` is 2^63, itself out of range, hence `<`.
+    if !(ns >= i64::MIN as f64 && ns < i64::MAX as f64) {
+        return Err(EngineError::Query(format!(
+            "{what} {secs}s is out of range"
+        )));
+    }
+    Ok(ns as i64 / 1_000_000)
 }
 
 /// The widest `@` timestamp, offset or range this engine will plan.
