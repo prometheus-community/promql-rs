@@ -2,7 +2,8 @@
 //!
 //! Most tests run on Tokio's paused clock, which moves only when every task
 //! waits, so the deadline falls in the same place however slow the machine is.
-//! The others only need a sleep to last at least as long as it says.
+//! The others need a sleep to last at least as long as it says. Where the work
+//! before the sleep must beat the deadline, it gets 500ms.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -369,14 +370,14 @@ impl SeriesSource for Broken {
         _: &[LabelMatcher],
         _: SelectHints,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Delay::Block(Duration::from_millis(50)).pass().await;
+        Delay::Block(Duration::from_millis(600)).pass().await;
         Err(DataFusionError::Execution("store broke".into()))
     }
 }
 
 #[tokio::test]
 async fn an_error_from_late_work_is_kept() {
-    let engine = engine(Duration::from_millis(20));
+    let engine = engine(Duration::from_millis(500));
     let result = engine.range_query_async(&Broken, "x", &RANGE).await;
     assert!(
         matches!(&result, Err(EngineError::DataFusion(e)) if e.to_string().contains("store broke")),

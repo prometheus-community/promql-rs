@@ -79,9 +79,10 @@ pub struct EngineOptions {
     /// caller runs through DataFusion.
     ///
     /// The deadline is seen when the query yields to Tokio or a phase ends, so
-    /// code that does neither, such as one large sort, can run past it. A task
-    /// on another thread stops at its next yield, which can be just after the
-    /// call returns.
+    /// code that does neither can run past it: one large sort, or matching the
+    /// series of two vectors, as in `x * on() group_left sum(x)`. A task on
+    /// another thread stops at its next yield, which can be after the call
+    /// returns.
     ///
     /// When set, the `*_async` methods need a Tokio runtime with a timer
     /// (`enable_time` or `enable_all` on its builder), and panic without one.

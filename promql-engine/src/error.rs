@@ -122,8 +122,9 @@ pub enum EngineError {
     RuntimeBuild(#[source] std::io::Error),
 
     /// The deadline of [`EngineOptions::timeout`] passed:
-    /// `ErrQueryTimeout` in Go Prometheus, with its text. Not a user error: Go
-    /// Prometheus answers it with a 503.
+    /// `ErrQueryTimeout` in Go Prometheus, with its text but not always its
+    /// phase: past the start of the evaluation it says "expression
+    /// evaluation". Not a user error: Go Prometheus answers it with a 503.
     ///
     /// [`EngineOptions::timeout`]: crate::EngineOptions::timeout
     #[error("query timed out in {0}")]
