@@ -31,9 +31,9 @@ async fn one_raw_row_and_one_large_eof_close_yield_to_cancellation() {
             ..RangeQuery::new(0, end, 1)
         };
         let query = if closing {
-            "{pod=~\".*\"}"
+            "{pod=~\".+\"}"
         } else {
-            "sum_over_time({pod=~\".*\"}[32ms])"
+            "sum_over_time({pod=~\".+\"}[32ms])"
         };
         let physical = plan(&source, query, &range).await;
         let ctx = SessionContext::new();
@@ -102,7 +102,7 @@ async fn a_single_row_keeps_its_cursor_and_reservation_across_sample_budget_boun
     )]);
     let physical = plan(
         &source,
-        "count_over_time({pod=~\".*\"}[32ms])",
+        "count_over_time({pod=~\".+\"}[32ms])",
         &RangeQuery::new(0, 200_000, 1),
     )
     .await;
@@ -143,7 +143,7 @@ async fn suspended_transition_close_does_not_open_the_next_identity() {
         lookback_ms: 300_000,
         ..RangeQuery::new(0, 200_000, 1)
     };
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     // First poll ingests only row 0; the following poll begins closing it
@@ -184,7 +184,7 @@ async fn suspended_close_growth_cannot_hide_behind_releasing_numerical_input() {
         lookback_ms: 300_000,
         ..RangeQuery::new(0, 200_000, 1)
     };
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let limit = 16 << 20;
     let ctx = limited_context(limit);
     let mut stream = private_stream(lower(&physical), &ctx, 1);
@@ -216,7 +216,7 @@ async fn finished_prefix_emits_before_the_block_or_next_identity_is_consumed() {
         .map(|(i, label)| (BLOCK, 100 - i as u64, label.as_str(), &samples[..]))
         .collect();
     let source = Raw(vec![batch(&rows, true)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     let first = stream.next().await.unwrap().unwrap();
@@ -246,7 +246,7 @@ async fn oversized_ready_input_keeps_full_backing_and_yields_at_the_row_work_cap
         .map(|(i, label)| (BLOCK, i as u64, label.as_str(), &samples[..]))
         .collect();
     let source = Raw(vec![batch(&rows, false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     // MemorySource also honors the session batch size; let the oversized raw
     // frame reach the evaluator rather than being split by the fixture source.
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(rows.len()));
@@ -270,7 +270,7 @@ async fn oversized_ready_input_keeps_full_backing_and_yields_at_the_row_work_cap
 #[tokio::test]
 async fn open_series_cancellation_and_upstream_error_release_only_their_reservation() {
     let source = Raw(vec![batch(&[(BLOCK, 1, "ready", &[(600, 1.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let other = MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
     other.try_resize(128).unwrap();
@@ -315,7 +315,7 @@ async fn consumed_raw_children_and_opaque_label_payload_die_while_current_values
         &[(BLOCK, 1, "placeholder", &[(590, 1.)])],
         false,
     )]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     let owner = Arc::new(vec![b'x'; 1 << 20]);
@@ -374,7 +374,7 @@ async fn useful_chunk_history_copies_do_not_pin_unrelated_source_sample_backing(
     // Window, not the inline Candidate, and cannot have completed at this poll.
     let physical = plan(
         &source,
-        "{pod=~\".*\"}",
+        "{pod=~\".+\"}",
         &RangeQuery::new(50_000, 60_000, 10_000),
     )
     .await;
@@ -481,7 +481,7 @@ async fn raw_and_copied_label_values_must_fit_before_consumption() {
     let input = batch(&[(BLOCK, 1, name.as_str(), &[(590, 1.)])], false);
     let raw_bytes = input.get_array_memory_size();
     let source = Raw(vec![input]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = limited_context(raw_bytes + std::mem::size_of::<SeriesStream>() + name.len() / 2);
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     assert!(stream
@@ -505,7 +505,7 @@ async fn larger_external_same_id_export_must_fit_raw_admission_without_sticky_ca
             &[(BLOCK, 1, "x".repeat(32).as_str(), &[(590, 1.)])],
             true,
         )]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
         let ctx = limited_context(if fits { 2 << 20 } else { 1 << 19 });
         let mut stream = private_stream(lower(&physical), &ctx, 1);
         let owner = Arc::new(vec![b'x'; 1 << 20]);
@@ -574,7 +574,7 @@ async fn one_raw_cursor_keeps_its_full_native_charge_across_three_blocks() {
             ],
             binary,
         )]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(400, 750, 50)).await;
+        let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(400, 750, 50)).await;
         let ctx = SessionContext::new();
         let mut stream = private_stream(lower(&physical), &ctx, 1);
         let raw_bytes = source.0[0].get_array_memory_size();
@@ -633,7 +633,7 @@ async fn sweep_window_and_finalized_output_must_fit_together_before_release() {
         let source = Raw(vec![batch(&[(span, 1, "pod", &points)], binary)]);
         let physical = plan(
             &source,
-            "rate({pod=~\".*\"}[6s])",
+            "rate({pod=~\".+\"}[6s])",
             &RangeQuery::new(3000, 6000, 3000),
         )
         .await;
@@ -685,7 +685,7 @@ async fn sample_budget_lookahead_seals_once_and_owns_only_one_binary_id() {
         lookback_ms: 800_000,
         ..RangeQuery::new(0, 600_000, 1)
     };
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 8);
     let first = stream.next().await.unwrap().unwrap();
@@ -721,7 +721,7 @@ async fn one_maximum_supported_grid_row_owns_only_its_output_backing() {
         ..RangeQuery::new(0, max as i64 - 1, 1)
     };
     let source = Raw(vec![batch(&[(span, 1, "a", &[(0, 1.)])], false)]);
-    let physical = plan(&source, "{pod=~\".*\"}", &range).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &range).await;
     let ctx = SessionContext::new();
     let output = collect(physical, ctx.task_ctx()).await.unwrap();
     assert_eq!(output.len(), 1);
@@ -737,7 +737,7 @@ async fn copied_current_labels_and_results_must_fit_with_destination_builders() 
         &[(BLOCK, 1, name.as_str(), &[(590, 1.)])],
         false,
     )]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = limited_context(2 << 20);
     let mut stream = private_stream(lower(&physical), &ctx, 1);
     assert!(matches!(futures::poll!(stream.next()), Poll::Pending));
@@ -770,7 +770,7 @@ async fn upstream_pending_flushes_finished_rows_without_closing_the_open_series(
         ],
         false,
     )]);
-    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+    let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
     let ctx = SessionContext::new();
     let mut stream = private_stream(lower(&physical), &ctx, 8);
     stream.input = Some(Box::pin(RecordBatchStreamAdapter::new(
@@ -808,7 +808,7 @@ async fn canonical_output_native_sum_controls_admission_including_projected_away
                 &[(BLOCK, 1, "a-long-label-value", &[(590, 1.)])],
                 false,
             )]);
-            let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 600, 1)).await;
+            let physical = plan(&source, "{pod=~\".+\"}", &RangeQuery::new(600, 600, 1)).await;
             let base = lower(&physical);
             let mut exec =
                 SeriesEvalExec::try_new(base.input.clone(), base.kernel, base.grid).unwrap();

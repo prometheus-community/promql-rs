@@ -55,7 +55,7 @@ use crate::drop_name::{self, Reads, DROP_NAME};
 use crate::elementwise;
 use crate::error::EngineError;
 use crate::labels;
-use crate::matcher::{effective_matchers, METRIC_NAME};
+use crate::matcher::{effective_matchers, CompiledMatcher, METRIC_NAME};
 use crate::matrix;
 use crate::params::{step_count, Params, Reach};
 use crate::range::{Boundary, Func, RangeOp};
@@ -271,16 +271,24 @@ fn check_expr(expr: &Expr) -> Result<(), EngineError> {
             }
             check_expr(&a.expr)
         }
-        Expr::Call(c) => c.args.iter().try_for_each(check_expr),
+        Expr::Call(c) => c
+            .args
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, arg)| match arg {
+                // `info`'s data label selector picks labels, not series, so
+                // upstream sets `BypassEmptyMatcherCheck` on it: `{data=~".*"}`
+                // is how a query asks for `data` when there is one.
+                Expr::VectorSelector(_) if i == 1 && c.func.name == "info" => Ok(()),
+                _ => check_expr(arg),
+            }),
         Expr::MatrixSelector(ms) => check_expr(&ms.vector_selector),
         Expr::Subquery(s) => check_expr(&s.expr),
         Expr::Paren(p) => check_expr(&p.expr),
         Expr::Unary(u) => check_expr(&u.expr),
         Expr::StepInvariant(e) => check_expr(e),
-        Expr::VectorSelector(_)
-        | Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::Duration(_) => Ok(()),
+        Expr::VectorSelector(vs) => check_vector_selector(vs),
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Duration(_) => Ok(()),
     }
 }
 
@@ -382,6 +390,36 @@ fn check_binary(b: &BinaryExpr) -> Result<(), EngineError> {
         )));
     }
     Ok(())
+}
+
+/// Upstream's `checkAST` arm for a vector selector
+/// (`promql/parser/parse.go:923-951` at ccdfcea8), in its words.
+fn check_vector_selector(vs: &VectorSelector) -> Result<(), EngineError> {
+    if !vs.name.is_empty() {
+        // Upstream leaves out the last matcher, the one it made from the
+        // bare name. Ours has no such matcher, so every one here came from
+        // the braces.
+        if let Some(twice) = vs.label_matchers.iter().find(|m| m.name == METRIC_NAME) {
+            return Err(EngineError::Query(format!(
+                "metric name must not be set twice: {:?} or {:?}",
+                vs.name, twice.value
+            )));
+        }
+        return Ok(());
+    }
+    if vs.bypass_empty_matcher_check {
+        return Ok(());
+    }
+    // A matcher that `""` satisfies also holds for every series without the
+    // label, so `{}` or `{x=~".*"}` would select the whole store.
+    for m in &vs.label_matchers {
+        if !CompiledMatcher::compile(m)?.matches("") {
+            return Ok(());
+        }
+    }
+    Err(EngineError::Query(
+        "vector selector must contain at least one non-empty matcher".into(),
+    ))
 }
 
 /// The operators upstream's `IsComparisonOperator` answers for.
@@ -2424,6 +2462,95 @@ mod tests {
             fails("(1 > 1) and up").await,
             "comparisons between scalars must use BOOL modifier"
         );
+    }
+
+    /// `{}` is a typo far more often than a request for the whole store,
+    /// so upstream wants one matcher that a missing label fails. The rule
+    /// holds wherever the selector sits.
+    #[tokio::test]
+    async fn a_selector_needs_a_matcher_that_an_absent_label_fails() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for query in [
+            "{}",
+            r#"{x=""}"#,
+            r#"{x=~".*"}"#,
+            r#"{x!~".+"}"#,
+            r#"{x!="a"}"#,
+            r#"{x=~"a|"}"#,
+            r#"{x="", y=~".*"}"#,
+            r#"{__name__=~".*"}"#,
+            "{} offset 5m",
+            "({})",
+            "-{}",
+            "sum({})",
+            "rate({}[5m])",
+            "up + {}",
+            "topk(scalar({}), up)",
+        ] {
+            let err = plan_of(query, range).await.unwrap_err();
+            assert!(matches!(err, EngineError::Query(_)), "{query}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "vector selector must contain at least one non-empty matcher",
+                "{query}"
+            );
+        }
+        for query in [
+            r#"{x="a"}"#,
+            r#"{x!=""}"#,
+            r#"{x=~".+"}"#,
+            r#"{x!~".*"}"#,
+            r#"{x=~".*", y="a"}"#,
+            r#"{"up"}"#,
+            // A name is a matcher that `""` fails.
+            r#"up{x=~".*"}"#,
+        ] {
+            assert!(plan_of(query, range).await.is_ok(), "{query}");
+        }
+        // A regex that does not compile is still named as one.
+        let err = plan_of(r#"{x=~"("}"#, range).await.unwrap_err();
+        assert!(matches!(err, EngineError::Regex { .. }), "{err}");
+    }
+
+    /// `info`'s second argument is exempt, as upstream's
+    /// `BypassEmptyMatcherCheck` makes it, and its first is not.
+    #[tokio::test]
+    async fn the_data_label_selector_of_info_may_match_an_absent_label() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        let err = plan_of(r#"info(up, {data=~".*"})"#, range)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "the info function is not supported yet");
+        let err = plan_of(r#"info({data=~".*"})"#, range).await.unwrap_err();
+        assert!(matches!(err, EngineError::Query(_)), "{err}");
+    }
+
+    /// Every series fails one of two different names, so the query could
+    /// only answer nothing. Upstream refuses it even when the two agree.
+    #[tokio::test]
+    async fn a_metric_name_is_not_set_twice() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for (query, message) in [
+            (
+                r#"foo{__name__="bar"}"#,
+                r#"metric name must not be set twice: "foo" or "bar""#,
+            ),
+            (
+                r#"rate(foo{a="b", __name__=~"foo"}[5m])"#,
+                r#"metric name must not be set twice: "foo" or "foo""#,
+            ),
+            (
+                r#"foo{"bar"}"#,
+                r#"metric name must not be set twice: "foo" or "bar""#,
+            ),
+        ] {
+            let err = plan_of(query, range).await.unwrap_err();
+            assert!(matches!(err, EngineError::Query(_)), "{query}: {err}");
+            assert_eq!(err.to_string(), message, "{query}");
+        }
+        // Without a bare name, `__name__` is a label like any other.
+        let query = r#"{__name__=~"a.*", __name__!="ab"}"#;
+        assert!(plan_of(query, range).await.is_ok());
     }
 
     /// A string or a range vector as an operand is a query error, not a
