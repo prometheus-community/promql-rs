@@ -458,15 +458,157 @@ fn labels_shared_by_the_batches_are_charged_once() {
             .unwrap();
     }
     let peak = metrics.clone_inner().sum_by_name("peak_mem_used").unwrap();
-    // In the batches, in the table that tells series apart, which grows by
-    // doubling, and the room for a move.
-    assert!((2 * strings..4 * strings).contains(&peak.as_usize()));
+    // In the batch at hand and in the table that tells series apart, which
+    // grows by doubling.
+    assert!((strings..4 * strings).contains(&peak.as_usize()));
 }
 
-/// With one sample a series, the largest buffer to move is the label strings.
+/// The labels of a series are held once, however many blocks it has.
 #[test]
-fn a_move_of_long_labels_has_room() {
-    assert_eq!(largest_move(&with_long_labels(500, 200)), 500 * 200);
+fn labels_are_held_once_for_all_blocks() {
+    let block = with_long_labels(100, 10_000);
+    let context = context(8192, usize::MAX);
+    let (mut inner, _) = inner(&context, &block.schema());
+    for _ in 0..20 {
+        inner.push(block.clone()).unwrap();
+    }
+    let strings = 100 * 10_000;
+    assert!((strings..3 * strings).contains(&reserved(&context)));
+}
+
+/// Each block has its series in one order, so the first ones leave with the
+/// first batch of every block. A function over this one, collecting its own
+/// result, needs that room.
+#[tokio::test]
+async fn a_batch_is_let_go_after_its_last_row() {
+    let (pods, blocks) = (100, 10);
+    let batches: Vec<RecordBatch> = inner_result(pods, blocks)
+        .iter()
+        .flat_map(|block| (0..pods).step_by(10).map(|at| block.slice(at, 10)))
+        .map(|slice| {
+            let row = copied(&slice);
+            RecordBatch::try_new(slice.schema(), row).unwrap()
+        })
+        .collect();
+    let context = context(10 * blocks as usize, usize::MAX);
+    let mut stream = exec(&batches).execute(0, Arc::clone(&context)).unwrap();
+    let mut left = Vec::new();
+    while let Some(batch) = stream.next().await {
+        batch.unwrap();
+        left.push(reserved(&context));
+    }
+    assert_eq!(left.len(), 10);
+    assert!(left[5] < left[0] * 2 / 3, "{left:?}");
+    assert!(left[8] < left[0] / 3, "{left:?}");
+}
+
+/// The memory itself goes back, not only its charge.
+#[test]
+fn the_samples_of_a_read_batch_are_freed() {
+    let context = context(2, usize::MAX);
+    let (mut inner, _) = inner(&context, &series::schema(&names()));
+    let mut samples = Vec::new();
+    for pod in ["x", "y"] {
+        for start_ms in [0, 100] {
+            let batch = batch(&[(start_ms, ["", "a", pod], &[start_ms])]);
+            let values = column(&batch, SAMPLES).as_list::<i32>().values().clone();
+            samples.push(Arc::downgrade(&values));
+            drop(values);
+            inner.push(batch).unwrap();
+        }
+    }
+    let schema = exec(&[]).schema();
+    let mut series = inner.into_series(schema, 2).unwrap();
+    series.next_batch().unwrap().unwrap();
+    let held: Vec<bool> = samples.iter().map(|s| s.upgrade().is_some()).collect();
+    assert_eq!(held, [false, false, true, true]);
+}
+
+/// Batches that share an allocation keep all of it until the last is read.
+#[tokio::test]
+async fn a_shared_allocation_is_charged_until_its_last_row() {
+    let blocks = inner_result(100, 2);
+    let whole = datafusion::arrow::compute::concat_batches(&blocks[0].schema(), &blocks).unwrap();
+    let slices: Vec<RecordBatch> = (0..20).map(|at| whole.slice(at * 10, 10)).collect();
+    let context = context(20, usize::MAX);
+    let mut stream = exec(&slices).execute(0, Arc::clone(&context)).unwrap();
+    let samples = 100 * 2 * 100 * 16;
+    for _ in 0..9 {
+        stream.next().await.unwrap().unwrap();
+        assert!(reserved(&context) >= samples);
+    }
+    stream.next().await.unwrap().unwrap();
+    assert!(reserved(&context) < samples / 2);
+}
+
+/// The hashes of the first two label sets are equal, so the table numbers the
+/// second after the third.
+#[tokio::test]
+async fn series_keep_their_samples_and_marks_if_their_hashes_collide() {
+    let rows = [
+        (["", "job-539", "BO].,++D-pod-001"], 1),
+        (["1", "job-539", "BO].,++D-pod-002"], 2),
+        (["", "zzz", "other"], 3),
+    ];
+    let block = |start_ms: i64| {
+        let ts = rows.map(|(_, t)| [start_ms + t]);
+        let rows: Vec<Inside> = rows
+            .iter()
+            .zip(&ts)
+            .map(|(&(labels, _), ts)| (start_ms, labels, &ts[..]))
+            .collect();
+        batch(&rows)
+    };
+    for blocks in [vec![block(0)], vec![block(0), block(100)]] {
+        let out = run(&blocks, 8192).await.unwrap().concat();
+        let id = |t| out.iter().find(|(.., ts)| ts[0] == t).unwrap().0;
+        assert_eq!([id(1), id(2), id(3)], [0, 2, 1], "they no longer collide");
+        assert_eq!(out.len(), 3 * blocks.len());
+        for (_, labels, ts) in out {
+            let (expected, _) = rows.iter().find(|(_, t)| *t == ts[0] % 100).unwrap();
+            assert_eq!(labels, *expected);
+        }
+    }
+}
+
+/// The reader charges all a batch refers to, so a batch refers only to its own
+/// labels.
+#[tokio::test]
+async fn a_batch_leaves_with_only_its_own_labels() {
+    let whole = with_long_labels(100, 10_000);
+    let slices: Vec<RecordBatch> = (0..100).map(|row| whole.slice(row, 1)).collect();
+    let stream = exec(&slices).execute(0, context(8192, usize::MAX)).unwrap();
+    for batch in stream.try_collect::<Vec<_>>().await.unwrap() {
+        assert!(column(&batch, LABELS).get_array_memory_size() < 10 * 10_000);
+    }
+}
+
+/// With a sample or two a batch, what is kept about them outweighs them.
+#[test]
+fn many_small_batches_and_marks_are_charged() {
+    let context = context(8192, usize::MAX);
+    let (mut inner, _) = inner(&context, &series::schema(&names()));
+    let pods: Vec<String> = (0..500).map(|pod| pod.to_string()).collect();
+    for start_ms in [0, 100] {
+        for pod in &pods {
+            inner
+                .push(batch(&[(start_ms, ["", "a", &pod[..]], &[start_ms])]))
+                .unwrap();
+        }
+    }
+    let kept = 1000 * size_of::<Held>() + 500 * size_of::<(i64, bool)>();
+    let labels = inner.labels.as_ref().unwrap().size();
+    let before = reserved(&context);
+    assert!(before >= inner.batch_bytes + labels + kept);
+    let series = inner.into_series(exec(&[]).schema(), 8192).unwrap();
+    assert!(reserved(&context) >= series.batch_bytes + series.label_bytes + kept);
+}
+
+/// The rows of a batch, copied out of the allocation they were cut from.
+fn copied(batch: &RecordBatch) -> Vec<ArrayRef> {
+    let all = UInt64Array::from_iter_values(0..batch.num_rows() as u64);
+    let take = |column: &ArrayRef| datafusion::arrow::compute::take(column, &all, None).unwrap();
+    batch.columns().iter().map(take).collect()
 }
 
 #[tokio::test]
@@ -484,43 +626,34 @@ async fn the_metrics_say_what_was_held() {
     assert_eq!(used.unwrap().as_usize(), 0);
 }
 
-/// The labels are held twice, in the batches and to tell series apart, and a
-/// batch built here is a second copy of its samples.
+/// The labels are held until the last series leaves.
 #[tokio::test]
-async fn long_labels_and_the_copy_are_charged() {
-    let over_the_input = |batches: Vec<RecordBatch>| async move {
-        let held: usize = batches.iter().map(|b| b.get_array_memory_size()).sum();
-        let input = MemorySourceConfig::try_new_exec(
-            std::slice::from_ref(&batches),
-            batches[0].schema(),
-            None,
-        );
-        let exec = EvalSubqueryExec::try_new(input.unwrap()).unwrap();
-        let stream = exec.execute(0, context(8192, usize::MAX)).unwrap();
-        stream.try_collect::<Vec<_>>().await.unwrap();
-        let peak = exec.metrics().unwrap().sum_by_name("peak_mem_used");
-        (peak.unwrap().as_usize() - held, held)
-    };
-
-    let pods: Vec<String> = (0..500).map(|pod| format!("{pod:01000}")).collect();
-    let long: Vec<Inside> = pods
-        .iter()
-        .map(|pod| (0, ["", "", &pod[..]], &[0][..]))
-        .collect();
-    let (extra, _) = over_the_input(vec![batch(&long)]).await;
-    assert!(extra > 500 * 1000, "{extra} without the labels");
-
-    let (extra, held) = over_the_input(inner_result(10, 20)).await;
-    assert!(extra > held / 2, "{extra} without the copy of {held}");
-
-    // The reader charges the copy from here on.
+async fn labels_stay_charged_while_batches_leave() {
+    let input = with_long_labels(500, 1000);
+    let input = MemorySourceConfig::try_new_exec(&[vec![input.clone()]], input.schema(), None);
+    let exec = EvalSubqueryExec::try_new(input.unwrap()).unwrap();
     let context = context(8192, usize::MAX);
-    let mut stream = exec(&inner_result(10, 20))
-        .execute(0, Arc::clone(&context))
-        .unwrap();
-    let copy = stream.next().await.unwrap().unwrap();
-    let left = reserved(&context);
-    assert!(left >= held && left < held + copy.get_array_memory_size() / 2);
+    let mut stream = exec.execute(0, Arc::clone(&context)).unwrap();
+    stream.next().await.unwrap().unwrap();
+    assert!(reserved(&context) > 500 * 1000);
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    assert_eq!(reserved(&context), 0);
+}
+
+/// A batch built here is a second copy of its samples until it leaves, when
+/// the reader charges it.
+#[tokio::test]
+async fn the_copy_is_charged_until_it_leaves() {
+    let batches = inner_result(10, 20);
+    let samples = 10 * 20 * 100 * 16;
+    let exec = exec(&batches);
+    let context = context(8192, usize::MAX);
+    let mut stream = exec.execute(0, Arc::clone(&context)).unwrap();
+    stream.next().await.unwrap().unwrap();
+    let peak = exec.metrics().unwrap().sum_by_name("peak_mem_used");
+    assert!(peak.unwrap().as_usize() >= 2 * samples);
+    assert!(reserved(&context) < samples / 2);
 }
 
 /// A batch whose vectors have room for four times its samples.
@@ -563,13 +696,13 @@ fn a_batch_is_held_without_its_spare_capacity() {
     assert!((16 * samples..20 * samples).contains(&reserved(&context)));
     let peak = metrics.clone_inner().sum_by_name("peak_mem_used").unwrap();
     assert!(peak.as_usize() >= bytes + 8 * samples);
-    assert_eq!(samples_of(&inner.batches[0].0, 0).0.len(), samples);
+    assert_eq!(samples_of(&inner.batches[0].samples, 0).0.len(), samples);
 }
 
-/// The records of the rows count from the batch they arrive in, not only once
-/// the input is complete.
+/// What says where a row belongs is charged from the batch it arrives in, not
+/// only once the input is complete.
 #[test]
-fn the_row_records_are_charged_while_the_input_arrives() {
+fn the_index_of_the_rows_is_charged() {
     let context = context(8192, usize::MAX);
     let one = Series::new(&[], vec![0], vec![1.0]).unwrap();
     let block = Block {
@@ -578,10 +711,20 @@ fn the_row_records_are_charged_while_the_input_arrives() {
     };
     let one = series::encode(&[], &[one], block).unwrap();
     let rows = datafusion::arrow::compute::concat_batches(&one.schema(), &vec![one; 500]).unwrap();
-    let held = rows.get_array_memory_size();
-    let (mut inner, _) = inner(&context, &rows.schema());
-    inner.push(rows).unwrap();
-    assert!(reserved(&context) >= held + 500 * size_of::<Row>());
+    let (mut inner, metrics) = inner(&context, &rows.schema());
+    inner.push(rows.clone()).unwrap();
+    let samples = rows.column(1).get_array_memory_size();
+    // The series of each row, twice: as interned, and kept.
+    let arriving = 500 * (size_of::<usize>() + size_of::<u32>());
+    assert!(reserved(&context) >= samples + arriving);
+    let before = reserved(&context);
+    inner.memory.peak.set(0);
+    let series = inner.into_series(rows.schema(), 8192).unwrap();
+    assert!(reserved(&context) >= samples + 500 * size_of::<(u32, u32)>());
+    drop(series);
+    // It is built while all of the rest is still held.
+    let peak = metrics.clone_inner().sum_by_name("peak_mem_used").unwrap();
+    assert!(peak.as_usize() >= before + Order::bytes(1, 500));
 }
 
 #[test]
