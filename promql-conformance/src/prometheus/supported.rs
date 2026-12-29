@@ -53,7 +53,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::run::{Outcome, Verdict};
-use super::script::corpus_dir;
 
 /// The generated file, next to the corpus it describes.
 pub const FILE_NAME: &str = "SUPPORTED.toml";
@@ -64,8 +63,9 @@ pub const BLESS_ENV: &str = "PROMQL_PROMQLTEST_BLESS";
 /// The only keyword a batch may be spelled with.
 const ALL: &str = "all";
 
-pub fn path() -> PathBuf {
-    corpus_dir().join(FILE_NAME)
+/// The allowlist of the corpus in `dir`.
+pub fn path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
 }
 
 pub fn bless_requested() -> bool {
@@ -325,13 +325,14 @@ pub enum Violation {
 }
 
 impl Violation {
-    /// The trial name this reports under.
-    pub fn trial_name(&self) -> String {
+    /// The trial name this reports under. `prefix` names the corpus, as on
+    /// the corpus's passing trials.
+    pub fn trial_name(&self, prefix: &str) -> String {
         match self {
             Violation::Regressed { file, id, .. }
             | Violation::Unlisted { file, id }
-            | Violation::Orphaned { file, id } => format!("SUPPORTED {file}/{id}"),
-            Violation::MissingFile { file, .. } => format!("SUPPORTED {file}/*"),
+            | Violation::Orphaned { file, id } => format!("SUPPORTED {prefix}{file}/{id}"),
+            Violation::MissingFile { file, .. } => format!("SUPPORTED {prefix}{file}/*"),
         }
     }
 }
