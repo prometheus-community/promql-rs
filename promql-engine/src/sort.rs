@@ -342,7 +342,7 @@ mod tests {
         start_ms: 0,
         end_ms: 0,
         step_ms: 30_000,
-        lookback_ms: 300_000,
+        lookback: Some(std::time::Duration::from_millis(300_000)),
     };
 
     fn key(s: &str) -> Vec<u8> {
@@ -547,16 +547,9 @@ mod tests {
         // and so cannot be told to use more than one partition. Register the
         // same evaluation extension planner while keeping this test's parallelism.
         let (partitions, rendered, values) = rt.block_on(async {
-            let plan = crate::plan::plan(
-                &ctx.state(),
-                &source,
-                &expr,
-                &INSTANT,
-                std::time::Duration::ZERO,
-                true,
-            )
-            .await
-            .expect("the query plans");
+            let plan = crate::plan::plan(&ctx.state(), &source, &expr, &INSTANT, None, true)
+                .await
+                .expect("the query plans");
             let physical = ctx
                 .state()
                 .create_physical_plan(&plan)

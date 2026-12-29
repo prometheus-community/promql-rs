@@ -568,51 +568,50 @@ async fn instant_matrix_and_scalar_accept_sliced_reordered_sources_with_metadata
 }
 
 /// `newQuery` (`engine.go`) takes the lookback of the query, else that of
-/// the engine, which is 5m if not set. The last sample is at 20ms; Go's
-/// engine gives these answers.
+/// the engine, which is 5m if not set, and zero is not set. One below the
+/// millisecond is no milliseconds. The last sample is at 20ms; Go's engine
+/// gives these answers.
 #[tokio::test]
 async fn the_lookback_is_that_of_the_query_then_of_the_engine() {
     let line = load(&["x 0+1x20"]);
     let source = MemorySeriesSource::from_descriptions(&line, 0.001);
-    for (engine_ms, query_ms, at_ms, found) in [
-        (0, 0, 26, true),
-        (0, 6, 25, true),
-        (0, 6, 26, false),
-        (5, 0, 24, true),
-        (5, 0, 25, false),
-        (5, -1, 25, false),
-        (5, 6, 25, true),
-        (5, 6, 26, false),
+    for (engine_us, query_us, at_ms, found) in [
+        (None, None, 26, true),
+        (Some(0), Some(0), 26, true),
+        (None, Some(6_000), 25, true),
+        (None, Some(6_000), 26, false),
+        (None, Some(500), 20, false),
+        (Some(5_000), None, 24, true),
+        (Some(5_000), None, 25, false),
+        (Some(5_000), Some(0), 25, false),
+        (Some(5_000), Some(6_000), 25, true),
+        (Some(5_000), Some(6_000), 26, false),
+        (Some(1_500), None, 20, true),
+        (Some(1_500), None, 21, false),
+        (Some(500), None, 20, false),
     ] {
-        let case = format!("engine {engine_ms}ms, query {query_ms}ms, at {at_ms}ms");
-        let lookback = Duration::from_millis(engine_ms);
-        let engine = Engine::with_options(EngineOptions::new().with_lookback_delta(lookback));
-        let instant = InstantQuery {
-            lookback_ms: query_ms,
-            ..InstantQuery::new(at_ms)
-        };
+        let case = format!("engine {engine_us:?}us, query {query_us:?}us, at {at_ms}ms");
+        let mut options = EngineOptions::new();
+        let mut instant = InstantQuery::new(at_ms);
+        // `new` has to leave the lookback to the engine.
+        let mut range = RangeQuery::new(at_ms, at_ms, 1);
+        if let Some(us) = engine_us {
+            options = options.with_lookback_delta(Duration::from_micros(us));
+        }
+        if let Some(us) = query_us {
+            instant = instant.with_lookback(Duration::from_micros(us));
+            range = range.with_lookback(Duration::from_micros(us));
+        }
+        let engine = Engine::with_options(options);
         let answer = engine.instant_query_async(&source, "x", instant).await;
         let InstantResult::Vector(batches) = answer.unwrap() else {
             panic!("{case}: not a vector")
         };
-        assert_eq!(
-            series::decode(&batches).unwrap().len(),
-            found as usize,
-            "{case}"
-        );
-        let range = RangeQuery {
-            lookback_ms: query_ms,
-            ..RangeQuery::new(at_ms, at_ms, 1)
-        };
-        let batches = engine
-            .range_query_async(&source, "x", &range)
-            .await
-            .unwrap();
-        assert_eq!(
-            series::decode(&batches).unwrap().len(),
-            found as usize,
-            "{case}"
-        );
+        let vector = series::decode(&batches).unwrap();
+        assert_eq!(vector.len(), found as usize, "{case}");
+        let answer = engine.range_query_async(&source, "x", &range).await;
+        let matrix = series::decode(&answer.unwrap()).unwrap();
+        assert_eq!(matrix.len(), found as usize, "{case}");
     }
 }
 

@@ -12,7 +12,7 @@ const INSTANT: RangeQuery = RangeQuery {
     start_ms: 0,
     end_ms: 0,
     step_ms: 30_000,
-    lookback_ms: 300_000,
+    lookback: Some(std::time::Duration::from_millis(300_000)),
 };
 
 /// `sort_by_label` and `sort_by_label_desc` are experimental functions.

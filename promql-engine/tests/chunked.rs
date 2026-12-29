@@ -326,7 +326,7 @@ fn anchored_and_smoothed_read_across_chunks_and_blocks() {
     // A lookback of 1m keeps the reach shorter than the data, so steps
     // near both ends of the series see only one side of it.
     let range = RangeQuery {
-        lookback_ms: 60_000,
+        lookback: Some(std::time::Duration::from_millis(60_000)),
         ..RangeQuery::new(0, 600_000, 30_000)
     };
     for q in queries {

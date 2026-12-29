@@ -97,9 +97,10 @@ pub struct RangeQuery {
     pub start_ms: i64,
     pub end_ms: i64,
     pub step_ms: i64,
-    /// The lookback of this query. Zero or less takes the engine's,
-    /// [`EngineOptions::lookback_delta`](crate::EngineOptions::lookback_delta).
-    pub lookback_ms: i64,
+    /// The lookback of this query. `None` takes the engine's,
+    /// [`EngineOptions::lookback_delta`](crate::EngineOptions::lookback_delta),
+    /// and so does zero, as in Prometheus.
+    pub lookback: Option<Duration>,
 }
 
 impl RangeQuery {
@@ -111,26 +112,39 @@ impl RangeQuery {
             start_ms,
             end_ms,
             step_ms,
-            lookback_ms: 0,
+            lookback: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_lookback(mut self, lookback: Duration) -> Self {
+        self.lookback = Some(lookback);
+        self
     }
 }
 
 /// The instant a query is evaluated at. The methods that take one accept a
 /// bare timestamp in milliseconds too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InstantQuery {
     pub at_ms: i64,
-    /// As [`RangeQuery::lookback_ms`].
-    pub lookback_ms: i64,
+    /// As [`RangeQuery::lookback`].
+    pub lookback: Option<Duration>,
 }
 
 impl InstantQuery {
     pub fn new(at_ms: i64) -> Self {
         Self {
             at_ms,
-            lookback_ms: 0,
+            lookback: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_lookback(mut self, lookback: Duration) -> Self {
+        self.lookback = Some(lookback);
+        self
     }
 }
 
@@ -140,19 +154,23 @@ impl From<i64> for InstantQuery {
     }
 }
 
-/// `NewEngine`'s `LookbackDelta`, where zero is the default. One too long
-/// for an `i64` is left for [`check_time_bound`] to refuse.
-fn engine_lookback_ms(lookback_delta: Duration) -> i64 {
-    let lookback = match lookback_delta.is_zero() {
-        true => RangeQuery::DEFAULT_LOOKBACK,
-        false => lookback_delta,
-    };
+/// The lookback of `newQuery` and `NewEngine` (`engine.go`): that of the
+/// query, else that of the engine, else the default, where zero is as good as
+/// none. One below the millisecond becomes no milliseconds, which finds
+/// nothing, and not the next in line. One too long for an `i64` is left for
+/// [`check_time_bound`] to refuse.
+fn lookback_ms(query: Option<Duration>, engine: Option<Duration>) -> i64 {
+    let set = |lookback: &Duration| !lookback.is_zero();
+    let lookback = query
+        .filter(set)
+        .or(engine.filter(set))
+        .unwrap_or(RangeQuery::DEFAULT_LOOKBACK);
     i64::try_from(lookback.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Checks the caller's range and returns it with the lookback resolved.
+/// Checks the caller's range and returns its lookback in milliseconds.
 ///
-/// The bound on `start_ms`, `end_ms` and `lookback_ms` is what keeps the
+/// The bound on `start_ms`, `end_ms` and the lookback is what keeps the
 /// kernels' `step - offset_ms - window_ms` (`selector.rs`, `buffer.rs`,
 /// `range.rs`) and `select_range` inside an `i64`: a step lies in
 /// `[start, end]` or is the `@` time, and each of the three terms is at most
@@ -162,7 +180,7 @@ fn engine_lookback_ms(lookback_delta: Duration) -> i64 {
 /// per-selector `@`, offset and range checks use the same bound, so the
 /// terms compose. The kernels saturate or wrap rather than fail, which
 /// would turn an out-of-range query into an empty result.
-fn validate(query: &RangeQuery, lookback_delta: Duration) -> Result<RangeQuery, EngineError> {
+fn validate(query: &RangeQuery, lookback_delta: Option<Duration>) -> Result<i64, EngineError> {
     if query.step_ms <= 0 {
         return Err(EngineError::Query(format!(
             "step must be positive, got {}ms",
@@ -179,15 +197,9 @@ fn validate(query: &RangeQuery, lookback_delta: Duration) -> Result<RangeQuery, 
     }
     check_time_bound("the start", query.start_ms)?;
     check_time_bound("the end", query.end_ms)?;
-    let mut query = *query;
-    // Ports `Engine.NewRangeQuery` (`engine.go`): `lookbackDelta <= 0`
-    // takes the engine's value. Zero would otherwise give every selector
-    // an empty window and no rows.
-    if query.lookback_ms <= 0 {
-        query.lookback_ms = engine_lookback_ms(lookback_delta);
-    }
-    check_time_bound("the lookback", query.lookback_ms)?;
-    Ok(query)
+    let lookback_ms = lookback_ms(query.lookback, lookback_delta);
+    check_time_bound("the lookback", lookback_ms)?;
+    Ok(lookback_ms)
 }
 
 /// Plan `expr` as `NewRangeQuery` (`promql/engine.go` at 83962c35)
@@ -198,12 +210,12 @@ pub async fn plan(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
-    lookback_delta: Duration,
+    lookback_delta: Option<Duration>,
     delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // Every query comes through here, so this covers a `RangeQuery` built
     // as a struct literal as well as through `new`.
-    let query = &validate(query, lookback_delta)?;
+    let lookback_ms = validate(query, lookback_delta)?;
     check_expr(expr)?;
     // `NewRangeQuery` refuses every expression type but these two. A
     // string and a range vector are answered only by an instant query,
@@ -216,7 +228,15 @@ pub async fn plan(
             typ.as_str()
         )));
     }
-    plan_grid(state, source, expr, query, delayed_name_removal).await
+    plan_grid(
+        state,
+        source,
+        expr,
+        query,
+        lookback_ms,
+        delayed_name_removal,
+    )
+    .await
 }
 
 /// Plan `expr` as `execEvalStmt` runs an instant query: a range of one
@@ -227,18 +247,26 @@ pub async fn plan_instant(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: InstantQuery,
-    lookback_delta: Duration,
+    lookback_delta: Option<Duration>,
     delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // The step is nominal: `Grid::new` wants it positive, and with equal
     // bounds nothing reads it but the hint the store hears.
     let range = RangeQuery {
-        lookback_ms: query.lookback_ms,
+        lookback: query.lookback,
         ..RangeQuery::new(query.at_ms, query.at_ms, 1)
     };
-    let query = &validate(&range, lookback_delta)?;
+    let lookback_ms = validate(&range, lookback_delta)?;
     check_expr(expr)?;
-    plan_grid(state, source, expr, query, delayed_name_removal).await
+    plan_grid(
+        state,
+        source,
+        expr,
+        &range,
+        lookback_ms,
+        delayed_name_removal,
+    )
+    .await
 }
 
 async fn plan_grid(
@@ -246,6 +274,7 @@ async fn plan_grid(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
+    lookback_ms: i64,
     delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // `aggregate::Grid` checks the same constant; this half exists so
@@ -264,6 +293,7 @@ async fn plan_grid(
         state,
         source,
         query,
+        lookback_ms,
         root: unwrap_arg(expr),
         selectors: 0,
         stages: 0,
@@ -520,6 +550,7 @@ struct Planner<'a> {
     state: &'a dyn Session,
     source: &'a dyn SeriesSource,
     query: &'a RangeQuery,
+    lookback_ms: i64,
     /// The whole query, parentheses unwrapped.
     root: &'a Expr,
     /// Selectors seen so far; each becomes its own table `selector_N`.
@@ -718,7 +749,7 @@ impl Planner<'_> {
         let (kernel, reach) = if vs.smoothed && pick == selector::Pick::Value {
             let reach = Reach {
                 before_ms: 0,
-                after_ms: self.query.lookback_ms,
+                after_ms: self.lookback_ms,
             };
             (Kernel::Range(RangeOp::Smooth), reach)
         } else {
@@ -728,7 +759,7 @@ impl Planner<'_> {
             start_ms: self.query.start_ms,
             end_ms: self.query.end_ms,
             step_ms: self.query.step_ms,
-            window_ms: self.query.lookback_ms,
+            window_ms: self.lookback_ms,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
             reach,
@@ -1625,7 +1656,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
-            reach: range_reach(boundary, self.query.lookback_ms),
+            reach: range_reach(boundary, self.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;
@@ -1695,7 +1726,7 @@ impl Planner<'_> {
             window_ms: duration_ms("the range", ms.range_secs)?,
             offset_ms: offset_ms(vs)?,
             at_ms: resolve_at(vs, self.query),
-            reach: range_reach(boundary, self.query.lookback_ms),
+            reach: range_reach(boundary, self.lookback_ms),
         };
         check_selector_bounds(params.at_ms, params.offset_ms)?;
         check_time_bound("the range", params.window_ms)?;
@@ -2058,7 +2089,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, Duration::ZERO, true)
+        plan(&ctx.state(), &source, &expr, &range, None, true)
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
@@ -2071,7 +2102,7 @@ mod tests {
     #[tokio::test]
     async fn anchored_and_smoothed_widen_what_the_store_is_asked_for() {
         let range = RangeQuery {
-            lookback_ms: 60_000,
+            lookback: Some(Duration::from_millis(60_000)),
             ..RangeQuery::new(600_000, 1_200_000, 30_000)
         };
         let span = |h: &SelectHints| (h.start_ms, h.end_ms, h.window_ms, h.range_ms);
@@ -2101,16 +2132,9 @@ mod tests {
         )
         .parse_expr("x[5m] smoothed")
         .expect("query parses");
-        plan_instant(
-            &ctx.state(),
-            &source,
-            &expr,
-            600_000.into(),
-            Duration::ZERO,
-            true,
-        )
-        .await
-        .expect("query plans");
+        plan_instant(&ctx.state(), &source, &expr, 600_000.into(), None, true)
+            .await
+            .expect("query plans");
         let matrix = source.seen.into_inner().unwrap();
         assert_eq!(span(&matrix[0]), (0, 900_000, 900_000, Some(300_000)));
         // `timestamp` reads a smoothed selector as a plain one.
@@ -2137,7 +2161,7 @@ mod tests {
                 &source,
                 &expr,
                 &RangeQuery::new(0, 0, 1000),
-                Duration::ZERO,
+                None,
                 true,
             )
             .await
@@ -2275,7 +2299,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, Duration::ZERO, true).await
+        plan(&ctx.state(), &source, &expr, &range, None, true).await
     }
 
     #[tokio::test]

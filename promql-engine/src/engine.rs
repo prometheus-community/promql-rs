@@ -61,9 +61,10 @@ pub struct EngineOptions {
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
     /// Upstream's `LookbackDelta` (`--query.lookback-delta`): how far back
-    /// an instant selector looks for a sample. Zero is upstream's default,
-    /// [`RangeQuery::DEFAULT_LOOKBACK`]. A query can set its own.
-    pub lookback_delta: Duration,
+    /// an instant selector looks for a sample. `None` is upstream's default,
+    /// [`RangeQuery::DEFAULT_LOOKBACK`], and so is zero. A query can set its
+    /// own.
+    pub lookback_delta: Option<Duration>,
 }
 
 impl EngineOptions {
@@ -87,7 +88,7 @@ impl EngineOptions {
     }
 
     pub fn with_lookback_delta(mut self, lookback_delta: Duration) -> Self {
-        self.lookback_delta = lookback_delta;
+        self.lookback_delta = Some(lookback_delta);
         self
     }
 }
