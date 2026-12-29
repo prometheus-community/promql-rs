@@ -37,10 +37,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::catalog::Session;
-use datafusion::common::{Column, ScalarValue};
+use datafusion::common::{Column, DFSchema, ScalarValue};
 use datafusion::datasource::{provider_as_source, MemTable};
 use datafusion::functions::string::expr_fn::concat_ws;
-use datafusion::logical_expr::{col, lit, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{col, lit, EmptyRelation, LogicalPlan, LogicalPlanBuilder};
 use promql_parser::ast::{
     AggregateExpr, AtModifier, BinaryExpr, Call, Expr, MatrixSelector, SubqueryExpr, UnaryExpr,
     VectorMatchCardinality, VectorSelector,
@@ -66,6 +66,7 @@ use crate::series_eval::SeriesEval;
 use crate::sort;
 use crate::source::{Grouping, SelectHints, SelectorTable, SeriesSource};
 use crate::subquery;
+use crate::subquery::eval::EvalSubquery;
 use crate::to_scalar;
 use crate::value_type::{value_type, ValueType};
 use crate::{scalar, series};
@@ -662,6 +663,11 @@ impl Planner<'_> {
                     label_names: Vec::new(),
                     marked: false,
                 }),
+                // Every other place the type check lets one through is the
+                // argument of a range function.
+                Expr::Subquery(_) => Err(EngineError::Unsupported(
+                    "a subquery as the whole query".into(),
+                )),
                 other => Err(EngineError::Unsupported(describe(other))),
             }
         })
@@ -830,6 +836,11 @@ impl Planner<'_> {
             // Not a safe function for either modifier, which upstream
             // checks before it evaluates any matrix argument.
             check_range_modifiers(call)?;
+            if matches!(unwrap_arg(&call.args[0]), Expr::Subquery(_)) {
+                return Err(EngineError::Unsupported(
+                    "the absent_over_time function over a subquery".into(),
+                ));
+            }
             let input = self
                 .range_over(
                     call,
@@ -1595,21 +1606,7 @@ impl Planner<'_> {
                         )))
                     }
                 },
-                Expr::Subquery(sq) => {
-                    // Nothing evaluates a subquery yet, so it is refused
-                    // before the store does any work for it. Unit tests plan
-                    // it to check its grid.
-                    if cfg!(test) {
-                        // `extractFuncFromPath` looks through a subquery, so
-                        // the selector in `rate(x[5m:1m])` hears `rate`.
-                        let above = Above {
-                            func: Some(name),
-                            ..above
-                        };
-                        self.subquery(sq, above).await?;
-                    }
-                    return Err(EngineError::Unsupported("a subquery".into()));
-                }
+                Expr::Subquery(sq) => return self.range_over_subquery(sq, op, name, above).await,
                 other => {
                     return Err(EngineError::Unsupported(format!(
                         "the {name} function over {}",
@@ -1675,18 +1672,40 @@ impl Planner<'_> {
             },
         );
         let (builder, input_names) = self.scan(vs, hints).await?;
-        let drops_metric_name = op.drops_metric_name();
-        let eval = SeriesEval::try_new(builder.build()?, Kernel::Range(op), params)?.into_plan();
-        let builder = LogicalPlanBuilder::from(eval);
-        if !drops_metric_name {
-            return Ok(Planned {
-                plan: builder.project(canonical(col(LABELS)))?.build()?,
+        self.range_rows(
+            Planned {
+                plan: builder.build()?,
                 label_names: input_names,
                 marked: false,
+            },
+            op,
+            params,
+            above,
+        )
+    }
+
+    /// `op` over the raw series of `input`, one row per series and block.
+    fn range_rows(
+        &self,
+        input: Planned,
+        op: RangeOp,
+        params: Params,
+        above: Above<'_>,
+    ) -> Result<Planned, EngineError> {
+        let drops_metric_name = op.drops_metric_name();
+        let eval = SeriesEval::try_new(input.plan, Kernel::Range(op), params)?.into_plan();
+        let builder = LogicalPlanBuilder::from(eval);
+        if !drops_metric_name {
+            // What the input asked to drop stays asked for: `last_over_time`
+            // over `rate(x[5m])[1h:]` is still a rate.
+            return Ok(Planned {
+                plan: builder.project(canonical(col(LABELS)))?.build()?,
+                label_names: input.label_names,
+                marked: input.marked,
             });
         }
         let (labels_expr, label_names, marked) =
-            drop_name::mark(&input_names, self.reads(above.reads));
+            drop_name::mark(&input.label_names, self.reads(above.reads));
         let plan = builder
             .project(canonical(labels_expr.alias(LABELS)))?
             .build()?;
@@ -1697,16 +1716,49 @@ impl Planner<'_> {
         })
     }
 
+    /// `op` over the steps of a subquery, as `eval` in Go Prometheus runs a
+    /// matrix function over what `evalSubquery` returns.
+    async fn range_over_subquery(
+        &mut self,
+        sq: &SubqueryExpr,
+        op: RangeOp,
+        name: &str,
+        above: Above<'_>,
+    ) -> Result<Planned, EngineError> {
+        let inside = Above {
+            // `extractFuncFromPath` looks through a subquery, so the selector
+            // in `rate(x[5m:1m])` hears `rate`.
+            func: Some(name),
+            // Every metadata label counts as read: two inner series that
+            // differ only in the name are two series to the function.
+            reads: None,
+            ..above
+        };
+        let Some((inner, window)) = self.subquery(sq, inside).await? else {
+            return Ok(Planned {
+                plan: LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(DFSchema::try_from(series::schema(&[]))?),
+                }),
+                label_names: Vec::new(),
+                marked: false,
+            });
+        };
+        let input = Planned {
+            plan: EvalSubquery::try_new(inner.plan)?.into_plan(),
+            ..inner
+        };
+        self.range_rows(input, op, window, above)
+    }
+
     /// The expression inside `sq` on the subquery's own grid, as
-    /// `runSubquery` in Go Prometheus evaluates it in a child evaluator.
-    ///
-    /// `None` for a grid with no step. Nothing turns the inner rows into
-    /// input for the function over them yet, so the caller drops the plan.
+    /// `runSubquery` in Go Prometheus evaluates it in a child evaluator, and
+    /// the window each outer step reads of it. `None` for a grid with no step.
     async fn subquery(
         &mut self,
         sq: &SubqueryExpr,
         above: Above<'_>,
-    ) -> Result<Option<Planned>, EngineError> {
+    ) -> Result<Option<(Planned, Params)>, EngineError> {
         if sq.range_expr.is_some() || sq.step_expr.is_some() || sq.original_offset_expr.is_some() {
             return Err(EngineError::Unsupported(
                 "a subquery with a duration expression".into(),
@@ -1730,7 +1782,7 @@ impl Planner<'_> {
         let outer = std::mem::replace(&mut self.grid, grid);
         let inner = self.expr(&sq.expr, above).await;
         self.grid = outer;
-        inner.map(Some)
+        Ok(Some((inner?, window)))
     }
 
     /// A range selector as the whole of an instant query: upstream's
@@ -2350,8 +2402,6 @@ mod tests {
         plan(&ctx.state(), &source, &expr, &range, true, NO_STEP).await
     }
 
-    /// Through the planner itself: the query is refused after its first
-    /// subquery, so no hint shows what a node planned next would see.
     #[tokio::test]
     async fn a_subquery_leaves_the_outer_grid_as_it_found_it() {
         let ctx = SessionContext::new();
@@ -2454,7 +2504,7 @@ mod tests {
                 no_step_subquery_interval: NO_STEP,
             };
             let inner = planner.subquery(sq, Above::default()).await.unwrap();
-            let inner = inner.expect("the grid has steps").plan;
+            let inner = inner.expect("the grid has steps").0.plan;
             let batches = ctx.execute_logical_plan(inner).await.unwrap();
             let series = series::decode(&batches.collect().await.unwrap()).unwrap();
             let [series] = &series[..] else {

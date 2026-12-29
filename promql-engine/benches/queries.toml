@@ -64,6 +64,18 @@ expr = "quantile_over_time(0.95, http_requests_total[5m])"
 kernel = 'SeriesEval: quantile_over_time(0.95, samples[5m], '
 
 [[query]]
+name = "subquery"
+expr = "max_over_time(rate(http_requests_total[5m])[1h:5m])"
+kernel = ['SeriesEval: max_over_time(samples[1h], ', 'EvalSubquery', 'SeriesEval: rate(samples[5m], ']
+covers = "every range function over a subquery"
+# What the subquery costs on top of `rate` is this case minus that one.
+
+[[query]]
+name = "subquery_nested"
+expr = "max_over_time(sum_over_time(rate(http_requests_total[5m])[30m:5m])[1h:5m])"
+kernel = ['SeriesEval: max_over_time(samples[1h], ', 'SeriesEval: sum_over_time(samples[30m], ', 'EvalSubquery']
+
+[[query]]
 name = "rate_anchored"
 expr = "rate(http_requests_total[5m] anchored)"
 kernel = 'SeriesEval: rate(samples[5m] anchored, '

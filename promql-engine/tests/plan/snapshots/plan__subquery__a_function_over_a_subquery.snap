@@ -1,0 +1,10 @@
+---
+source: promql-engine/tests/plan/subquery.rs
+expression: "max_over_time(rate(x[5m])[10m:1m])"
+---
+Projection: labels{pod}
+  SeriesEval: max_over_time(samples[10m], 600000..1200000 step 30s) per series per block
+    EvalSubquery
+      Projection: labels{__name__, pod}
+        SeriesEval: rate(samples[5m], 60000..1200000 step 1m) per series per block
+          TableScan: x

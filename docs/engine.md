@@ -87,10 +87,41 @@ A selector inside a subquery asks the store for the range its grid reads. That
 can be narrower than the range Go Prometheus asks for: `getTimeRangesForSelector`
 adds up ranges and offsets without aligning them to a grid.
 
-Subqueries are still refused as unsupported, before the store is asked for the
-series inside them. No operator yet turns the inner rows into the samples the
-function over them reads. Only unit tests plan the inner expression, to check
-its grid.
+The function over the subquery is an ordinary `SeriesEval` on the outer grid.
+`EvalSubquery` (`subquery/eval.rs`, after `evalSubquery` in Go Prometheus) makes
+its input from the inner result. An inner series is one row per store block, in
+any partition, without an ID, and an outer window reaches over those blocks. So
+the operator:
+
+- collects the whole inner result in one partition,
+- gives every full label set an ID,
+- puts the rows of an ID together in time order, still as separate chunks, and
+- stamps them all with one block over all time.
+
+If no label set has two rows, the batches leave as they came, without a copy.
+Otherwise the rows are copied into new batches, one batch at a time. Rows of one
+label set whose times interleave are merged into one row. A time they share is
+the "same labelset" error of Go Prometheus.
+
+This is a pipeline breaker, and its memory grows with inner series × inner
+steps, as in Go Prometheus. It is reserved from the pool and never spilled. The
+unused capacity of a batch is given back before the batch is held. A batch that
+leaves without a copy is released here as the evaluator charges it.
+
+The name of an inner series is kept up to the function over the subquery, even
+if nothing above reads it. With delayed name removal, `rate(a[5m])` and
+`rate(b[5m])` are two series to that function. The per-row mark
+`__promql_drop_name__` is not part of the label set that is compared.
+
+Two series that share a label set and a time once their name is dropped are an
+error in the final result and in the inner result of a subquery. They are not
+checked for in between. Without delayed name removal,
+`sum by (pod) (max_over_time({__name__=~"a|b"}[5m:1m]))` gives an answer where
+Go Prometheus fails, as it already does with a plain `[5m]`.
+
+A subquery with no step answers with no rows, and its inner expression is not
+planned. Still refused: a subquery as the whole query, and `absent_over_time`
+over one.
 
 ## Blocks and transitions
 
