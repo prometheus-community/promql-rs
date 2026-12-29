@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use promql_engine::{Engine, EngineError, MemorySeriesSource, RangeQuery, Series};
-use promql_parser::SeriesDescription;
+use promql_engine::{Engine, EngineError, EngineOptions, MemorySeriesSource, RangeQuery, Series};
+use promql_parser::{ParserOptions, SeriesDescription};
 
 fn load(lines: &[&str]) -> Vec<SeriesDescription> {
     lines
@@ -26,6 +26,17 @@ fn source() -> Arc<MemorySeriesSource> {
 
 fn query(q: &str, range: RangeQuery) -> Vec<Series> {
     let batches = Engine::blocking()
+        .unwrap()
+        .range_query(source().as_ref(), q, &range)
+        .unwrap();
+    promql_engine::series::decode(&batches).unwrap()
+}
+
+/// [`query`] with the experimental functions' gate open.
+fn experimental(q: &str, range: RangeQuery) -> Vec<Series> {
+    let functions = ParserOptions::new().with_experimental_functions(true);
+    let options = EngineOptions::new().with_parser_options(functions);
+    let batches = Engine::blocking_with_options(options)
         .unwrap()
         .range_query(source().as_ref(), q, &range)
         .unwrap();
@@ -90,6 +101,33 @@ fn first_and_last_over_time_keep_the_metric_name() {
         assert_eq!(out[0].timestamps(), [0], "{func}");
         // At t=0 the window holds one sample, so first and last agree.
         assert_eq!(out[0].values(), [1.0], "{func}");
+    }
+}
+
+/// The answer is the sample's own timestamp: neither `offset` nor `@`,
+/// which only move the window, is added back. Unlike `first_over_time` and
+/// `last_over_time` the value is no longer the metric's, so the name goes.
+#[test]
+fn the_ts_of_functions_answer_when_the_sample_was_scraped() {
+    let at = RangeQuery::new(300_000, 300_000, 30_000);
+    for (func, plain, offset) in [
+        ("ts_of_first_over_time", 30.0, 0.0),
+        ("ts_of_last_over_time", 300.0, 240.0),
+        ("ts_of_min_over_time", 30.0, 0.0),
+        ("ts_of_max_over_time", 300.0, 240.0),
+    ] {
+        let out = experimental(&format!("{func}(http_requests_total[5m])"), at);
+        assert_eq!(
+            out[0].labels().collect::<Vec<_>>(),
+            vec![("pod", "envoy-1")],
+            "{func}"
+        );
+        assert_eq!(out[0].timestamps(), [300_000], "{func}");
+        assert_eq!(out[0].values(), [plain], "{func}");
+        for modifier in ["offset 1m", "@ 240"] {
+            let q = format!("{func}(http_requests_total[5m] {modifier})");
+            assert_eq!(experimental(&q, at)[0].values(), [offset], "{q}");
+        }
     }
 }
 
