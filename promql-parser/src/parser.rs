@@ -90,7 +90,10 @@ impl Lexer<LexerTypes> for InjectingLexer<'_, '_, '_> {
             std::iter::once(Ok(Lexeme_::new(self.inject, 0, 0))).chain(
                 self.inner
                     .iter()
-                    .map(move |l| l.map(|l| demote_fill_keyword(input, l))),
+                    // One closure, so the boxed iterator holds `input` once.
+                    .map(move |l| {
+                        l.map(|l| split_bitwise_keyword(input, demote_fill_keyword(input, l)))
+                    }),
             ),
         )
     }
@@ -136,6 +139,26 @@ fn demote_fill_keyword(input: &str, lexeme: Lexeme_) -> Lexeme_ {
         lexeme.span().start(),
         lexeme.span().len(),
     )
+}
+
+/// `lexer.l` matches `bitand`, `bitor` and `bitxor` with one rule, named
+/// `BITAND`: lrlex tries every rule at every token, so a rule for each
+/// keyword is a cost every query pays. The matched text says which of
+/// the three it is, and the grammar still gets upstream's three tokens.
+fn split_bitwise_keyword(input: &str, lexeme: Lexeme_) -> Lexeme_ {
+    if lexeme.tok_id() != start_tokens::BITAND {
+        return lexeme;
+    }
+    let span = lexeme.span();
+    let word = &input[span.start()..span.end()];
+    let tok = if word.eq_ignore_ascii_case("bitor") {
+        start_tokens::BITOR
+    } else if word.eq_ignore_ascii_case("bitxor") {
+        start_tokens::BITXOR
+    } else {
+        return lexeme;
+    };
+    Lexeme_::new(tok, span.start(), span.len())
 }
 
 /// Which `start` alternative the grammar takes, and therefore which
@@ -390,6 +413,34 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The grammar gives the three bitwise tokens the same productions
+    /// and the actions read the operator off the source text, so a wrong
+    /// split shows only here, and in the token id of an error message.
+    #[test]
+    fn bitwise_keywords_lex_to_their_own_tokens() {
+        let input = "bitand BitOr BITXOR bitandx";
+        let lexer = EXPR_LEXER.lexer(input);
+        let injecting = InjectingLexer {
+            inner: &lexer,
+            input,
+            inject: start_tokens::START_EXPRESSION,
+        };
+        let tokens: Vec<u32> = injecting
+            .iter()
+            .map(|l| l.expect("every word lexes").tok_id())
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                start_tokens::START_EXPRESSION,
+                start_tokens::BITAND,
+                start_tokens::BITOR,
+                start_tokens::BITXOR,
+                start_tokens::IDENT,
+            ]
+        );
     }
 
     #[test]

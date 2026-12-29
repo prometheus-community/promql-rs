@@ -125,6 +125,15 @@ kernel = ['promql_elementwise(', 'Utf8(">"), Float64(100)']
 covers = "the other comparisons with a scalar"
 
 [[query]]
+name = "vector_scalar_bitand"
+expr = "http_requests_total bitand 7"
+kernel = ['promql_elementwise(', 'Utf8("bitand"), Float64(7)']
+covers = "bitor, bitxor with a scalar"
+# Not under `vector_scalar`: `*` is an Arrow kernel, and a bitwise operator
+# calls `bitwise` once per sample. The source's values are whole numbers, so
+# every sample is computed and none takes the NaN way out.
+
+[[query]]
 name = "one_to_one"
 expr = "http_requests_total / http_requests_total"
 kernel = ['promql_binary(', 'Utf8("/"), Utf8("")']

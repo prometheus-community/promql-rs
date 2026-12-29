@@ -23,7 +23,7 @@ use benchfmt::{CountingAlloc, Suite};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, ListArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::function::AccumulatorArgs;
@@ -780,7 +780,15 @@ impl BinaryFixture {
         let end_ms = (steps as i64 - 1) * step_ms;
         // Left and right of group `i` are rows `2i` and `2i + 1`. Left
         // ranges over 1..=100 and right sits at 50.5, so a `>` keeps about
-        // half the steps and never ties.
+        // half the steps and never ties. A bitwise operator answers NaN
+        // for a fractional operand (`bitwiseBinop`) and never reaches its
+        // integer arithmetic, so its right side is the mask 7, as in
+        // `ElementwiseBinary`. The other operators keep 50.5 and what
+        // they measure: against 7 a `>` would keep 93 steps of 100.
+        let rhs = match op {
+            BinOp::Bitand | BinOp::Bitor | BinOp::Bitxor => 7.0,
+            _ => 50.5,
+        };
         let rows: Vec<Series> = (0..groups * 2)
             .map(|row| {
                 let (i, right) = (row / 2, row % 2 == 1);
@@ -791,7 +799,7 @@ impl BinaryFixture {
                 let vs = (0..steps)
                     .map(|j| {
                         if right {
-                            50.5
+                            rhs
                         } else {
                             ((i + j) % 100 + 1) as f64
                         }
@@ -831,6 +839,7 @@ impl BinaryFixture {
                 ScalarValue::Int64(Some(0)),
                 ScalarValue::Int64(Some(end_ms)),
                 ScalarValue::Int64(Some(step_ms)),
+                ScalarValue::Boolean(Some(false)),
             ]
             .into_iter()
             .map(|v| Arc::new(Literal::new(v)) as Arc<dyn PhysicalExpr>),
@@ -842,7 +851,9 @@ impl BinaryFixture {
         let udaf = binary::udaf();
         let return_field = Arc::new(Field::new("out", binary::output_type(&names), false));
 
-        // Verify the grid literals produce non-empty output before timing.
+        // Verify the grid literals produce non-empty output before timing,
+        // and that every value is a number: a NaN here is the operator
+        // refusing its operands, and the case would time that refusal.
         let args = AccumulatorArgs {
             return_field: Arc::clone(&return_field),
             schema: &schema,
@@ -859,7 +870,23 @@ impl BinaryFixture {
         let ScalarValue::List(out) = probe.evaluate().unwrap() else {
             panic!("a list of output series")
         };
-        assert!(!out.value(0).is_empty());
+        let answer = out.value(0);
+        assert!(!answer.is_empty());
+        let values = answer
+            .as_struct()
+            .column_by_name(binary::PAIR_SAMPLES)
+            .unwrap()
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .column_by_name(series::VALUE)
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        assert!(
+            values.values().iter().all(|v| !v.is_nan()),
+            "{}: NaN in the probe's output",
+            binary::literal(op, return_bool)
+        );
 
         Self {
             pairs,
@@ -904,6 +931,7 @@ fn register_binary_pairing<'a>(mut suite: Suite<'a>) -> Suite<'a> {
             ("div", BinOp::Div, false),
             ("gtr", BinOp::Gtr, false),
             ("gtr_bool", BinOp::Gtr, true),
+            ("bitand", BinOp::Bitand, false),
         ] {
             suite = suite.bench(
                 format!("BinaryPairing/op={name}/shape={groups}x{steps}"),
@@ -935,6 +963,7 @@ fn register_elementwise_binary<'a>(mut suite: Suite<'a>) -> Suite<'a> {
         ("mul", "*", 2.0),
         ("gtr", ">", 100.0),
         ("gtr_bool", "> bool", 100.0),
+        ("bitand", "bitand", 7.0),
     ] {
         suite = suite.bench(
             format!("ElementwiseBinary/op={name}/shape={rows}x{samples}"),

@@ -8,7 +8,7 @@ PROMQL_PROMQLTEST_BLESS=1 cargo test -p promql-conformance --test promqltest
 
 Nothing here gates CI. This file is the roadmap, and the core line below is the target: it reads 100% when the engine passes every eval that is neither native histograms, subquery nor experimental syntax. An eval is flag-gated if a stock parser refuses its query at a feature gate, or by its file where the grammar has no productions to reach the gate with (`docs/feature-flags.md`, Conformance). An eval is native-histogram if an expected row is a native histogram sample or a selector in its query matches, by its label matchers, a series the active load blocks load with native histogram samples (`{{…}}`, or derived by `load_with_nhcb`). Each eval is in exactly one category, first match wins: flag-gated, native histograms, subquery, core. The category comes from the eval, never from whether it passes, so the denominators hold still.
 
-**Core: 831 of 1056 evals pass (78.7%).**
+**Core: 900 of 1056 evals pass (85.2%).**
 
 - Native histograms: 2 of 876 pass.
 - Subqueries: 0 of 79 pass.
@@ -18,15 +18,15 @@ Nothing here gates CI. This file is the roadmap, and the core line below is the 
   - `promql-extended-range-selectors`: 94 of 153
   - `promql-binop-fill-modifiers`: 44 of 49
 
-All but the flag-gated: **833 of 2011 evals pass** (41.4%).
+All but the flag-gated: **902 of 2011 evals pass** (44.9%).
 
 ## Core evals
 
 | | evals |
 |---|---:|
 | total | 1056 |
-| passing | 831 |
-| not passing | 225 |
+| passing | 900 |
+| not passing | 156 |
 
 The not-passing ones are the missing features and the unattributed failures below. Fixing those is what takes the core to 100%.
 
@@ -37,8 +37,8 @@ Each failing core eval is filed under a missing feature the engine names, or lef
 | failing evals | reason |
 |---:|---|
 | 134 | missing features |
-| 91 | unattributed |
-| 225 | **total** |
+| 22 | unattributed |
+| 156 | **total** |
 
 ## Missing features
 
@@ -69,78 +69,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 - `quantile_over_time(0.5, metric[2m1s:30s] @ 2m) @ 0..90000/30000`
 - `quantile_over_time(0.5, metric[2m1s:30s] @ 2m) @ 0`
 
-### bitwise (69)
-
-- `5 bitand 3 @ 0`
-- `wide_status bitand 4294967296 @ 0`
-- `4294967296 bitand wide_status @ 0`
-- `NaN bitand 1 @ 0`
-- `1 bitand NaN @ 0`
-- `Inf bitand 1 @ 0`
-- `1 bitand -Inf @ 0`
-- `-1 bitand 1 @ 0`
-- `1 bitand -1 @ 0`
-- `1.5 bitand 1 @ 0`
-- `1 bitand 1.5 @ 0`
-- `9007199254740992 bitand 1 @ 0`
-- `1 bitand 9007199254740992 @ 0`
-- `fractional_status bitand 1 @ 0`
-- `5 bitor 3 @ 0`
-- `wide_status bitor 4294967296 @ 0`
-- `4294967296 bitor wide_status @ 0`
-- `NaN bitor 1 @ 0`
-- `1 bitor NaN @ 0`
-- `Inf bitor 1 @ 0`
-- `1 bitor -Inf @ 0`
-- `-1 bitor 1 @ 0`
-- `1 bitor -1 @ 0`
-- `1.5 bitor 1 @ 0`
-- `1 bitor 1.5 @ 0`
-- `9007199254740992 bitor 1 @ 0`
-- `1 bitor 9007199254740992 @ 0`
-- `fractional_status bitor 1 @ 0`
-- `5 bitxor 3 @ 0`
-- `wide_status bitxor 4294967296 @ 0`
-- `4294967296 bitxor wide_status @ 0`
-- `NaN bitxor 1 @ 0`
-- `1 bitxor NaN @ 0`
-- `Inf bitxor 1 @ 0`
-- `1 bitxor -Inf @ 0`
-- `-1 bitxor 1 @ 0`
-- `1 bitxor -1 @ 0`
-- `1.5 bitxor 1 @ 0`
-- `1 bitxor 1.5 @ 0`
-- `9007199254740992 bitxor 1 @ 0`
-- `1 bitxor 9007199254740992 @ 0`
-- `fractional_status bitxor 1 @ 0`
-- `9007199254740991 bitand 4503599627370496 @ 0`
-- `4503599627370496 bitor 4503599627370495 @ 0`
-- `9007199254740991 bitxor 4503599627370496 @ 0`
-- `-0 bitor 1 @ 0`
-- `device_status bitand on(instance) group_left(model) alarm_mask @ 0`
-- `alarm_mask bitor on(instance) group_right(model) device_status @ 0`
-- `device_status bitxor (device_status offset 1m) @ 60000`
-- `1 + 6 bitand 3 * 2 ^ 3 @ 0`
-- `4 bitor 1 bitxor 3 bitand 2 @ 0`
-- `device_status bitand on(instance) group_left(model) alarm_mask @ 0..60000/60000`
-- `alarm_mask bitor on(instance) group_right(model) device_status @ 0..60000/60000`
-- `device_status bitxor 64 @ 0..60000/60000`
-- `status bitand mask @ 0..420000/60000`
-- `mask bitand status @ 0..420000/60000`
-- `status bitor mask @ 0..420000/60000`
-- `mask bitor status @ 0..420000/60000`
-- `status bitxor mask @ 0..420000/60000`
-- `mask bitxor status @ 0..420000/60000`
-- `status bitand 3 @ 0`
-- `3 bitand status @ 0`
-- `status bitand mask @ 0`
-- `status bitor 3 @ 0`
-- `3 bitor status @ 0`
-- `status bitor mask @ 0`
-- `status bitxor 3 @ 0`
-- `3 bitxor status @ 0`
-- `status bitxor mask @ 0`
-
 ### start_timestamps (14)
 
 - `increase(cumulative[5m]) @ 420000..900000/60000`
@@ -163,6 +91,7 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | file | evals | native histograms | subquery | flag-gated | passing | passing core | |
 |---|---:|---:|---:|---:|---:|---:|---|
 | operators | 214 | 72 | 0 | 0 | 144 (67%) | 142 of 142 (100%) | core green |
+| bitwise | 87 | 18 | 0 | 0 | 69 (79%) | 69 of 69 (100%) | core green |
 | extended_vectors | 35 | 4 | 0 | 139 | 31 (89%) | 31 of 31 (100%) | core green |
 | selectors | 31 | 0 | 0 | 0 | 31 (100%) | 31 of 31 (100%) | core green |
 | unquoted_utf8_names | 27 | 0 | 0 | 0 | 27 (100%) | 27 of 27 (100%) | core green |
@@ -180,7 +109,6 @@ Core evals the engine does not name a missing feature for: wrong results, panics
 | at_modifier | 77 | 0 | 31 | 1 | 38 (49%) | 38 of 46 (83%) |  |
 | aggregators | 165 | 35 | 0 | 2 | 93 (56%) | 93 of 130 (72%) |  |
 | histograms | 176 | 87 | 0 | 19 | 8 (5%) | 8 of 89 (9%) |  |
-| bitwise | 87 | 18 | 0 | 0 | 0 (0%) | 0 of 69 (0%) |  |
 | start_timestamps | 24 | 8 | 2 | 16 | 0 (0%) | 0 of 14 (0%) |  |
 | native_histograms | 550 | 541 | 0 | 7 | 0 (0%) | 0 of 9 (0%) |  |
 | info | 0 | 0 | 0 | 70 | 0 (0%) | 0 of 0 (0%) | no core evals |

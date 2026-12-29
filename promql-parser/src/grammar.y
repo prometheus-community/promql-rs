@@ -63,9 +63,9 @@ aggregate_modifier -> Result<(bool, Vec<String>), ()>:
 binary_expr -> Result<Expr, ()>:
     expr 'ADD' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'ATAN2' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
-  | expr 'BITAND' bin_modifier expr { Err(()) }
-  | expr 'BITOR' bin_modifier expr { Err(()) }
-  | expr 'BITXOR' bin_modifier expr { Err(()) }
+  | expr 'BITAND' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
+  | expr 'BITOR' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
+  | expr 'BITXOR' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'DIV' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'EQLC' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }
   | expr 'GTE' bin_modifier expr { actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4) }

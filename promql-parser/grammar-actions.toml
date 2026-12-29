@@ -267,6 +267,21 @@ action = "actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4)"
 
 [[actions]]
 rule = "binary_expr"
+alt = "expr BITAND bin_modifier expr"
+action = "actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4)"
+
+[[actions]]
+rule = "binary_expr"
+alt = "expr BITOR bin_modifier expr"
+action = "actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4)"
+
+[[actions]]
+rule = "binary_expr"
+alt = "expr BITXOR bin_modifier expr"
+action = "actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4)"
+
+[[actions]]
+rule = "binary_expr"
 alt = "expr LAND bin_modifier expr"
 action = "actions::binary($lexer, p, $2.map_err(|_| ())?, $3, $1, $4)"
 

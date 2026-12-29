@@ -866,6 +866,9 @@ fn keyword(lower: &str) -> Option<ItemType> {
         "or" => ItemType::Lor,
         "unless" => ItemType::Lunless,
         "atan2" => ItemType::Atan2,
+        "bitand" => ItemType::Bitand,
+        "bitor" => ItemType::Bitor,
+        "bitxor" => ItemType::Bitxor,
         // Aggregators
         "sum" => ItemType::Sum,
         "avg" => ItemType::Avg,
