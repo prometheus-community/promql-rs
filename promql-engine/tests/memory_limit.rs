@@ -149,3 +149,53 @@ async fn every_kind_of_query_has_the_limit() {
     let prepared = engine.prepare_async(&source, QUERY, &range).await.unwrap();
     refused(engine.execute_async(&prepared).await.map(drop));
 }
+
+/// Counts the selections made in a session with `runtime`, and the others.
+#[derive(Debug)]
+struct SeesRuntime {
+    inner: MemorySeriesSource,
+    runtime: Arc<RuntimeEnv>,
+    same: AtomicUsize,
+    other: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl promql_engine::SeriesSource for SeesRuntime {
+    async fn select(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        matchers: &[promql_parser::ast::LabelMatcher],
+        hints: promql_engine::SelectHints,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let seen = match Arc::ptr_eq(state.runtime_env(), &self.runtime) {
+            true => &self.same,
+            false => &self.other,
+        };
+        seen.fetch_add(1, Ordering::Relaxed);
+        self.inner.select(state, matchers, hints).await
+    }
+}
+
+/// A source can look its object store up in the runtime.
+#[tokio::test]
+async fn a_source_selects_in_the_runtime_of_the_caller() {
+    let runtime = runtime(64 << 20);
+    let engine = {
+        let execution = ExecutionOptions::new().with_runtime_env(Arc::clone(&runtime));
+        Engine::with_options(EngineOptions::new().with_execution_options(execution))
+    };
+    let source = SeesRuntime {
+        inner: source(),
+        runtime,
+        same: AtomicUsize::new(0),
+        other: AtomicUsize::new(0),
+    };
+    let range = range();
+    let answer = engine.range_query_async(&source, QUERY, &range).await;
+    answer.unwrap();
+    let answer = engine.instant_query_async(&source, QUERY, 900_000).await;
+    answer.unwrap();
+    engine.prepare_async(&source, QUERY, &range).await.unwrap();
+    let seen = [&source.same, &source.other].map(|n| n.load(Ordering::Relaxed));
+    assert_eq!(seen, [3, 0]);
+}
