@@ -108,15 +108,17 @@ mod tests {
 
     /// The table is the part that can silently drift from upstream, so
     /// it is enumerated rather than spot-checked: every scalar-returning
-    /// function in `functions.go` at 83962c35, and a sample of the
+    /// function in `functions.go` at ccdfcea8, and a sample of the
     /// vector-returning ones that look like they might not be.
     ///
     /// `start`, `end`, `range` and `step` are the experimental duration
-    /// functions; they count because the corpus parses with experimental
-    /// functions enabled.
+    /// functions, and `max_of` and `min_of` are experimental too; they
+    /// count because the corpus parses with experimental functions enabled.
     #[test]
     fn exactly_the_scalar_returning_functions_are_scalar() {
-        for name in ["end", "pi", "range", "scalar", "start", "step", "time"] {
+        for name in [
+            "end", "max_of", "min_of", "pi", "range", "scalar", "start", "step", "time",
+        ] {
             assert_eq!(
                 function_return_type(name),
                 ValueType::Scalar,
