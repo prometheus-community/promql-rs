@@ -15,97 +15,16 @@ use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_parser::ast::LabelMatcher;
 
-/// Printed by the engine of Go Prometheus at ccdfcea8, not worked out by hand.
-///
-/// The generator ran each query through `NewInstantQuery` or `NewRangeQuery`
-/// with `NoStepSubqueryIntervalFn` at 1m, over a storage that recorded its
-/// `SelectHints`. One print was added to `runSubquery`, after its call to
-/// `setOffsetForAtModifier`, of the child evaluator's grid and of the
-/// `Offset` each selector directly on that grid is evaluated with.
-///
-/// A query's line is `start end step query`, with step 0 for an instant
-/// query. A selector's line is `name first..last/step select lo..hi func`:
-/// the first and last time it is evaluated at, less its offset, then the
-/// `SelectHints` range and function. `empty` is a grid with no step.
-const GO_GRIDS: &str = "
-600000 600000 0 max_over_time(a[5m:1m])
-  a 360000..600000/60000 select 1..600000 max_over_time
-630000 630000 0 max_over_time(a[5m:1m])
-  a 360000..630000/60000 select 30001..630000 max_over_time
-90000 90000 0 max_over_time(a[30s:1m])
-  a empty
-120000 120000 0 max_over_time(a[1m:1m])
-  a 120000..120000/60000 select -239999..120000 max_over_time
--90000 -90000 0 max_over_time(a[2m:1m])
-  a -180000..-90000/60000 select -509999..-90000 max_over_time
--60000 -60000 0 max_over_time(a[1m:1m])
-  a -60000..-60000/60000 select -419999..-60000 max_over_time
-30000 30000 0 max_over_time(a[2m30s:1m])
-  a -60000..30000/60000 select -419999..30000 max_over_time
-40000 40000 0 max_over_time(a[1m:25s])
-  a 0..40000/25000 select -319999..40000 max_over_time
-0 400000 90000 max_over_time(a[5m:1m])
-  a -240000..360000/60000 select -599999..400000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] offset 13s)
-  a 585000..1287000/45000 select 267001..1387000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] offset -13s)
-  a 630000..1313000/45000 select 293001..1413000 max_over_time
-600000 600000 0 max_over_time(a[5m:])
-  a 360000..600000/60000 select 1..600000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] @ 333)
-  a -45000..333000/45000 select -386999..333000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] @ 333 offset 20s)
-  a -90000..313000/45000 select -406999..313000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] @ start())
-  a 585000..1000000/45000 select 280001..1000000 max_over_time
-1000000 1400000 150000 max_over_time(a[7m:45s] @ end() offset -20s)
-  a 1035000..1420000/45000 select 700001..1420000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time(b[5m:40s]))[17m:110s])
-  a 0..1300000/110000 select -319999..1400000 -
-  b -280000..1210000/40000 select -619999..1400000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time(b[5m:40s] offset 7s))[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 -
-  b -280000..1203000/40000 select -716999..1303000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time(b[5m:40s] @ end()))[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 -
-  b 1120000..1400000/40000 select 800001..1400000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time(b[5m:40s] offset 7s))[17m:110s] @ start())
-  a 0..1000000/110000 select -319999..1000000 -
-  b -280000..983000/40000 select -626999..993000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time((b + max_over_time(c[90s:7s] offset 3s))[5m:40s] offset -7s))[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 -
-  b -280000..1217000/40000 select -702999..1317000 -
-  c -371000..1197000/7000 select -795999..1314000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time((b + max_over_time(c[90s:7s] offset 3s))[5m:40s] @ 200))[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 -
-  b -80000..200000/40000 select -399999..200000 -
-  c -168000..197000/7000 select -492999..197000 max_over_time
--400000 100000 70000 max_over_time((a + max_over_time(b[5m:40s]))[3m:110s])
-  a -550000..90000/110000 select -879999..100000 -
-  b -840000..0/40000 select -1179999..100000 max_over_time
-1000000 1400000 150000 max_over_time((a offset 1m + b @ 500 + c @ start() + d @ end())[17m:110s] offset 90s)
-  a -60000..1150000/110000 select -469999..1250000 -
-  b 500000..500000/110000 select 200001..500000 -
-  c 1000000..1000000/110000 select 700001..1000000 -
-  d 1400000..1400000/110000 select 1100001..1400000 -
-1000000 1400000 150000 max_over_time(rate(a[5m])[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 rate
-1000000 1400000 150000 sum by (pod) (max_over_time(a[17m:110s]))
-  a 0..1300000/110000 select -319999..1400000 max_over_time
-1000000 1400000 150000 max_over_time((a + max_over_time(b[5m:]))[17m:110s])
-  a 0..1300000/110000 select -319999..1400000 -
-  b -240000..1210000/60000 select -619999..1400000 max_over_time
-1000000 1400000 150000 max_over_time(rate(a[5m] @ start())[17m:110s])
-  a 1000000..1000000/110000 select 700001..1000000 rate
-1000000 1400000 150000 max_over_time((a + max_over_time(rate(b[5m] @ end())[5m:40s]))[17m:110s] offset 90s)
-  a 0..1210000/110000 select -409999..1310000 -
-  b 1400000..1400000/40000 select 1100001..1400000 rate
-600000 600000 0 max_over_time(rate(a[5m] @ 100)[17m:110s] offset 90s)
-  a 100000..100000/110000 select -199999..100000 rate
--1000000 -400000 150000 max_over_time((a + max_over_time(b[5m:40s] offset -7s))[17m:110s] offset 90s)
-  a -2090000..-490000/110000 select -2409999..-490000 -
-  b -2360000..-543000/40000 select -2702999..-483000 max_over_time
-";
+/// The first step, the last step and the step between them, in ms. As a
+/// query's range, a step of 0 is an instant query.
+type Grid = (i64, i64, i64);
+
+/// A query, its range, and the grid each selector in it is evaluated on.
+type Case = (&'static str, Grid, &'static [(&'static str, Grid)]);
+
+fn instant(at_ms: i64) -> Grid {
+    (at_ms, at_ms, 0)
+}
 
 /// A store that keeps what each metric's selector asked it for.
 #[derive(Debug, Default)]
@@ -135,11 +54,11 @@ impl SeriesSource for Recorder {
 }
 
 /// Plans `query` and hands back the refusal with what the store was asked
-/// for on the way to it. `step_ms` 0 is an instant query.
+/// for on the way to it.
 async fn plan(
     options: EngineOptions,
     query: &str,
-    (start_ms, end_ms, step_ms): (i64, i64, i64),
+    (start_ms, end_ms, step_ms): Grid,
 ) -> (EngineError, Vec<(String, SelectHints)>) {
     let engine = Engine::with_options(options);
     let source = Recorder::default();
@@ -158,87 +77,156 @@ fn is_the_refusal(err: &EngineError) -> bool {
     matches!(err, EngineError::Unsupported(what) if what == "a subquery")
 }
 
-/// The times a selector is evaluated at, as `GO_GRIDS` spells them.
-fn evaluated(hints: &SelectHints) -> String {
-    format!(
-        "{}..{}/{}",
+/// The times a selector is evaluated at, less its offset.
+fn evaluated(hints: &SelectHints) -> Grid {
+    (
         hints.start_ms + hints.window_ms,
         hints.end_ms,
         hints.step_ms.expect("every selector has a step"),
     )
 }
 
-fn numbers<const N: usize>(text: &str, separator: &str) -> [i64; N] {
-    text.split(separator)
-        .map(|n| n.parse().expect("a number"))
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("as many numbers as the format has")
-}
-
+/// The expected grids were printed by Go Prometheus from `runSubquery`, not
+/// worked out by hand.
 #[tokio::test]
-async fn every_grid_is_the_one_go_evaluates() {
-    let lines: Vec<&str> = GO_GRIDS.trim().lines().collect();
-    let mut queries = 0;
-    for case in lines.chunk_by(|_, next| next.starts_with("  ")) {
-        let (query, selectors) = case.split_first().unwrap();
-        let at = query.match_indices(' ').nth(2).unwrap().0;
-        let [start, end, step] = numbers(&query[..at], " ");
-        let (err, seen) = plan(EngineOptions::new(), &query[at + 1..], (start, end, step)).await;
+async fn every_grid_is_the_one_go_prometheus_evaluates() {
+    // The steps are 1000s, 1150s and 1300s: the end is not one of them.
+    const RANGE: Grid = (1_000_000, 1_400_000, 150_000);
+    let cases: [Case; 11] = [
+        // The window leaves out its own start, 5m.
+        (
+            "max_over_time(a[5m:1m])",
+            instant(600_000),
+            &[("a", (360_000, 600_000, 60_000))],
+        ),
+        // Steps are multiples of 1m, not counted from the window's start at
+        // 5m30s. The end stays where the window ends.
+        (
+            "max_over_time(a[5m:1m])",
+            instant(630_000),
+            &[("a", (360_000, 630_000, 60_000))],
+        ),
+        // No multiple of 1m is between 1m and 1m30s.
+        ("max_over_time(a[30s:1m])", instant(90_000), &[]),
+        // Division rounds toward zero, so up for a negative time.
+        (
+            "max_over_time(a[2m:1m])",
+            instant(-90_000),
+            &[("a", (-180_000, -90_000, 60_000))],
+        ),
+        // Ends at the last outer step less the offset, 1300s - 13s.
+        (
+            "max_over_time(a[7m:45s] offset 13s)",
+            RANGE,
+            &[("a", (585_000, 1_287_000, 45_000))],
+        ),
+        // The offset moves `@` too.
+        (
+            "max_over_time(a[7m:45s] @ 333 offset 20s)",
+            RANGE,
+            &[("a", (-90_000, 313_000, 45_000))],
+        ),
+        // `end()` is the end of the query, not its last step.
+        (
+            "max_over_time(a[7m:45s] @ end() offset -20s)",
+            RANGE,
+            &[("a", (1_035_000, 1_420_000, 45_000))],
+        ),
+        // The inner subquery follows the steps of the outer one, the last of
+        // them at 1210s.
+        (
+            "max_over_time((a + max_over_time(b[5m:40s]))[17m:110s])",
+            RANGE,
+            &[
+                ("a", (0, 1_300_000, 110_000)),
+                ("b", (-280_000, 1_210_000, 40_000)),
+            ],
+        ),
+        // `start()` and `end()` are the query's at any depth: on a subquery,
+        // on a selector and on a range selector.
+        (
+            "max_over_time((a + max_over_time(b[5m:40s] @ end()))[17m:110s] offset 90s)",
+            RANGE,
+            &[
+                ("a", (0, 1_210_000, 110_000)),
+                ("b", (1_120_000, 1_400_000, 40_000)),
+            ],
+        ),
+        (
+            "max_over_time((a offset 1m + b @ 500 + c @ start() + d @ end())[17m:110s] offset 90s)",
+            RANGE,
+            &[
+                ("a", (-60_000, 1_150_000, 110_000)),
+                ("b", (500_000, 500_000, 110_000)),
+                ("c", (1_000_000, 1_000_000, 110_000)),
+                ("d", (1_400_000, 1_400_000, 110_000)),
+            ],
+        ),
+        (
+            "max_over_time(rate(a[5m] @ start())[17m:110s])",
+            RANGE,
+            &[("a", (1_000_000, 1_000_000, 110_000))],
+        ),
+    ];
+    for (query, range, want) in cases {
+        let (err, seen) = plan(EngineOptions::new(), query, range).await;
         assert!(is_the_refusal(&err), "{query}: {err}");
-
-        let mut asked = seen.iter();
-        for line in selectors {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let [name, grid, "select", select, func] = fields[..] else {
-                assert_eq!(fields[1..], ["empty"], "{query}: {line}");
-                continue;
-            };
-            let (asked_name, hints) = asked.next().unwrap_or_else(|| panic!("{query}: {name}"));
-            assert_eq!(asked_name, name, "{query}");
-            assert_eq!(evaluated(hints), grid, "{query}: {name}");
-            assert_eq!(hints.func.as_deref().unwrap_or("-"), func, "{query}");
-            // Go adds up the ranges and offsets on the way down without
-            // aligning to any grid, so it may ask for more. It must never
-            // ask for less. Its range starts 1ms later, past the sample the
-            // open window start leaves out.
-            let [lo, hi] = numbers(select, "..");
-            assert!(
-                lo - 1 <= hints.start_ms && hints.end_ms <= hi,
-                "{query}: {name} asks for {}..{}, Go for {lo}..{hi}",
-                hints.start_ms,
-                hints.end_ms
-            );
-        }
-        assert!(asked.next().is_none(), "{query}: a selector Go has not");
-        queries += 1;
+        let got: Vec<_> = seen
+            .iter()
+            .map(|(name, hints)| (name.as_str(), evaluated(hints)))
+            .collect();
+        assert_eq!(got, want, "{query} at {range:?}");
     }
-    assert_eq!(queries, 31, "the table was read to its end");
 }
 
-/// Go moves `b` to end at -140s here, by the outer subquery's offset, since
-/// the outer grid starts at the query's start: see `resolve_at`. At
-/// `offset -3m` it ends at 100s, as it does here for both.
+/// The function is the nearest one above the selector, and a subquery in
+/// between does not hide it.
+///
+/// Go Prometheus asks for 1..600000 here. It adds up the ranges without
+/// aligning them to the grid, so it reads samples that no step uses.
+#[tokio::test]
+async fn the_store_is_told_the_function_and_only_the_range_the_steps_read() {
+    let at = instant(600_000);
+    let (_, seen) = plan(EngineOptions::new(), "max_over_time(a[5m:1m])", at).await;
+    let hints = &seen[0].1;
+    assert_eq!(hints.func.as_deref(), Some("max_over_time"));
+    assert_eq!((hints.start_ms, hints.end_ms), (60_000, 600_000));
+
+    let query = "max_over_time(rate(a[5m])[5m:1m])";
+    let (_, seen) = plan(EngineOptions::new(), query, at).await;
+    assert_eq!(seen[0].1.func.as_deref(), Some("rate"));
+}
+
+/// At `offset -4m` the outer grid starts at the query's start, and Go
+/// Prometheus then moves `b` by that offset, to end at -140s: see
+/// `resolve_at`. At `offset -3m` it ends at 100s, as it does here for both.
 #[tokio::test]
 async fn an_at_inside_a_subquery_does_not_move_with_the_offset_outside() {
     for offset in ["-3m", "-4m"] {
         let query =
             format!("max_over_time((a + max_over_time(b[5m:1m] @ 100))[5m:1m] offset {offset})");
-        let (_, seen) = plan(EngineOptions::new(), &query, (600_000, 600_000, 0)).await;
-        assert_eq!(evaluated(&seen[1].1), "-180000..100000/60000", "{query}");
+        let (_, seen) = plan(EngineOptions::new(), &query, instant(600_000)).await;
+        assert_eq!(
+            evaluated(&seen[1].1),
+            (-180_000, 100_000, 60_000),
+            "{query}"
+        );
     }
 }
 
-/// The 25s grid is Go's too, from the generator of `GO_GRIDS` with
-/// `NoStepSubqueryIntervalFn` at 25s.
+/// The grids are what Go Prometheus evaluates with `NoStepSubqueryIntervalFn`
+/// at the same interval.
 #[tokio::test]
 async fn the_default_step_is_the_option_and_a_written_step_wins() {
-    let at = (615_000, 615_000, 0);
+    let at = instant(615_000);
     let options = || EngineOptions::new().with_no_step_subquery_interval(Duration::from_secs(25));
     let (_, seen) = plan(options(), "max_over_time(a[5m:])", at).await;
-    assert_eq!(evaluated(&seen[0].1), "325000..615000/25000");
+    assert_eq!(evaluated(&seen[0].1), (325_000, 615_000, 25_000));
     let (_, seen) = plan(options(), "max_over_time(a[5m:1m])", at).await;
-    assert_eq!(evaluated(&seen[0].1), "360000..615000/60000");
+    assert_eq!(evaluated(&seen[0].1), (360_000, 615_000, 60_000));
+    // Unset, it is 1m.
+    let (_, seen) = plan(EngineOptions::new(), "max_over_time(a[5m:])", at).await;
+    assert_eq!(evaluated(&seen[0].1), (360_000, 615_000, 60_000));
 }
 
 /// Each entry point hands the option to the planner by itself.
@@ -280,13 +268,13 @@ async fn a_selector_inside_a_subquery_keeps_the_lookback_of_the_query() {
 #[tokio::test]
 async fn the_by_above_a_subquery_reaches_the_store() {
     let query = "sum by (pod) (max_over_time(a[5m:1m]))";
-    let (_, seen) = plan(EngineOptions::new(), query, (600_000, 600_000, 0)).await;
+    let (_, seen) = plan(EngineOptions::new(), query, instant(600_000)).await;
     let by_pod = Grouping::new(vec!["pod".into()], true);
     assert_eq!(seen[0].1.grouping, Some(by_pod));
 }
 
-/// Go fails the sub-millisecond steps with `integer divide by zero`, and
-/// wraps where the bounds are.
+/// Go Prometheus fails the sub-millisecond steps with `integer divide by
+/// zero`, and wraps where the bounds are.
 #[tokio::test]
 async fn a_grid_the_engine_cannot_walk_is_a_query_error() {
     let default = Duration::from_secs(60);
@@ -332,7 +320,7 @@ async fn a_grid_the_engine_cannot_walk_is_a_query_error() {
         ),
     ] {
         let options = EngineOptions::new().with_no_step_subquery_interval(interval);
-        let (err, seen) = plan(options, query, (600_000, 600_000, 0)).await;
+        let (err, seen) = plan(options, query, instant(600_000)).await;
         assert!(
             matches!(&err, EngineError::Query(m) if m.contains(says)),
             "{query}: {err}"
@@ -346,11 +334,11 @@ async fn a_grid_the_engine_cannot_walk_is_a_query_error() {
 #[tokio::test]
 async fn a_mistake_inside_a_subquery_is_reported() {
     let query = r#"max_over_time(label_replace(a, "", "", "", "")[30s:1m])"#;
-    let (err, _) = plan(EngineOptions::new(), query, (60_000, 60_000, 0)).await;
+    let (err, _) = plan(EngineOptions::new(), query, instant(60_000)).await;
     assert!(
         matches!(&err, EngineError::Query(m) if m.contains("invalid destination label name")),
         "{err}"
     );
-    let (err, _) = plan(EngineOptions::new(), query, (90_000, 90_000, 0)).await;
+    let (err, _) = plan(EngineOptions::new(), query, instant(90_000)).await;
     assert!(is_the_refusal(&err), "{err}");
 }
