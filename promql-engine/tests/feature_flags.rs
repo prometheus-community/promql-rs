@@ -25,10 +25,10 @@ fn range() -> RangeQuery {
 /// The refusal a stock engine gives, as the parser words it.
 fn is_the_gate(err: &EngineError) -> bool {
     matches!(err, EngineError::Parse(e)
-        if e.iter().any(|e| e.message == r#"function "mad_over_time" is not enabled"#))
+        if e.iter().any(|e| e.message == r#"function "double_exponential_smoothing" is not enabled"#))
 }
 
-const QUERY: &str = "mad_over_time(x[1m])";
+const QUERY: &str = "double_exponential_smoothing(x[1m], 0.5, 0.5)";
 
 #[test]
 fn a_stock_engine_refuses_experimental_syntax_on_every_path() {
@@ -75,7 +75,7 @@ fn a_stock_engine_refuses_experimental_syntax_on_every_path() {
 }
 
 /// With the gate open the query gets past the parser. This engine has no
-/// `mad_over_time`, so it stops there, with its own error rather than the
+/// `double_exponential_smoothing`, so it stops there, with its own error rather than the
 /// parser's.
 #[test]
 fn an_engine_built_with_the_flag_parses_it_on_every_path() {
