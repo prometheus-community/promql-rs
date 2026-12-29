@@ -24,8 +24,9 @@ The crate root re-exports these query types and methods:
 | `Engine::prepare_async` | Range-query preparation. Returns a `PreparedQuery` containing the physical template and result-order policy. |
 | `Engine::execute_async` | Prepared-query execution. Repeated and concurrent executions use fresh execution state. |
 | `PreparedQuery::physical_plan` | Physical template for inspection or raw execution. Raw execution requires a state reset. |
-| `EngineOptions` | Configuration, including `parser: ParserOptions`. Experimental parser flags are off by default. |
-| `RangeQuery` | `start_ms`, `end_ms`, `step_ms`, and `lookback_ms`. The default lookback is five minutes. |
+| `EngineOptions` | Configuration, including `parser: ParserOptions` and `lookback_delta`. Experimental parser flags are off by default. The default lookback is five minutes. |
+| `RangeQuery` | `start_ms`, `end_ms`, `step_ms`, and `lookback_ms`. A lookback of zero or less takes the engine's. |
+| `InstantQuery` | `at_ms` and `lookback_ms`. The instant methods also accept a timestamp in milliseconds. |
 | `explain_plan`, `explain_physical_plan` | Text representations of logical and physical plans. |
 | `value_type`, `ValueType` | Expression type, determined before evaluation. Correspond to upstream `Expr.Type()`. |
 

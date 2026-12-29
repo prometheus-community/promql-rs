@@ -6,6 +6,7 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
@@ -17,8 +18,8 @@ use datafusion::catalog::Session;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::{
-    series, Engine, EngineError, InstantResult, MemorySeriesSource, RangeQuery, SelectHints,
-    SeriesSource,
+    series, Engine, EngineError, EngineOptions, InstantQuery, InstantResult, MemorySeriesSource,
+    RangeQuery, SelectHints, SeriesSource,
 };
 use promql_parser::SeriesDescription;
 
@@ -564,4 +565,64 @@ async fn instant_matrix_and_scalar_accept_sliced_reordered_sources_with_metadata
         assert_eq!(decoded[0].label("__name__"), "");
         assert_eq!(decoded[0].values()[0].to_bits(), 0.0f64.to_bits());
     }
+}
+
+/// `newQuery` (`engine.go`) takes the lookback of the query, else that of
+/// the engine, which is 5m if not set. The last sample is at 20ms; Go's
+/// engine gives these answers.
+#[tokio::test]
+async fn the_lookback_is_that_of_the_query_then_of_the_engine() {
+    let line = load(&["x 0+1x20"]);
+    let source = MemorySeriesSource::from_descriptions(&line, 0.001);
+    for (engine_ms, query_ms, at_ms, found) in [
+        (0, 0, 26, true),
+        (0, 6, 25, true),
+        (0, 6, 26, false),
+        (5, 0, 24, true),
+        (5, 0, 25, false),
+        (5, -1, 25, false),
+        (5, 6, 25, true),
+        (5, 6, 26, false),
+    ] {
+        let case = format!("engine {engine_ms}ms, query {query_ms}ms, at {at_ms}ms");
+        let lookback = Duration::from_millis(engine_ms);
+        let engine = Engine::with_options(EngineOptions::new().with_lookback_delta(lookback));
+        let instant = InstantQuery {
+            lookback_ms: query_ms,
+            ..InstantQuery::new(at_ms)
+        };
+        let answer = engine.instant_query_async(&source, "x", instant).await;
+        let InstantResult::Vector(batches) = answer.unwrap() else {
+            panic!("{case}: not a vector")
+        };
+        assert_eq!(
+            series::decode(&batches).unwrap().len(),
+            found as usize,
+            "{case}"
+        );
+        let range = RangeQuery {
+            lookback_ms: query_ms,
+            ..RangeQuery::new(at_ms, at_ms, 1)
+        };
+        let batches = engine
+            .range_query_async(&source, "x", &range)
+            .await
+            .unwrap();
+        assert_eq!(
+            series::decode(&batches).unwrap().len(),
+            found as usize,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_engine_lookback_the_arithmetic_cannot_hold_is_a_query_error() {
+    let options = EngineOptions::new().with_lookback_delta(Duration::MAX);
+    let engine = Engine::with_options(options);
+    let source = source();
+    let answer = engine.instant_query_async(source.as_ref(), "temperature", 0);
+    let err = answer.await.unwrap_err();
+    assert!(matches!(err, EngineError::Query(_)), "{err}");
+    assert!(err.to_string().contains("lookback"), "{err}");
 }

@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
@@ -32,7 +33,7 @@ use promql_parser::{Parser, ParserOptions};
 
 use crate::error::EngineError;
 use crate::labelset;
-pub use crate::plan::RangeQuery;
+pub use crate::plan::{InstantQuery, RangeQuery};
 use crate::series;
 use crate::source::SeriesSource;
 use crate::value_type::{value_type, ValueType};
@@ -59,6 +60,10 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
+    /// Upstream's `LookbackDelta` (`--query.lookback-delta`): how far back
+    /// an instant selector looks for a sample. Zero is upstream's default,
+    /// [`RangeQuery::DEFAULT_LOOKBACK`]. A query can set its own.
+    pub lookback_delta: Duration,
 }
 
 impl EngineOptions {
@@ -78,6 +83,11 @@ impl EngineOptions {
 
     pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
         self.delayed_name_removal = delayed_name_removal;
+        self
+    }
+
+    pub fn with_lookback_delta(mut self, lookback_delta: Duration) -> Self {
+        self.lookback_delta = lookback_delta;
         self
     }
 }
@@ -275,6 +285,7 @@ impl Engine {
             source,
             expr,
             range,
+            self.options.lookback_delta,
             self.options.delayed_name_removal,
         )
         .await
@@ -286,9 +297,9 @@ impl Engine {
         &self,
         source: &dyn SeriesSource,
         query: &str,
-        at_ms: i64,
+        at: impl Into<InstantQuery>,
     ) -> Result<LogicalPlan, EngineError> {
-        self.plan_instant_expr_async(source, &self.parse(query)?, at_ms)
+        self.plan_instant_expr_async(source, &self.parse(query)?, at)
             .await
     }
 
@@ -298,13 +309,14 @@ impl Engine {
         &self,
         source: &dyn SeriesSource,
         expr: &Expr,
-        at_ms: i64,
+        at: impl Into<InstantQuery>,
     ) -> Result<LogicalPlan, EngineError> {
         crate::plan::plan_instant(
             &self.ctx.state(),
             source,
             expr,
-            at_ms,
+            at.into(),
+            self.options.lookback_delta,
             self.options.delayed_name_removal,
         )
         .await
@@ -419,9 +431,9 @@ impl Engine {
         &self,
         source: &dyn SeriesSource,
         query: &str,
-        at_ms: i64,
+        at: impl Into<InstantQuery>,
     ) -> Result<InstantResult, EngineError> {
-        self.instant_query_expr_async(source, &self.parse(query)?, at_ms)
+        self.instant_query_expr_async(source, &self.parse(query)?, at)
             .await
     }
 
@@ -431,7 +443,7 @@ impl Engine {
         &self,
         source: &dyn SeriesSource,
         expr: &Expr,
-        at_ms: i64,
+        at: impl Into<InstantQuery>,
     ) -> Result<InstantResult, EngineError> {
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
@@ -440,7 +452,8 @@ impl Engine {
             &self.ctx.state(),
             source,
             expr,
-            at_ms,
+            at.into(),
+            self.options.lookback_delta,
             self.options.delayed_name_removal,
         )
         .await?;
@@ -477,10 +490,10 @@ impl Engine {
         &self,
         source: &dyn SeriesSource,
         query: &str,
-        at_ms: i64,
+        at: impl Into<InstantQuery>,
     ) -> Result<InstantResult, EngineError> {
         self.outside_runtime("instant_query")?
-            .block_on(self.instant_query_async(source, query, at_ms))
+            .block_on(self.instant_query_async(source, query, at))
     }
 
     /// Execute a prepared query with [`Self::range_query_async`]'s finalization.

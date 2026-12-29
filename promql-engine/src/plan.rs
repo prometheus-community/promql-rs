@@ -97,11 +97,13 @@ pub struct RangeQuery {
     pub start_ms: i64,
     pub end_ms: i64,
     pub step_ms: i64,
-    /// Prometheus's `--query.lookback-delta`, 5m by default.
+    /// The lookback of this query. Zero or less takes the engine's,
+    /// [`EngineOptions::lookback_delta`](crate::EngineOptions::lookback_delta).
     pub lookback_ms: i64,
 }
 
 impl RangeQuery {
+    /// Prometheus's `defaultLookbackDelta`, for an engine that sets none.
     pub const DEFAULT_LOOKBACK: Duration = Duration::from_secs(5 * 60);
 
     pub fn new(start_ms: i64, end_ms: i64, step_ms: i64) -> Self {
@@ -109,15 +111,43 @@ impl RangeQuery {
             start_ms,
             end_ms,
             step_ms,
-            lookback_ms: millis(Self::DEFAULT_LOOKBACK),
+            lookback_ms: 0,
         }
     }
 }
 
-/// Timestamps stay i64 milliseconds (Prometheus convention); this is the
-/// one point where a `Duration` constant crosses into that world.
-fn millis(d: Duration) -> i64 {
-    i64::try_from(d.as_millis()).expect("duration exceeds i64 millis")
+/// The instant a query is evaluated at. The methods that take one accept a
+/// bare timestamp in milliseconds too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstantQuery {
+    pub at_ms: i64,
+    /// As [`RangeQuery::lookback_ms`].
+    pub lookback_ms: i64,
+}
+
+impl InstantQuery {
+    pub fn new(at_ms: i64) -> Self {
+        Self {
+            at_ms,
+            lookback_ms: 0,
+        }
+    }
+}
+
+impl From<i64> for InstantQuery {
+    fn from(at_ms: i64) -> Self {
+        Self::new(at_ms)
+    }
+}
+
+/// `NewEngine`'s `LookbackDelta`, where zero is the default. One too long
+/// for an `i64` is left for [`check_time_bound`] to refuse.
+fn engine_lookback_ms(lookback_delta: Duration) -> i64 {
+    let lookback = match lookback_delta.is_zero() {
+        true => RangeQuery::DEFAULT_LOOKBACK,
+        false => lookback_delta,
+    };
+    i64::try_from(lookback.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// Checks the caller's range and returns it with the lookback resolved.
@@ -132,7 +162,7 @@ fn millis(d: Duration) -> i64 {
 /// per-selector `@`, offset and range checks use the same bound, so the
 /// terms compose. The kernels saturate or wrap rather than fail, which
 /// would turn an out-of-range query into an empty result.
-fn validate(query: &RangeQuery) -> Result<RangeQuery, EngineError> {
+fn validate(query: &RangeQuery, lookback_delta: Duration) -> Result<RangeQuery, EngineError> {
     if query.step_ms <= 0 {
         return Err(EngineError::Query(format!(
             "step must be positive, got {}ms",
@@ -151,11 +181,10 @@ fn validate(query: &RangeQuery) -> Result<RangeQuery, EngineError> {
     check_time_bound("the end", query.end_ms)?;
     let mut query = *query;
     // Ports `Engine.NewRangeQuery` (`engine.go`): `lookbackDelta <= 0`
-    // takes the engine's value, which is 5m unless configured (`NewEngine`
-    // replaces 0 with `defaultLookbackDelta`). Zero would otherwise
-    // give every selector an empty window and no rows.
+    // takes the engine's value. Zero would otherwise give every selector
+    // an empty window and no rows.
     if query.lookback_ms <= 0 {
-        query.lookback_ms = millis(RangeQuery::DEFAULT_LOOKBACK);
+        query.lookback_ms = engine_lookback_ms(lookback_delta);
     }
     check_time_bound("the lookback", query.lookback_ms)?;
     Ok(query)
@@ -169,11 +198,12 @@ pub async fn plan(
     source: &dyn SeriesSource,
     expr: &Expr,
     query: &RangeQuery,
+    lookback_delta: Duration,
     delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // Every query comes through here, so this covers a `RangeQuery` built
     // as a struct literal as well as through `new`.
-    let query = &validate(query)?;
+    let query = &validate(query, lookback_delta)?;
     check_expr(expr)?;
     // `NewRangeQuery` refuses every expression type but these two. A
     // string and a range vector are answered only by an instant query,
@@ -196,12 +226,17 @@ pub async fn plan_instant(
     state: &dyn Session,
     source: &dyn SeriesSource,
     expr: &Expr,
-    at_ms: i64,
+    query: InstantQuery,
+    lookback_delta: Duration,
     delayed_name_removal: bool,
 ) -> Result<LogicalPlan, EngineError> {
     // The step is nominal: `Grid::new` wants it positive, and with equal
     // bounds nothing reads it but the hint the store hears.
-    let query = &validate(&RangeQuery::new(at_ms, at_ms, 1))?;
+    let range = RangeQuery {
+        lookback_ms: query.lookback_ms,
+        ..RangeQuery::new(query.at_ms, query.at_ms, 1)
+    };
+    let query = &validate(&range, lookback_delta)?;
     check_expr(expr)?;
     plan_grid(state, source, expr, query, delayed_name_removal).await
 }
@@ -2023,7 +2058,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true)
+        plan(&ctx.state(), &source, &expr, &range, Duration::ZERO, true)
             .await
             .expect("query plans");
         source.seen.into_inner().unwrap()
@@ -2066,9 +2101,16 @@ mod tests {
         )
         .parse_expr("x[5m] smoothed")
         .expect("query parses");
-        plan_instant(&ctx.state(), &source, &expr, 600_000, true)
-            .await
-            .expect("query plans");
+        plan_instant(
+            &ctx.state(),
+            &source,
+            &expr,
+            600_000.into(),
+            Duration::ZERO,
+            true,
+        )
+        .await
+        .expect("query plans");
         let matrix = source.seen.into_inner().unwrap();
         assert_eq!(span(&matrix[0]), (0, 900_000, 900_000, Some(300_000)));
         // `timestamp` reads a smoothed selector as a plain one.
@@ -2095,6 +2137,7 @@ mod tests {
                 &source,
                 &expr,
                 &RangeQuery::new(0, 0, 1000),
+                Duration::ZERO,
                 true,
             )
             .await
@@ -2232,7 +2275,7 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true).await
+        plan(&ctx.state(), &source, &expr, &range, Duration::ZERO, true).await
     }
 
     #[tokio::test]
