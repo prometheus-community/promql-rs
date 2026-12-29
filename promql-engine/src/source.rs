@@ -94,7 +94,8 @@ pub struct SelectHints {
     /// run from `start_ms + window_ms` to `end_ms`, and each reaches back
     /// by this much so that it answers its steps alone.
     pub window_ms: i64,
-    /// Step of the enclosing range query; `None` for an instant query.
+    /// Step of the enclosing range query or subquery. The engine sends a
+    /// nominal 1ms for an instant query; `None` when a caller names no step.
     /// Read alignment must preserve exact window semantics.
     pub step_ms: Option<i64>,
     /// Window of a range selector such as `[5m]`; `None` for an instant

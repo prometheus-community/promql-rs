@@ -55,6 +55,7 @@ pub mod series;
 mod series_eval;
 pub(crate) mod sort;
 pub mod source;
+pub(crate) mod subquery;
 pub(crate) mod to_scalar;
 pub mod value_type;
 

@@ -73,6 +73,61 @@ one layer. The typed evaluator folds chunks directly, retaining numerical
 history separately from the source batch. Its current allocation limits are
 described below.
 
+## Subqueries
+
+A subquery is a range query of its own, planned on its own step grid
+(`subquery.rs`, after `subqueryEvaluationTimes`). Its steps are multiples of
+the subquery's step, from the first one inside the first outer window to the
+end of the last outer window. The planner swaps that grid in while it plans the
+inner expression, so nested subqueries, scalar folds and selectors all follow
+it. `@ start()` and `@ end()` still name the bounds of the whole query. A
+subquery without a step takes `EngineOptions::no_step_subquery_interval`.
+
+A selector inside a subquery asks the store for the range its grid reads. That
+can be narrower than the range Go Prometheus asks for: `getTimeRangesForSelector`
+adds up ranges and offsets without aligning them to a grid.
+
+The function over the subquery is an ordinary `SeriesEval` on the outer grid.
+`EvalSubquery` (`subquery/eval.rs`, after `evalSubquery` in Go Prometheus) makes
+its input from the inner result. An inner series is one row per store block, in
+any partition, without an ID, and an outer window reaches over those blocks. So
+the operator:
+
+- collects the whole inner result in one partition,
+- gives every full label set an ID, and keeps its labels once,
+- puts the rows of an ID together in time order, still as separate chunks, and
+- stamps them all with one block over all time.
+
+If no label set has two rows, the samples leave in the batches they came in,
+without a copy. Otherwise the rows are copied into new batches, one batch at a
+time, and an inner batch is released after its last row. Rows of one
+label set whose times interleave are merged into one row. A time they share is
+the "same labelset" error of Go Prometheus.
+
+This is a pipeline breaker, and its memory grows with inner series × inner
+steps, as in Go Prometheus: 16 bytes a sample, and little else. It is reserved
+from the pool and never spilled. The unused capacity of a batch is given back
+before the batch is held. Blocks have their series in much the same order, so
+inner batches are released while the function over them builds its result, and
+`max_over_time(sum_over_time(rate(x[5m])[30m:5m])[1h:5m])` needs little more
+memory than one subquery. An aggregation returns slices of one allocation, which
+is released only after its last slice.
+
+The name of an inner series is kept up to the function over the subquery, even
+if nothing above reads it. With delayed name removal, `rate(a[5m])` and
+`rate(b[5m])` are two series to that function. The per-row mark
+`__promql_drop_name__` is not part of the label set that is compared.
+
+Two series that share a label set and a time once their name is dropped are an
+error in the final result and in the inner result of a subquery. They are not
+checked for in between. Without delayed name removal,
+`sum by (pod) (max_over_time({__name__=~"a|b"}[5m:1m]))` gives an answer where
+Go Prometheus fails, as it already does with a plain `[5m]`.
+
+A subquery with no step answers with no rows, and its inner expression is not
+planned. Still refused: a subquery as the whole query, and `absent_over_time`
+over one.
+
 ## Blocks and transitions
 
 The store cuts time and stamps every row with `block_start` and `block_end`.

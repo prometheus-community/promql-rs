@@ -1,0 +1,5 @@
+---
+source: promql-engine/tests/plan/subquery.rs
+expression: "max_over_time(x[5m:1h])"
+---
+EmptyRelation: rows=0

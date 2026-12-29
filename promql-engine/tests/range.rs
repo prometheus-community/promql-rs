@@ -161,9 +161,9 @@ fn what_is_still_unsupported_is_named() {
     let engine = Engine::blocking().unwrap();
     for (q, range, what) in [
         (
-            "rate(http_requests_total[5m:1m])",
+            "absent_over_time(http_requests_total[5m:1m])",
             RangeQuery::new(0, 0, 30_000),
-            "a subquery",
+            "the absent_over_time function over a subquery",
         ),
         (
             "quantile_over_time(time(), http_requests_total[5m])",

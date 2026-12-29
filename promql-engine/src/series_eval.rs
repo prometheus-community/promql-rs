@@ -23,6 +23,7 @@ use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, Phy
 use crate::buffer::Kernel;
 use crate::params::Params;
 use crate::series::{BLOCK_END, BLOCK_START, LABELS, SAMPLES, SERIES_ID};
+use crate::subquery::eval::EvalSubqueryPlanner;
 
 pub(crate) mod exec;
 mod state;
@@ -129,9 +130,12 @@ impl QueryPlanner for SeriesEvalQueryPlanner {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SeriesEvalPlanner)])
-            .create_physical_plan(plan, session)
-            .await
+        DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(SeriesEvalPlanner),
+            Arc::new(EvalSubqueryPlanner),
+        ])
+        .create_physical_plan(plan, session)
+        .await
     }
 }
 
