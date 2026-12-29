@@ -285,10 +285,11 @@ impl Duration {
     }
 }
 
-/// Float seconds as the milliseconds the engine plans with, rounded as
+/// A timestamp in float seconds as milliseconds, rounded as
 /// `(secs * 1000.0).round()`. `None` for NaN, ±Inf and a result outside
 /// `i64`: `as i64` would saturate those or map NaN to 0, which turns a
-/// bad `@`, offset or range into a plausible timestamp.
+/// bad `@` into a plausible timestamp. Not for an offset or a range, whose
+/// part of a millisecond Go drops.
 pub fn secs_to_millis(secs: f64) -> Option<i64> {
     let ms = (secs * 1000.0).round();
     // `i64::MAX as f64` is 2^63, itself out of range, hence `<`.
