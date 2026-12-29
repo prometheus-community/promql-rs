@@ -62,10 +62,9 @@ pub struct EngineOptions {
     pub delayed_name_removal: bool,
     /// The step of a subquery written without one, `x[1h:]`:
     /// `NoStepSubqueryIntervalFn` in Go Prometheus, which sets it to
-    /// `global.evaluation_interval`, so a server that evaluates rules should
-    /// pass its own interval, or a rule and the same query run by hand give
-    /// different answers. A duration and not a function of the range:
-    /// Go Prometheus ignores that argument.
+    /// `global.evaluation_interval`. Pass that interval here to get its
+    /// answers. A duration and not a function of the range: Go Prometheus
+    /// ignores that argument.
     ///
     /// No effect yet: every subquery is refused until the engine can evaluate
     /// one, see <https://github.com/prometheus-community/promql-rs/issues/140>.

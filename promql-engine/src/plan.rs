@@ -653,7 +653,7 @@ impl Planner<'_> {
     /// it must honour, and whatever else may let it read less.
     ///
     /// `range_ms` is the `[5m]` of a range selector, absent for an
-    /// instant one. `step_ms` is always the step the caller passed: this
+    /// instant one. `step_ms` is always that of the grid being planned: this
     /// engine has one entry point, so a query whose bounds happen to be
     /// equal is a one-step range query, not an instant one, and guessing
     /// otherwise would withhold a grid the store can still align to.
@@ -2386,39 +2386,44 @@ mod tests {
         );
     }
 
-    /// What is folded while planning is folded on the subquery's grid: a
-    /// scalar series has its steps, and an argument that moves along it is
-    /// refused, though the instant query around it has one step.
+    /// Everything inside a subquery is on its grid: a scalar series has its
+    /// steps, the operators above one keep them, and an argument that moves
+    /// along it is refused, though the instant query around it has one step.
     #[tokio::test]
-    async fn a_scalar_inside_a_subquery_follows_its_grid() {
+    async fn what_is_inside_a_subquery_follows_its_grid() {
         let ctx = SessionContext::new();
         let source = MemorySeriesSource::default();
         let range = RangeQuery::new(600_000, 600_000, 1);
-        let expr = promql_parser::parse_expr("vector(time())[2m:1m]").expect("query parses");
-        let Expr::Subquery(sq) = &expr else {
-            panic!("not a subquery: {expr:?}");
-        };
-        let state = ctx.state();
-        let mut planner = Planner {
-            state: &state,
-            source: &source,
-            statement: &range,
-            grid: range,
-            root: &expr,
-            selectors: 0,
-            stages: 0,
-            delayed_name_removal: true,
-            no_step_subquery_interval: NO_STEP,
-        };
-        let inner = planner.subquery(sq, Above::default()).await.unwrap();
-        let inner = inner.expect("the grid has steps").plan;
-        let batches = ctx.execute_logical_plan(inner).await.unwrap();
-        let series = series::decode(&batches.collect().await.unwrap()).unwrap();
-        let [series] = &series[..] else {
-            panic!("one series, got {series:?}");
-        };
-        assert_eq!(series.timestamps(), [540_000, 600_000]);
-        assert_eq!(series.values(), [540., 600.]);
+        for query in [
+            "vector(time())[2m:1m]",
+            "sum(vector(time()))[2m:1m]",
+            "(vector(time()) + vector(0))[2m:1m]",
+        ] {
+            let expr = promql_parser::parse_expr(query).expect("query parses");
+            let Expr::Subquery(sq) = &expr else {
+                panic!("not a subquery: {expr:?}");
+            };
+            let mut planner = Planner {
+                state: &ctx.state(),
+                source: &source,
+                statement: &range,
+                grid: range,
+                root: &expr,
+                selectors: 0,
+                stages: 0,
+                delayed_name_removal: true,
+                no_step_subquery_interval: NO_STEP,
+            };
+            let inner = planner.subquery(sq, Above::default()).await.unwrap();
+            let inner = inner.expect("the grid has steps").plan;
+            let batches = ctx.execute_logical_plan(inner).await.unwrap();
+            let series = series::decode(&batches.collect().await.unwrap()).unwrap();
+            let [series] = &series[..] else {
+                panic!("{query}: one series, got {series:?}");
+            };
+            assert_eq!(series.timestamps(), [540_000, 600_000], "{query}");
+            assert_eq!(series.values(), [540., 600.], "{query}");
+        }
 
         let err = plan_of("max_over_time(clamp_max(a, time())[5m:1m])", range)
             .await

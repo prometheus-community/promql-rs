@@ -1,7 +1,7 @@
 //! The grid each subquery is planned on, read from what its selectors ask
 //! the store for. Only unit tests plan a subquery; `tests/subquery.rs` checks
-//! that the engine itself refuses one first. Every query here ends in that
-//! refusal too.
+//! that the engine itself refuses one first. A query that plans still ends in
+//! that refusal here.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_parser::ast::LabelMatcher;
 
-/// The first step, the last step and the step between them, in ms. As a
+/// The start, the end and the step, in ms. The end need not be a step. As a
 /// query's range, a step of 0 is an instant query.
 type Grid = (i64, i64, i64);
 
