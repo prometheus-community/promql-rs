@@ -129,7 +129,10 @@ for _ in 0..2 {
 
 Reset before **every** raw execution, including the first. The raw task context
 must provide the runtime resources required by the source plan; the default
-context above is only an example. Raw streaming does not apply the engine's
+context above is only an example. If the engine was configured with
+`ExecutionOptions::with_runtime_env`, build the raw context with the same
+`RuntimeEnv` (for example `SessionContext::new_with_config_rt`) so raw
+execution shares its memory pool. Raw streaming does not apply the engine's
 final result validation, empty-row removal, duplicate checks, ordering policy or
 error lifting. Use `execute_async` when those API guarantees are required.
 

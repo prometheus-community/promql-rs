@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
@@ -82,14 +83,30 @@ impl EngineOptions {
     }
 }
 
-/// Per-query execution settings. Unset fields retain their DataFusion defaults.
+/// Execution settings. Unset fields retain their DataFusion defaults.
+///
+/// `#[non_exhaustive]` so adding an option later is not a breaking change;
+/// build with [`Self::new`] and the `with_*` methods.
 #[derive(Debug, Clone, Default)]
 #[must_use]
+#[non_exhaustive]
 pub struct ExecutionOptions {
     /// Target number of partitions for query execution.
     pub target_partitions: Option<NonZeroUsize>,
     /// Target rows per DataFusion record batch.
     pub target_batch_size: Option<NonZeroUsize>,
+    /// The memory pool and the temporary files that all queries of the engine
+    /// share, and other engines with the same runtime.
+    ///
+    /// Unset, memory has no limit. With a limited pool, a query that needs
+    /// more than is left fails with DataFusion's `ResourcesExhausted`, or
+    /// writes temporary files where an operator can and the disk manager
+    /// allows it. The pool counts what operators reserve, not all they
+    /// allocate: see "Memory and output ownership" in `docs/engine.md`.
+    /// Raw execution of [`PreparedQuery::physical_plan`] uses the caller's own
+    /// `TaskContext`, which must carry the same `RuntimeEnv` for this pool to
+    /// apply.
+    pub runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 impl ExecutionOptions {
@@ -104,6 +121,28 @@ impl ExecutionOptions {
 
     pub fn with_batch_size(mut self, batch_size: NonZeroUsize) -> Self {
         self.target_batch_size = Some(batch_size);
+        self
+    }
+
+    /// Run queries in `runtime_env`. To limit what operators reserve to 1 GiB
+    /// and keep them from writing temporary files:
+    ///
+    /// ```
+    /// use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    /// use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    /// use promql_engine::{Engine, EngineOptions, ExecutionOptions};
+    ///
+    /// let no_files = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+    /// let runtime_env = RuntimeEnvBuilder::new()
+    ///     .with_memory_limit(1 << 30, 1.0)
+    ///     .with_disk_manager_builder(no_files)
+    ///     .build_arc()?;
+    /// let execution = ExecutionOptions::new().with_runtime_env(runtime_env);
+    /// let engine = Engine::with_options(EngineOptions::new().with_execution_options(execution));
+    /// # Ok::<(), datafusion::error::DataFusionError>(())
+    /// ```
+    pub fn with_runtime_env(mut self, runtime_env: Arc<RuntimeEnv>) -> Self {
+        self.runtime_env = Some(runtime_env);
         self
     }
 }
@@ -155,8 +194,10 @@ impl PreparedQuery {
     /// Raw execution bypasses PromQL result finalization. Callers using DataFusion
     /// directly must reset execution state with `reset_plan_states` before each
     /// execution, including the first; cloning the Arc does not reset exchanges.
-    /// [`Engine::execute_async`] does this automatically. Its execution metrics
-    /// belong to the reset tree, not to this template.
+    /// [`Engine::execute_async`] does this automatically. Raw execution also uses
+    /// the caller's `TaskContext`, so pass one built from the same `RuntimeEnv`
+    /// for the engine's memory pool to apply. Its execution metrics belong to
+    /// the reset tree, not to this template.
     pub fn physical_plan(&self) -> &Arc<dyn ExecutionPlan> {
         &self.physical_plan
     }
@@ -207,6 +248,7 @@ impl Engine {
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
+            .with_runtime_env(options.execution.runtime_env.clone().unwrap_or_default())
             .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
             .with_optimizer_rule(Arc::new(labels::SimplifyLabelFields))
             .build();
