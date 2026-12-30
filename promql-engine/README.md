@@ -24,7 +24,7 @@ The crate root re-exports these query types and methods:
 | `Engine::prepare_async` | Range-query preparation. Returns a `PreparedQuery` containing the physical template and result-order policy. |
 | `Engine::execute_async` | Prepared-query execution. Repeated and concurrent executions use fresh execution state. |
 | `PreparedQuery::physical_plan` | Physical template for inspection or raw execution. Raw execution requires a state reset. |
-| `EngineOptions` | Configuration, including `parser: ParserOptions`. Experimental parser flags are off by default. |
+| `EngineOptions` | Configuration, including `parser: ParserOptions`. Experimental parser flags are off by default. `timeout` limits each call that plans or executes, and is unset by default. |
 | `RangeQuery` | `start_ms`, `end_ms`, `step_ms`, and `lookback_ms`. The default lookback is five minutes. |
 | `explain_plan`, `explain_physical_plan` | Text representations of logical and physical plans. |
 | `value_type`, `ValueType` | Expression type, determined before evaluation. Correspond to upstream `Expr.Type()`. |
@@ -156,6 +156,7 @@ The error variants distinguish query failures from store and execution failures:
 | `DataFusion` | DataFusion rejected or failed the plan. |
 | `Runtime` | A blocking call ran inside a runtime or used an engine without an owned runtime. |
 | `RuntimeBuild` | The owned Tokio runtime could not be built. |
+| `Timeout` | The deadline of `EngineOptions::timeout` passed. `QueryPhase` names the phase that saw it: `Parse`, `Plan`, or `Execute`. |
 
 `SeriesError` reports `Arrow` and `Invalid` failures from series helpers.
 

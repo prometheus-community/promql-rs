@@ -319,6 +319,16 @@ non-string results share reset and finalization, while strings need no plan.
 All planning and query entrypoints honor `EngineOptions::parser`, with the
 experimental [feature flags](feature-flags.md) off by default.
 
+`EngineOptions::timeout` gives each call one deadline over parsing, planning and
+execution. In Go Prometheus, `query.executionContext` starts it after parsing.
+On expiry the call drops the stream tree, which aborts the tasks DataFusion
+spawned for it, and returns `EngineError::Timeout` with the phase. The deadline
+is seen when the query yields or a phase ends: the evaluator's work budget makes
+it yield, but planning between two `select` calls, matching the series of one
+vector match group, the final sort and the indivisible steps above do not.
+`prepare_async` and each `execute_async` are separate calls with a deadline each.
+Unset, no timer is made, so a runtime without one still works.
+
 A root instant sort supplies the result order; a nested sort below a projection
 or aggregation does not. This policy is not inferred from physical operator
 types. `PreparedQuery::physical_plan()` exposes the template for inspection or raw
