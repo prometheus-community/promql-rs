@@ -80,6 +80,10 @@ mod grammar {
     lrpar_mod!("grammar.y");
 
     pub use grammar_y::parse;
+    // A token id's name, for the test of `keyword_token`: `grammar.y` has
+    // no `%epp`, so a token's entry is its name.
+    #[cfg(test)]
+    pub use grammar_y::token_epp;
 }
 
 pub use crate::actions::parse_duration_seconds;
