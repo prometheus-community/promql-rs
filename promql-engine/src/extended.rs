@@ -16,18 +16,10 @@
 //! `isStartTimestampReset*` check is false, and what is left is the path
 //! below. A series that carries start timestamps needs that port.
 
-use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::buffer::{replay_pinned, EvalContext, WindowBuffer, WorkBudget};
 use crate::range::{Boundary, Func, RangeOp};
 
-/// One step's samples: the window `(range_start, range_end]` widened by
-/// the reach, StaleNaN removed.
-pub struct Window<'a> {
-    pub ts: &'a [i64],
-    pub vs: &'a [f64],
-    pub range_start: i64,
-    pub range_end: i64,
-    pub range_ms: i64,
-}
+pub use crate::range::Window;
 
 /// One step of `op`, which is one of the [`RangeOp`]s this module owns.
 /// `emit` gets the step's value at `step`, or, for [`RangeOp::Extend`],
@@ -46,7 +38,7 @@ pub(crate) fn evaluate(op: RangeOp, w: &Window, step: i64, emit: &mut impl FnMut
             return;
         }
         RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_) => {
-            unreachable!("advance_range evaluates {op:?}")
+            unreachable!("not handled by advance_extended: {op:?}")
         }
     };
     if let Some(v) = value {
@@ -57,6 +49,7 @@ pub(crate) fn evaluate(op: RangeOp, w: &Window, step: i64, emit: &mut impl FnMut
 /// The functions `AnchoredSafeFunctions` and `SmoothedSafeFunctions`
 /// admit. The planner rejects every other pairing before it builds a
 /// [`RangeOp::Bounded`].
+#[inline]
 fn bounded(func: Func, boundary: Boundary, w: &Window) -> Option<f64> {
     let smoothed = boundary == Boundary::Smoothed;
     match func {
@@ -106,6 +99,7 @@ fn pick_first_sample_index(w: &Window, boundary: Boundary) -> Option<usize> {
 /// at the window's bounds. `anchored` takes the last sample at or before
 /// the start as the left value; `smoothed` interpolates both bounds from
 /// the samples that straddle them.
+#[inline]
 fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) -> Option<f64> {
     let (ts, vs, range_start, range_end) = (w.ts, w.vs, w.range_start, w.range_end);
     let mut last = ts.len() - 1;
@@ -154,6 +148,7 @@ fn extended_rate(w: &Window, smoothed: bool, is_counter: bool, is_rate: bool) ->
 /// `pickOrInterpolateLeft` without start timestamps: the value at the
 /// window start. `first` is the last sample at or before it, or the
 /// first sample when none is.
+#[inline]
 fn pick_or_interpolate_left(
     ts: &[i64],
     vs: &[f64],
@@ -177,6 +172,7 @@ fn pick_or_interpolate_left(
 
 /// `pickOrInterpolateRight` without start timestamps: the value at the
 /// window end. Only `smoothed` can have `last` past the end.
+#[inline]
 fn pick_or_interpolate_right(
     ts: &[i64],
     vs: &[f64],
@@ -285,6 +281,80 @@ fn extend_floats(w: &Window, smoothed: bool) -> Vec<(i64, f64)> {
     out
 }
 
+/// `@` variant for [`RangeOp::Extend`]: emits the framed window points at
+/// their own timestamps in one shot, consuming the single-step instant grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_extend_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    boundary: Boundary,
+    at: i64,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let sb = p.read_bounds(at);
+    if !sb.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= sb.read_start);
+    let h = ts.partition_point(|t| *t <= sb.read_end);
+    let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
+    evaluate(RangeOp::Extend(boundary), &w, at, &mut emit);
+    budget.account_kernel(h - l);
+    grid.consume_all();
+    grid.commit(it);
+}
+
+/// `@` variant of [`advance_extended`]: evaluates the pinned read window at
+/// `at` once when ready, then replays the cached value across the grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_extended_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    op: RangeOp,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let sb = p.read_bounds(at);
+    if !sb.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= sb.read_start);
+    let h = ts.partition_point(|t| *t <= sb.read_end);
+    let w = sb.window(&ts[l..h], &vs[l..h], p.window_ms);
+    let value = *it.pinned_value.get_or_insert_with(|| {
+        let mut value = None;
+        evaluate(op, &w, at, &mut |_, v| value = Some(v));
+        budget.account_kernel(h - l);
+        value
+    });
+    replay_pinned(&mut grid, value, budget, emit);
+    grid.commit(it);
+}
+
 /// Evaluate the ready steps of an anchored or smoothed kernel: the
 /// refolding half of [`crate::range::advance_range`], with the edges
 /// moved to the read window.
@@ -293,6 +363,7 @@ fn extend_floats(w: &Window, smoothed: bool) -> Vec<(i64, f64)> {
 /// `extrapolatedRate`'s running sum, which `extendedRate` does not
 /// compute: it reads two bounds and sweeps only the samples between
 /// them for resets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_extended(
     it: &mut WindowBuffer,
     context: &EvalContext,
@@ -302,95 +373,85 @@ pub(crate) fn advance_extended(
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    let WindowBuffer {
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        pinned_value,
-        ..
-    } = it;
+    // Hoist `op` dispatch out of the step loop so each kernel avoids the
+    // per-step `RangeOp` match and out-of-line `evaluate` call.
+    match op {
+        RangeOp::Bounded(func, boundary) => match func {
+            Func::Rate | Func::Increase | Func::Delta => {
+                let smoothed = boundary == Boundary::Smoothed;
+                let is_counter = func != Func::Delta;
+                let is_rate = func == Func::Rate;
+                advance_extended_with(it, context, ts, vs, budget, |w, step| {
+                    if let Some(v) = extended_rate(w, smoothed, is_counter, is_rate) {
+                        emit(step, v);
+                    }
+                });
+            }
+            _ => advance_extended_with(it, context, ts, vs, budget, |w, step| {
+                if let Some(v) = bounded(func, boundary, w) {
+                    emit(step, v);
+                }
+            }),
+        },
+        RangeOp::Smooth => advance_extended_with(it, context, ts, vs, budget, |w, step| {
+            if let Some(v) = smooth(w) {
+                emit(step, v);
+            }
+        }),
+        RangeOp::Extend(boundary) => {
+            let smoothed = boundary == Boundary::Smoothed;
+            advance_extended_with(it, context, ts, vs, budget, |w, _| {
+                for (t, v) in extend_floats(w, smoothed) {
+                    emit(t, v);
+                }
+            });
+        }
+        RangeOp::Func(_) | RangeOp::PredictLinear(_) | RangeOp::QuantileOverTime(_) => {
+            unreachable!("not handled by advance_extended: {op:?}")
+        }
+    }
+}
+
+#[inline]
+fn advance_extended_with(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    budget: &mut WorkBudget,
+    mut eval_step: impl FnMut(&Window, i64),
+) {
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
-    let steps = context.steps();
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
     };
-    let (behind, ahead) = (p.window_ms + p.reach.before_ms, p.reach.after_ms);
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
-    };
 
-    // `@` pins the window: evaluate it once, then repeat the value across
-    // the grid. `Extend` only runs in an instant query, so its points are
-    // emitted at the one step there is.
-    if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end + ahead > ready || budget.exhausted() {
-            return;
-        }
-        let l = ts.partition_point(|t| *t <= range_end - behind);
-        let h = ts.partition_point(|t| *t <= range_end + ahead);
-        let w = window(l, h, range_end);
-        if let RangeOp::Extend(_) = op {
-            evaluate(op, &w, at, &mut emit);
-            budget.account_kernel(h - l);
-            *next_step = steps;
-            return;
-        }
-        let value = *pinned_value.get_or_insert_with(|| {
-            let mut value = None;
-            evaluate(op, &w, at, &mut |_, v| value = Some(v));
-            budget.account_kernel(h - l);
-            value
-        });
-        while *next_step < steps && budget.take() {
-            if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
-            }
-            *next_step += 1;
-        }
-        return;
-    }
-
-    let base = *base;
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = context.step_at(next);
-    'steps: while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end + ahead > ready {
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let sb = p.read_bounds(grid.ts());
+        if !sb.is_ready(ready) || !samples.advance_to(ts, sb.read_start, sb.read_end, budget) {
             break;
-        }
-        while l < ts.len() && ts[l] <= range_end - behind {
-            if !budget.take() {
-                break 'steps;
-            }
-            l += 1;
-        }
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end + ahead {
-            if !budget.take() {
-                break 'steps;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
-        evaluate(op, &window(l, h, range_end), step, &mut emit);
-        budget.account_kernel(h - l);
-        next += 1;
-        step = step.wrapping_add(p.step_ms);
+        let range = samples.range();
+        if !range.is_empty() {
+            eval_step(
+                &sb.window(&ts[range.clone()], &vs[range], p.window_ms),
+                grid.ts(),
+            );
+        }
+        budget.account_kernel(samples.len());
+        grid.advance();
     }
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 #[cfg(test)]

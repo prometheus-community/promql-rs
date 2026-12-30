@@ -24,10 +24,13 @@
 //! answers, and `close` at the block edge leaves nothing of the series
 //! behind, so the reach-back a block repeats is folded afresh.
 
-use crate::extended::advance_extended;
+use crate::extended::{advance_extend_at, advance_extended, advance_extended_at};
 use crate::params::{step_count, Params};
-use crate::range::{advance_predict_linear, advance_range, PureWindowOp, RangeOp, Sweep};
-use crate::selector::{advance_selector, is_stale, Pick};
+use crate::range::{
+    advance_predict_linear, advance_predict_linear_at, advance_quantile_over_time,
+    advance_quantile_over_time_at, advance_range, advance_range_at, RangeOp, Sweep,
+};
+use crate::selector::{advance_selector, advance_selector_at, is_stale, Pick};
 
 /// Maximum new history between readiness/retirement checks, independent of
 /// the raw row size. This is an ingestion allowance, not a window-size cap.
@@ -77,6 +80,159 @@ pub(crate) struct PushCursor {
     started: bool,
 }
 
+/// Local sliding-slice cursor over one series' samples from ordinal `base` on.
+///
+/// Holds `l`/`h` as locals relative to the current slice (not `&mut usize`
+/// into `WindowBuffer`) so LLVM keeps them in registers across `budget.take()`,
+/// and guarantees `h >= l` both between edges and when committed back.
+pub(crate) struct SampleCursor {
+    base: usize,
+    l: usize,
+    h: usize,
+}
+
+impl SampleCursor {
+    #[inline]
+    pub(crate) fn commit(self, it: &mut WindowBuffer) {
+        (it.lo, it.hi) = (self.base + self.l, self.base + self.h.max(self.l));
+    }
+
+    #[inline]
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
+        self.l..self.h
+    }
+
+    /// Slide `(l, h)` forward to the half-open slice `(start, end]`, spending
+    /// one budget unit per sample step. Returns `false` if the budget ran out.
+    #[inline]
+    pub(crate) fn advance_to(
+        &mut self,
+        ts: &[i64],
+        start: i64,
+        end: i64,
+        budget: &mut WorkBudget,
+    ) -> bool {
+        self.advance_left(ts, start, budget, |_| {})
+            && self.advance_right(ts, end, budget, |_, _, budget| budget.take())
+    }
+
+    /// Advance the left edge past `start` (`ts[l] <= start`), invoking
+    /// `on_leave` for each sample that was inside `[l, h)`.
+    #[inline]
+    pub(crate) fn advance_left(
+        &mut self,
+        ts: &[i64],
+        start: i64,
+        budget: &mut WorkBudget,
+        mut on_leave: impl FnMut(usize),
+    ) -> bool {
+        let (base, mut l, h) = (self.base, self.l, self.h);
+        while l < ts.len() && ts[l] <= start {
+            if !budget.take() {
+                self.l = l;
+                self.h = h.max(l);
+                return false;
+            }
+            if l < h {
+                on_leave(base + l);
+            }
+            l += 1;
+        }
+        // A gap wider than the window leaves `h` behind `l`; skipped samples
+        // never entered, and the sweep state is empty.
+        self.l = l;
+        self.h = h.max(l);
+        true
+    }
+
+    /// Advance the right edge up to `end` (`ts[h] <= end`), delegating entry
+    /// and budget consumption to `on_enter`.
+    #[inline]
+    pub(crate) fn advance_right(
+        &mut self,
+        ts: &[i64],
+        end: i64,
+        budget: &mut WorkBudget,
+        mut on_enter: impl FnMut(usize, usize, &mut WorkBudget) -> bool,
+    ) -> bool {
+        let (base, l, mut h) = (self.base, self.l, self.h);
+        while h < ts.len() && ts[h] <= end {
+            if !on_enter(base + h, base + l, budget) {
+                self.h = h;
+                return false;
+            }
+            h += 1;
+        }
+        self.h = h;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.h - self.l
+    }
+
+    #[inline]
+    pub(crate) fn first_ord(&self) -> usize {
+        self.base + self.l
+    }
+}
+
+/// Cursor over the remaining evaluation steps of an [`EvalContext`] grid.
+///
+/// Keeps the overflow-safe `i128` step index and its cached `i64` timestamp
+/// advancing in lockstep so callers never maintain a separate `step` variable.
+pub(crate) struct GridCursor {
+    next: i128,
+    steps: i128,
+    ts: i64,
+    step_ms: i64,
+}
+
+impl GridCursor {
+    #[inline]
+    pub(crate) fn is_done(&self) -> bool {
+        self.next >= self.steps
+    }
+
+    #[inline]
+    pub(crate) fn ts(&self) -> i64 {
+        self.ts
+    }
+
+    #[inline]
+    pub(crate) fn advance(&mut self) {
+        self.next += 1;
+        self.ts = self.ts.wrapping_add(self.step_ms);
+    }
+
+    #[inline]
+    pub(crate) fn consume_all(&mut self) {
+        self.next = self.steps;
+    }
+
+    #[inline]
+    pub(crate) fn commit(self, it: &mut WindowBuffer) {
+        it.next_step = self.next;
+    }
+}
+
+/// Replay a cached `@` value across the remaining steps of `grid`.
+#[inline]
+pub(crate) fn replay_pinned(
+    grid: &mut GridCursor,
+    value: Option<f64>,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    while !grid.is_done() && budget.take() {
+        if let Some(v) = value {
+            emit(grid.ts(), v);
+        }
+        grid.advance();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub(crate) enum Kernel {
     Selector(Pick),
@@ -114,8 +270,24 @@ impl EvalContext {
         self.steps
     }
 
+    #[inline]
     pub(crate) fn step_at(&self, i: i128) -> i64 {
         (i128::from(self.params.start_ms) + i * i128::from(self.params.step_ms)) as i64
+    }
+
+    #[inline]
+    pub(crate) fn grid_cursor(&self, next: i128) -> GridCursor {
+        let ts = if next < self.steps {
+            self.step_at(next)
+        } else {
+            0
+        };
+        GridCursor {
+            next,
+            steps: self.steps,
+            ts,
+            step_ms: self.params.step_ms,
+        }
     }
 
     #[cfg(test)]
@@ -293,6 +465,15 @@ impl BufferedSeriesIterator {
 }
 
 impl WindowBuffer {
+    #[inline]
+    pub(crate) fn sample_cursor(&self) -> SampleCursor {
+        SampleCursor {
+            base: self.base,
+            l: self.lo - self.base,
+            h: self.hi - self.base,
+        }
+    }
+
     pub(crate) fn new(context: &EvalContext) -> Self {
         let sweep = match context.kernel() {
             Kernel::Range(RangeOp::Func(func)) => Sweep::new(func),
@@ -479,32 +660,59 @@ impl WindowBuffer {
         budget: &mut WorkBudget,
         emit: &mut impl FnMut(i64, f64),
     ) {
-        match context.kernel() {
-            Kernel::Selector(pick) => advance_selector(self, context, ts, vs, pick, budget, emit),
-            Kernel::Range(RangeOp::Func(func)) => advance_range(
-                self,
-                context,
-                ts,
-                vs,
-                PureWindowOp::Func(func),
-                budget,
-                emit,
-            ),
-            Kernel::Range(RangeOp::PredictLinear(seconds)) => {
+        match (context.kernel(), context.params().at_ms) {
+            (Kernel::Selector(pick), Some(at)) => {
+                advance_selector_at(self, context, ts, vs, pick, at, budget, emit)
+            }
+            (Kernel::Selector(pick), None) => {
+                advance_selector(self, context, ts, vs, pick, budget, emit)
+            }
+            (Kernel::Range(RangeOp::Func(func)), Some(at)) => {
+                advance_range_at(self, context, ts, vs, func, at, budget, emit)
+            }
+            (Kernel::Range(RangeOp::Func(func)), None) => {
+                advance_range(self, context, ts, vs, func, budget, emit)
+            }
+            (Kernel::Range(RangeOp::PredictLinear(seconds)), Some(at)) => {
+                advance_predict_linear_at(
+                    self,
+                    context,
+                    ts,
+                    vs,
+                    f64::from_bits(seconds),
+                    at,
+                    budget,
+                    emit,
+                )
+            }
+            (Kernel::Range(RangeOp::PredictLinear(seconds)), None) => {
                 advance_predict_linear(self, context, ts, vs, f64::from_bits(seconds), budget, emit)
             }
-            Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))) => {
-                advance_extended(self, context, ts, vs, op, budget, emit)
+            (Kernel::Range(RangeOp::Extend(boundary)), Some(at)) => {
+                advance_extend_at(self, context, ts, vs, boundary, at, budget, emit)
             }
-            Kernel::Range(RangeOp::QuantileOverTime(phi)) => advance_range(
-                self,
-                context,
-                ts,
-                vs,
-                PureWindowOp::QuantileOverTime(phi),
-                budget,
-                emit,
-            ),
+            (Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth)), Some(at)) => {
+                advance_extended_at(self, context, ts, vs, op, at, budget, emit)
+            }
+            (
+                Kernel::Range(op @ (RangeOp::Bounded(..) | RangeOp::Smooth | RangeOp::Extend(_))),
+                None,
+            ) => advance_extended(self, context, ts, vs, op, budget, emit),
+            (Kernel::Range(RangeOp::QuantileOverTime(phi)), Some(at)) => {
+                advance_quantile_over_time_at(
+                    self,
+                    context,
+                    ts,
+                    vs,
+                    f64::from_bits(phi),
+                    at,
+                    budget,
+                    emit,
+                )
+            }
+            (Kernel::Range(RangeOp::QuantileOverTime(phi)), None) => {
+                advance_quantile_over_time(self, context, ts, vs, f64::from_bits(phi), budget, emit)
+            }
         }
     }
 
@@ -1964,5 +2172,20 @@ mod tests {
             out.finish_row();
             assert_eq!(rows(&out.take_all())[0].len(), 1000);
         }
+    }
+
+    #[test]
+    fn sample_cursor_keeps_h_ge_l_when_budget_runs_out_in_a_gap() {
+        let ts = [10, 20, 30, 100];
+        let mut cursor = SampleCursor {
+            base: 0,
+            l: 0,
+            h: 0,
+        };
+        let mut budget = WorkBudget::new(2);
+
+        assert!(!cursor.advance_left(&ts, 50, &mut budget, |_| {}));
+        assert_eq!(cursor.len(), 0);
+        assert!(ts[cursor.range()].is_empty());
     }
 }

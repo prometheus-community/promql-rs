@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::buffer::{EvalContext, WindowBuffer, WorkBudget};
+use crate::buffer::{replay_pinned, EvalContext, WindowBuffer, WorkBudget};
 use crate::math;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
@@ -176,29 +176,6 @@ impl fmt::Debug for RangeOp {
             RangeOp::Smooth => write!(f, "Smooth"),
             RangeOp::Extend(boundary) => write!(f, "Extend({boundary:?})"),
             RangeOp::QuantileOverTime(phi) => write!(f, "QuantileOverTime({phi})"),
-        }
-    }
-}
-
-/// Range operations whose output depends only on the samples in the window,
-/// without needing the evaluation step timestamp (unlike [`RangeOp::PredictLinear`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
-pub enum PureWindowOp {
-    Func(Func),
-    QuantileOverTime(u64),
-}
-
-impl PureWindowOp {
-    fn value_work(self, samples: usize) -> usize {
-        match self {
-            Self::Func(func) => func.value_work(samples),
-            Self::QuantileOverTime(_) => samples,
-        }
-    }
-    fn evaluate(self, w: &Window, scratch: &mut Vec<f64>) -> Option<f64> {
-        match self {
-            Self::Func(func) => evaluate(func, w),
-            Self::QuantileOverTime(phi) => quantile_over_time(w, f64::from_bits(phi), scratch),
         }
     }
 }
@@ -483,105 +460,6 @@ impl Sweep {
             _ => return None,
         })
     }
-
-    /// Sample `i` joins the window's end; `lo` is its start, so a pair
-    /// arrives with `i` only once its left half is inside. `vs` holds
-    /// ordinals from `base` on: the tracked indices stay absolute so that
-    /// trimming the buffer's front never has to rewrite them.
-    fn enter(
-        &mut self,
-        i: usize,
-        lo: usize,
-        base: usize,
-        vs: &[f64],
-        budget: &mut WorkBudget,
-    ) -> bool {
-        let at = |j: usize| vs[j - base];
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if !budget.take() {
-                    return false;
-                }
-                if i > lo && at(i) < at(i - 1) {
-                    resets.push_back(i - 1);
-                }
-            }
-            Sweep::Extremum { candidates, max } => {
-                if at(i).is_nan() {
-                    return budget.take();
-                }
-                // A strict comparison keeps the earliest of equal
-                // values, which is the one `min_of`'s fold settles on
-                // and the only way `-0.0` against `0.0` agrees.
-                while let Some(&back) = candidates.back() {
-                    let beaten = if *max {
-                        at(back) < at(i)
-                    } else {
-                        at(back) > at(i)
-                    };
-                    if !beaten {
-                        break;
-                    }
-                    if !budget.take() {
-                        // This sample has not entered yet. Resuming at i is
-                        // safe: already removed candidates stay beaten.
-                        return false;
-                    }
-                    candidates.pop_back();
-                }
-                if !budget.take() {
-                    return false;
-                }
-                candidates.push_back(i);
-            }
-        }
-        true
-    }
-
-    fn leave(&mut self, i: usize) {
-        match self {
-            Sweep::Counter { resets, .. } => {
-                if resets.front() == Some(&i) {
-                    resets.pop_front();
-                }
-            }
-            Sweep::Extremum { candidates, .. } => {
-                if candidates.front() == Some(&i) {
-                    candidates.pop_front();
-                }
-            }
-        }
-    }
-
-    fn value_work(&self) -> usize {
-        match self {
-            Sweep::Counter { resets, .. } => resets.len(),
-            Sweep::Extremum { .. } => 0,
-        }
-    }
-
-    /// The step's value, `None` where `evaluate` gives `None`. `lo`
-    /// rebases the tracked indices onto the window's slices.
-    fn value(&self, w: &Window, lo: usize) -> Option<f64> {
-        if w.ts.is_empty() {
-            return None;
-        }
-        match self {
-            Sweep::Counter { resets, is_rate } => {
-                let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
-                for i in resets {
-                    result += w.vs[i - lo];
-                }
-                extrapolated_rate(w, result, true, *is_rate)
-            }
-            Sweep::Extremum { candidates, .. } => Some(match candidates.front() {
-                Some(i) => w.vs[i - lo],
-                // Every sample is NaN, and `min_of` folds those to the
-                // last one rather than the first.
-                None => w.vs[w.vs.len() - 1],
-            }),
-        }
-    }
 }
 
 /// Evaluate the steps of `it`'s open series that are ready.
@@ -589,7 +467,7 @@ impl Sweep {
 /// A step is ready once its window's end is at or before `last_t`: the
 /// samples still to come cannot land in it. Close sets `last_t` to MAX.
 /// Edge and step cursors survive budget exhaustion. Computing one value
-/// (`evaluate` or `Sweep::value`) remains indivisible, including its ordered
+/// (`evaluate` or a sweep fold) remains indivisible, including its ordered
 /// float fold; this is not wall-clock preemption.
 /// Evaluating as the chunks arrive, rather than at close,
 /// is what lets the buffer drop everything below `lo` between chunks.
@@ -603,149 +481,340 @@ pub(crate) fn advance_range(
     context: &EvalContext,
     ts: &[i64],
     vs: &[f64],
-    func: PureWindowOp,
+    func: Func,
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    let WindowBuffer {
-        sweep,
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        pinned_value,
-        scratch,
-        ..
-    } = it;
+    if it.sweep.is_none() {
+        advance_refold(
+            it,
+            context,
+            ts,
+            vs,
+            budget,
+            emit,
+            |w, _| evaluate(func, w),
+            |n| func.value_work(n),
+        );
+        return;
+    }
+
     debug_assert_eq!(ts.len(), vs.len());
     let p = context.params();
-    let steps = context.steps();
-
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
     // A window ending after this may still gain a sample.
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
     };
-    let base = *base;
-    // Indices relative to the slices.
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
+    let mut samples = it.sample_cursor();
+    let base = it.base;
+    let Some(sweep) = it.sweep.as_mut() else {
+        unreachable!("checked sweep.is_none() above");
     };
 
-    // `@` pins the window: it is evaluated once, when it is ready, and
-    // repeated across the whole grid.
-    if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end > ready {
-            return;
-        }
-        if budget.exhausted() {
-            return;
-        }
-        let value = *pinned_value.get_or_insert_with(|| {
-            let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
-            let h = ts.partition_point(|t| *t <= range_end);
-            let value = func.evaluate(&window(l, h, range_end), scratch);
-            budget.account_kernel(func.value_work(h - l));
-            value
-        });
-        while *next_step < steps && budget.take() {
-            if let Some(v) = value {
-                emit(context.step_at(*next_step), v);
-            }
-            *next_step += 1;
-        }
-        return;
-    }
-
-    // Both window edges only move forward with the step, so a sweep sees
-    // every sample enter once and leave once, across chunks too. The two
-    // loops are one `match` above the step loop rather than a branch
-    // inside it, so the refolding path pays neither the calls nor the
-    // dispatch in them. As in `advance_selector`, the cursor lives in
-    // locals relative to the slice and the step moves by addition, which
-    // may wrap past the last step, unread; a sweep's indices stay absolute.
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = (i128::from(p.start_ms) + next * i128::from(p.step_ms)) as i64;
+    // Hoist the `Counter`/`Extremum` dispatch out of the sample and step
+    // loops so each variant runs a tight, inlined loop without per-sample
+    // calls to `Sweep::enter` or `Sweep::value`.
     match sweep {
-        None => {
-            'steps: while next < steps {
-                let range_end = step - p.offset_ms;
-                if range_end > ready {
+        Sweep::Counter { resets, is_rate } => {
+            let is_rate = *is_rate;
+            while !grid.is_done() {
+                let b = p.window_bounds(grid.ts());
+                if !b.is_ready(ready)
+                    || !samples.advance_left(ts, b.start, budget, |ord| {
+                        if resets.front() == Some(&ord) {
+                            resets.pop_front();
+                        }
+                    })
+                    || !samples.advance_right(ts, b.end, budget, |ord, lo_ord, budget| {
+                        if !budget.take() {
+                            return false;
+                        }
+                        if ord > lo_ord && vs[ord - base] < vs[ord - 1 - base] {
+                            resets.push_back(ord - 1);
+                        }
+                        true
+                    })
+                {
                     break;
-                }
-                let range_start = range_end - p.window_ms;
-                while l < ts.len() && ts[l] <= range_start {
-                    if !budget.take() {
-                        break 'steps;
-                    }
-                    l += 1;
-                }
-                h = h.max(l);
-                while h < ts.len() && ts[h] <= range_end {
-                    if !budget.take() {
-                        break 'steps;
-                    }
-                    h += 1;
                 }
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = func.evaluate(&window(l, h, range_end), scratch) {
-                    emit(step, v);
+                let range = samples.range();
+                if !range.is_empty() {
+                    let w = b.window(&ts[range.clone()], &vs[range], p.window_ms);
+                    let lo = samples.first_ord();
+                    let mut result = w.vs[w.vs.len() - 1] - w.vs[0];
+                    for &i in resets.iter() {
+                        result += w.vs[i - lo];
+                    }
+                    if let Some(v) = extrapolated_rate(&w, result, true, is_rate) {
+                        emit(grid.ts(), v);
+                    }
                 }
-                budget.account_kernel(func.value_work(h - l));
-                next += 1;
-                step = step.wrapping_add(p.step_ms);
+                budget.account_kernel(resets.len());
+                grid.advance();
             }
         }
-        Some(sweep) => {
-            'steps: while next < steps {
-                let range_end = step - p.offset_ms;
-                if range_end > ready {
+        Sweep::Extremum { candidates, max } => {
+            let max = *max;
+            while !grid.is_done() {
+                let b = p.window_bounds(grid.ts());
+                if !b.is_ready(ready)
+                    || !samples.advance_left(ts, b.start, budget, |ord| {
+                        if candidates.front() == Some(&ord) {
+                            candidates.pop_front();
+                        }
+                    })
+                    || !samples.advance_right(ts, b.end, budget, |ord, _, budget| {
+                        let v = vs[ord - base];
+                        if v.is_nan() {
+                            return budget.take();
+                        }
+                        // Strict comparison keeps the earliest equal value,
+                        // matching `min_of`'s fold and `-0.0` vs `0.0`.
+                        while let Some(&back) = candidates.back() {
+                            let beaten = if max {
+                                vs[back - base] < v
+                            } else {
+                                vs[back - base] > v
+                            };
+                            if !beaten {
+                                break;
+                            }
+                            if !budget.take() {
+                                // Resuming at `ord` is safe: popped candidates stay beaten.
+                                return false;
+                            }
+                            candidates.pop_back();
+                        }
+                        if !budget.take() {
+                            return false;
+                        }
+                        candidates.push_back(ord);
+                        true
+                    })
+                {
                     break;
-                }
-                let range_start = range_end - p.window_ms;
-                while l < ts.len() && ts[l] <= range_start {
-                    if !budget.take() {
-                        break 'steps;
-                    }
-                    if l < h {
-                        sweep.leave(base + l);
-                    }
-                    l += 1;
-                }
-                // A gap wider than the window leaves `h` behind `l`; the
-                // samples it skips never entered, and the state is empty.
-                h = h.max(l);
-                while h < ts.len() && ts[h] <= range_end {
-                    if !sweep.enter(base + h, base + l, base, vs, budget) {
-                        break 'steps;
-                    }
-                    h += 1;
                 }
                 if !budget.take() {
                     break;
                 }
-                if let Some(v) = sweep.value(&window(l, h, range_end), base + l) {
-                    emit(step, v);
+                let range = samples.range();
+                if !range.is_empty() {
+                    let v = match candidates.front() {
+                        Some(&i) => vs[i - base],
+                        // Every sample is NaN; `min_of` folds to the last one.
+                        None => vs[range.end - 1],
+                    };
+                    emit(grid.ts(), v);
                 }
-                budget.account_kernel(sweep.value_work());
-                next += 1;
-                step = step.wrapping_add(p.step_ms);
+                grid.advance();
             }
         }
     }
-    // A suspended left-edge walk can pass the previous right edge before
-    // reaching h.max(l) above. No skipped sample entered the sweep.
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    samples.commit(it);
+    grid.commit(it);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_range_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    func: Func,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    advance_refold_at(
+        it,
+        context,
+        ts,
+        vs,
+        at,
+        budget,
+        emit,
+        |w, _| evaluate(func, w),
+        |n| func.value_work(n),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_quantile_over_time_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    phi: f64,
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    advance_refold_at(
+        it,
+        context,
+        ts,
+        vs,
+        at,
+        budget,
+        emit,
+        |w, scratch| quantile_over_time(w, phi, scratch),
+        |n| n,
+    );
+}
+
+pub(crate) fn advance_quantile_over_time(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    phi: f64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+) {
+    advance_refold(
+        it,
+        context,
+        ts,
+        vs,
+        budget,
+        emit,
+        |w, scratch| quantile_over_time(w, phi, scratch),
+        |n| n,
+    );
+}
+
+/// `@` variant of [`advance_refold`]: evaluates the pinned window at `at`
+/// once when ready, then replays the cached value across the grid.
+#[allow(clippy::too_many_arguments)]
+fn advance_refold_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    at: i64,
+    budget: &mut WorkBudget,
+    emit: impl FnMut(i64, f64),
+    mut eval: impl FnMut(&Window, &mut Vec<f64>) -> Option<f64>,
+    work: impl Fn(usize) -> usize,
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let b = p.window_bounds(at);
+    if !b.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let value = *it.pinned_value.get_or_insert_with(|| {
+        let l = ts.partition_point(|t| *t <= b.start);
+        let h = ts.partition_point(|t| *t <= b.end);
+        let value = eval(
+            &b.window(&ts[l..h], &vs[l..h], p.window_ms),
+            &mut it.scratch,
+        );
+        budget.account_kernel(work(h - l));
+        value
+    });
+    replay_pinned(&mut grid, value, budget, emit);
+    grid.commit(it);
+}
+
+/// Shared step-window loop for step-invariant refolding kernels (ordinary
+/// non-swept range functions and `quantile_over_time`), specialized per
+/// kernel via monomorphization so the step loop pays no outer dispatch.
+#[allow(clippy::too_many_arguments)]
+fn advance_refold(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+    mut eval: impl FnMut(&Window, &mut Vec<f64>) -> Option<f64>,
+    work: impl Fn(usize) -> usize,
+) {
+    debug_assert_eq!(ts.len(), vs.len());
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    // A window ending after this may still gain a sample.
+    let Some(ready) = it.last_t else {
+        return;
+    };
+
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let b = p.window_bounds(grid.ts());
+        if !b.is_ready(ready) || !samples.advance_to(ts, b.start, b.end, budget) {
+            break;
+        }
+        if !budget.take() {
+            break;
+        }
+        let range = samples.range();
+        if let Some(v) = eval(
+            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
+            &mut it.scratch,
+        ) {
+            emit(grid.ts(), v);
+        }
+        budget.account_kernel(work(samples.len()));
+        grid.advance();
+    }
+    samples.commit(it);
+    grid.commit(it);
+}
+
+/// `@` variant of [`advance_predict_linear`]: pins the sample window at `at`
+/// while re-evaluating the regression intercept at each step's timestamp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_predict_linear_at(
+    it: &mut WindowBuffer,
+    context: &EvalContext,
+    ts: &[i64],
+    vs: &[f64],
+    seconds: f64,
+    at: i64,
+    budget: &mut WorkBudget,
+    mut emit: impl FnMut(i64, f64),
+) {
+    let p = context.params();
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
+        return;
+    }
+    let Some(ready) = it.last_t else {
+        return;
+    };
+    let b = p.window_bounds(at);
+    if !b.is_ready(ready) || budget.exhausted() {
+        return;
+    }
+    let l = ts.partition_point(|t| *t <= b.start);
+    let h = ts.partition_point(|t| *t <= b.end);
+    let w = b.window(&ts[l..h], &vs[l..h], p.window_ms);
+    while !grid.is_done() && budget.take() {
+        if let Some(value) = predict_linear(&w, seconds, grid.ts()) {
+            emit(grid.ts(), value);
+        }
+        budget.account_kernel(h - l);
+        grid.advance();
+    }
+    grid.commit(it);
 }
 
 /// `predict_linear` walks the same sample window as an ordinary range
@@ -761,91 +830,38 @@ pub(crate) fn advance_predict_linear(
     budget: &mut WorkBudget,
     mut emit: impl FnMut(i64, f64),
 ) {
-    let WindowBuffer {
-        base,
-        lo,
-        hi,
-        next_step,
-        last_t,
-        ..
-    } = it;
     let p = context.params();
-    let steps = context.steps();
-    if p.window_ms <= 0 || *next_step >= steps {
+    let mut grid = context.grid_cursor(it.next_step);
+    if p.window_ms <= 0 || grid.is_done() {
         return;
     }
-    let Some(ready) = *last_t else {
+    let Some(ready) = it.last_t else {
         return;
     };
-    let window = |l: usize, h: usize, range_end: i64| Window {
-        ts: &ts[l..h],
-        vs: &vs[l..h],
-        range_start: range_end - p.window_ms,
-        range_end,
-        range_ms: p.window_ms,
-    };
-    if let Some(at) = p.at_ms {
-        let range_end = at - p.offset_ms;
-        if range_end > ready {
-            return;
-        }
-        let l = ts.partition_point(|t| *t <= range_end - p.window_ms);
-        let h = ts.partition_point(|t| *t <= range_end);
-        let w = window(l, h, range_end);
-        while *next_step < steps {
-            if budget.exhausted() {
-                return;
-            }
-            let step = context.step_at(*next_step);
-            if !budget.take() {
-                return;
-            }
-            if let Some(value) = predict_linear(&w, seconds, step) {
-                emit(step, value);
-            }
-            budget.account_kernel(h - l);
-            *next_step += 1;
-        }
-        return;
-    }
-    let base = *base;
-    let (mut l, mut h, mut next) = (*lo - base, *hi - base, *next_step);
-    let mut step = (i128::from(p.start_ms) + next * i128::from(p.step_ms)) as i64;
-    while next < steps {
-        let range_end = step - p.offset_ms;
-        if range_end > ready {
+    let mut samples = it.sample_cursor();
+    while !grid.is_done() {
+        let b = p.window_bounds(grid.ts());
+        if !b.is_ready(ready) || !samples.advance_to(ts, b.start, b.end, budget) {
             break;
-        }
-        let range_start = range_end - p.window_ms;
-        while l < ts.len() && ts[l] <= range_start {
-            if !budget.take() {
-                break;
-            }
-            l += 1;
-        }
-        if budget.exhausted() {
-            break;
-        }
-        h = h.max(l);
-        while h < ts.len() && ts[h] <= range_end {
-            if !budget.take() {
-                break;
-            }
-            h += 1;
         }
         if !budget.take() {
             break;
         }
         // Intercept is the evaluation step, not `range_end`: with an
         // offset those differ, and upstream still passes `enh.Ts`.
-        if let Some(value) = predict_linear(&window(l, h, range_end), seconds, step) {
-            emit(step, value);
+        let range = samples.range();
+        if let Some(value) = predict_linear(
+            &b.window(&ts[range.clone()], &vs[range], p.window_ms),
+            seconds,
+            grid.ts(),
+        ) {
+            emit(grid.ts(), value);
         }
-        budget.account_kernel(h - l);
-        next += 1;
-        step = step.wrapping_add(p.step_ms);
+        budget.account_kernel(samples.len());
+        grid.advance();
     }
-    (*lo, *hi, *next_step) = (base + l, base + h.max(l), next);
+    samples.commit(it);
+    grid.commit(it);
 }
 
 #[cfg(test)]
@@ -1435,6 +1451,20 @@ mod tests {
         let context = EvalContext::new(Kernel::Range(RangeOp::Func(func)), p);
         let mut it = WindowBuffer::new(&context);
         (it.base, it.lo, it.hi) = (base, base, base);
+        let dispatch =
+            |it: &mut WindowBuffer, bts: &[i64], bvs: &[f64], out: &mut Vec<(i64, f64)>| {
+                let mut budget = WorkBudget::new(usize::MAX);
+                match p.at_ms {
+                    Some(at) => {
+                        advance_range_at(it, &context, bts, bvs, func, at, &mut budget, |t, v| {
+                            out.push((t, v))
+                        })
+                    }
+                    None => advance_range(it, &context, bts, bvs, func, &mut budget, |t, v| {
+                        out.push((t, v))
+                    }),
+                }
+            };
         let mut out = Vec::new();
         for (cts, cvs) in ts.chunks(k).zip(vs.chunks(k)) {
             for (t, v) in cts.iter().zip(cvs) {
@@ -1445,15 +1475,7 @@ mod tests {
             }
             it.last_t = cts.last().copied();
             let (bts, bvs) = (it.ts.clone(), it.vs.clone());
-            advance_range(
-                &mut it,
-                &context,
-                &bts,
-                &bvs,
-                PureWindowOp::Func(func),
-                &mut WorkBudget::new(usize::MAX),
-                |t, v| out.push((t, v)),
-            );
+            dispatch(&mut it, &bts, &bvs, &mut out);
             let dead = it.lo - it.base;
             it.ts.drain(..dead);
             it.vs.drain(..dead);
@@ -1461,15 +1483,7 @@ mod tests {
         }
         let (bts, bvs) = (it.ts.clone(), it.vs.clone());
         it.last_t = Some(i64::MAX);
-        advance_range(
-            &mut it,
-            &context,
-            &bts,
-            &bvs,
-            PureWindowOp::Func(func),
-            &mut WorkBudget::new(usize::MAX),
-            |t, v| out.push((t, v)),
-        );
+        dispatch(&mut it, &bts, &bvs, &mut out);
         out
     }
 
