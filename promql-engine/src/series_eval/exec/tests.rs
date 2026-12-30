@@ -742,29 +742,22 @@ async fn a_series_fills_the_sample_vectors_of_the_one_before_it() {
         assert_eq!(tail_samples(stream.output.as_ref().unwrap()), 4);
         assert_eq!(held(&stream), None);
 
-        // The ninth row doubles the output, which takes the tail's samples
-        // with it, and fills the batch: the tenth series waits, and nothing
-        // of the ninth is kept or charged.
+        // The ninth row doubles the room and fills the batch: the output
+        // takes the tail's samples into vectors sized for exactly the
+        // batch's forty-one, the tenth series waits, and nothing of the
+        // ninth is kept or charged.
         assert_eq!(run(&mut stream, 9), 0);
-        assert_eq!(room(&stream), (72, 0, 80));
+        assert_eq!(room(&stream), (41, 0, 80));
         assert!(stream.output_ready && stream.current.is_none());
-        let steps = |early: f64, last: f64| {
-            let mut steps: Vec<_> = (600..800)
-                .step_by(50)
-                .map(|t| (t, early.to_bits()))
-                .collect();
-            steps.push((800, last.to_bits()));
-            steps
-        };
         let mut expected: Vec<_> = ["a", "b", "c", "d", "e"]
             .into_iter()
-            .map(|pod| (pod.to_owned(), steps(1., 5.)))
+            .map(|pod| (pod.to_owned(), step_answers(600, 1., 5.)))
             .collect();
         expected.extend([
-            ("f".to_owned(), steps(2., 6.)),
+            ("f".to_owned(), step_answers(600, 2., 6.)),
             ("g".to_owned(), vec![(800, 3f64.to_bits())]),
-            ("h".to_owned(), steps(4., 4.)),
-            ("i".to_owned(), steps(8., 8.)),
+            ("h".to_owned(), step_answers(600, 4., 4.)),
+            ("i".to_owned(), step_answers(600, 8., 8.)),
         ]);
         assert_eq!(answers(&[stream.emit().unwrap()]), expected);
         assert_charged(&stream);
@@ -775,7 +768,7 @@ async fn a_series_fills_the_sample_vectors_of_the_one_before_it() {
         assert!(stream.finish_series().unwrap());
         assert_eq!(
             answers(&[stream.emit().unwrap()]),
-            [("j".to_owned(), steps(9., 9.))]
+            [("j".to_owned(), step_answers(600, 9., 9.))]
         );
         assert_charged(&stream);
         stream.release();
@@ -783,85 +776,280 @@ async fn a_series_fills_the_sample_vectors_of_the_one_before_it() {
     }
 }
 
-/// A batch that goes out while its tail holds rows takes them into buffers
-/// that hold exactly its samples, and its answers are those of a batch that
-/// never had a tail.
+// The steps a series of these tests answers: `early` at each step from
+// `from` up to 800, where it answers `last`.
+fn step_answers(from: i64, early: f64, last: f64) -> Vec<(i64, u64)> {
+    let mut steps: Vec<_> = (from..800)
+        .step_by(50)
+        .map(|t| (t, early.to_bits()))
+        .collect();
+    steps.push((800, last.to_bits()));
+    steps
+}
+
+// How a batch of the tests below goes out: full by its row budget, at
+// the end of its block, at the end of the input, or with a series still
+// under way, as when the input is pending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    Rows,
+    Block,
+    Input,
+    UnderWay,
+}
+
+// Feeds `rows` one at a time to a stream whose batches hold `rows.len()`
+// rows for `Ending::Rows` and any number otherwise, brings the batch to its
+// ending, and returns the stream with that batch ready to go out.
+async fn stream_at_ending(
+    rows: &[Row<'_>],
+    range: &RangeQuery,
+    binary: bool,
+    ending: Ending,
+    ctx: &SessionContext,
+) -> SeriesStream {
+    let source = Raw(vec![batch(rows, binary)]);
+    let physical = plan(&source, "{pod=~\".*\"}", range).await;
+    let batch_size = if ending == Ending::Rows {
+        rows.len()
+    } else {
+        100
+    };
+    let mut stream = private_stream(lower(&physical), ctx, batch_size);
+    for row in 0..rows.len() {
+        let input = batch(&rows[row..=row], binary);
+        stream.input_bytes = input.get_array_memory_size();
+        assert_eq!(stream.update(&input, 0).unwrap(), 1);
+        assert_charged(&stream);
+    }
+    match ending {
+        // The next series finds the batch full, or its block another one.
+        Ending::Rows | Ending::Block => {
+            let next = if ending == Ending::Rows {
+                BLOCK
+            } else {
+                block(1_000, 2_000)
+            };
+            let input = batch(&[(next, 99, "next", &[(590, 8.)])], binary);
+            stream.input_bytes = input.get_array_memory_size();
+            assert_eq!(stream.update(&input, 0).unwrap(), 0);
+            assert!(stream.output_ready && stream.current.is_none());
+        }
+        Ending::Input => {
+            assert!(stream.finish_series().unwrap());
+            assert!(stream.current.is_none());
+        }
+        Ending::UnderWay => assert!(stream.current.is_some()),
+    }
+    assert_charged(&stream);
+    stream
+}
+
+/// The row that fills a batch, or ends a block or the input, and that the
+/// output's vectors have no room for, is appended to them sized once for
+/// exactly the batch's samples, the rows of a tail with it: a tail would be
+/// emptied as the batch goes out.
+#[tokio::test]
+async fn the_last_row_of_a_batch_is_appended_to_vectors_sized_for_the_batch() {
+    let whole: &[(i64, f64)] = &[(590, 1.), (800, 5.)];
+    // Six rows of five samples leave two of the thirty-two slots the output
+    // kept when it lent eight. The seventh row's one sample fits, and the
+    // eighth, of five, is the first to need what was lent. Or the seventh's
+    // three need it, with the eighth series still to come, and wait in a
+    // tail that the eighth row finds.
+    for (seventh, steps_from, tail, total) in [(790, 800, 0, 36), (690, 700, 8, 38)] {
+        for (binary, ending) in [
+            (false, Ending::Rows),
+            (true, Ending::Rows),
+            (false, Ending::Block),
+            (false, Ending::Input),
+        ] {
+            let waits = [(seventh, 3.)];
+            let rows: [Row<'_>; 8] = [
+                (BLOCK, 1, "a", whole),
+                (BLOCK, 2, "b", whole),
+                (BLOCK, 3, "c", whole),
+                (BLOCK, 4, "d", whole),
+                (BLOCK, 5, "e", whole),
+                (BLOCK, 6, "f", &[(590, 2.), (800, 6.)]),
+                (BLOCK, 7, "g", &waits),
+                (BLOCK, 8, "h", &[(590, 4.), (800, 7.)]),
+            ];
+            let ctx = SessionContext::new();
+            let range = RangeQuery::new(600, 800, 50);
+            // What the eighth row finds, its series still under way.
+            let stream = stream_at_ending(&rows, &range, binary, Ending::UnderWay, &ctx).await;
+            let output = stream.output.as_ref().unwrap();
+            assert_eq!(
+                (output.samples.sample_capacity(), output.tail().len()),
+                (32, tail)
+            );
+            drop(stream);
+
+            let mut stream = stream_at_ending(&rows, &range, binary, ending, &ctx).await;
+            let output = stream.output.as_ref().unwrap();
+            assert_eq!(
+                (
+                    output.samples.sample_capacity(),
+                    output.tail().len(),
+                    output.grown()
+                ),
+                (total, 0, 40),
+                "{ending:?}"
+            );
+            assert_eq!(output.sample_count(), total);
+
+            let out = stream.emit().unwrap();
+            assert_charged(&stream);
+            let samples = out.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            for child in samples.values().as_struct().columns() {
+                assert_eq!(child.to_data().buffers()[0].capacity(), total * 8);
+            }
+            let mut expected: Vec<_> = ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .map(|pod| (pod.to_owned(), step_answers(600, 1., 5.)))
+                .collect();
+            expected.extend([
+                ("f".to_owned(), step_answers(600, 2., 6.)),
+                ("g".to_owned(), step_answers(steps_from, 3., 3.)),
+                ("h".to_owned(), step_answers(600, 4., 7.)),
+            ]);
+            assert_eq!(answers(&[out]), expected, "{ending:?}");
+            stream.release();
+            assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+        }
+    }
+}
+
+/// The row that fills a batch, or ends a block or the input, leaves the
+/// output as it is where the output's vectors hold it: no room is given up
+/// for vectors that no series will fill.
+#[tokio::test]
+async fn the_last_row_of_a_batch_that_fits_leaves_the_output_as_it_is() {
+    for (binary, ending) in [
+        (false, Ending::Rows),
+        (true, Ending::Rows),
+        (false, Ending::Block),
+        (false, Ending::Input),
+    ] {
+        // Forty-one samples, eight and sixteen. The second row doubles the
+        // room to eighty-two slots and its eight go on, so the vectors
+        // keep seventy-four. The third series grows them to sixteen, which
+        // a series after it could be handed only from vectors of sixty-six.
+        let rows: [Row<'_>; 3] = [
+            (BLOCK, 1, "a", &[(590, 1.)]),
+            (BLOCK, 2, "b", &[(765, 2.)]),
+            (BLOCK, 3, "c", &[(725, 3.)]),
+        ];
+        let ctx = SessionContext::new();
+        let range = RangeQuery::new(600, 800, 5);
+        let room = |stream: &SeriesStream| {
+            let output = stream.output.as_ref().unwrap();
+            (
+                output.samples.sample_capacity(),
+                output.tail().len(),
+                output.grown(),
+                output.sample_count(),
+            )
+        };
+        // What the third row finds, its series still under way.
+        let stream = stream_at_ending(&rows, &range, binary, Ending::UnderWay, &ctx).await;
+        assert_eq!(room(&stream), (74, 0, 82, 49));
+        drop(stream);
+
+        let mut stream = stream_at_ending(&rows, &range, binary, ending, &ctx).await;
+        assert_eq!(room(&stream), (74, 0, 82, 65), "{ending:?}");
+
+        let out = stream.emit().unwrap();
+        assert_charged(&stream);
+        let samples = out.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+        for child in samples.values().as_struct().columns() {
+            assert_eq!(child.to_data().buffers()[0].capacity(), 74 * 8);
+        }
+        let counts: Vec<_> = answers(&[out])
+            .into_iter()
+            .map(|(pod, steps)| (pod, steps.len(), steps[0].0, steps[0].1))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("a".to_owned(), 41, 600, 1f64.to_bits()),
+                ("b".to_owned(), 8, 765, 2f64.to_bits()),
+                ("c".to_owned(), 16, 725, 3f64.to_bits()),
+            ]
+        );
+        stream.release();
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// A batch that goes out while its tail holds rows, as with a series under
+/// way and the input pending, takes them into buffers that hold exactly its
+/// samples, and its answers are those of a batch that never had a tail.
 #[tokio::test]
 async fn a_batch_goes_out_with_the_rows_in_its_tail() {
     for binary in [false, true] {
         let whole: &[(i64, f64)] = &[(590, 1.), (800, 5.)];
-        let rows: [Row<'_>; 9] = [
+        // The seventh row's three samples need the room the output lent,
+        // with the eighth series still to come.
+        let rows: [Row<'_>; 8] = [
             (BLOCK, 1, "a", whole),
             (BLOCK, 2, "b", whole),
             (BLOCK, 3, "c", whole),
             (BLOCK, 4, "d", whole),
             (BLOCK, 5, "e", whole),
             (BLOCK, 6, "f", &[(590, 2.), (800, 6.)]),
-            (BLOCK, 7, "g", &[(790, 3.)]),
+            (BLOCK, 7, "g", &[(690, 3.)]),
             (BLOCK, 8, "h", &[(590, 4.), (800, 7.)]),
-            (BLOCK, 9, "i", &[(590, 8.)]),
         ];
-        let source = Raw(vec![batch(&rows, binary)]);
-        let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 50)).await;
         let ctx = SessionContext::new();
-        // Eight rows fill a batch: the eighth is the one that needs the
-        // room the output lent.
-        let mut stream = private_stream(lower(&physical), &ctx, 8);
-        for row in 0..8 {
-            let input = batch(&rows[row..=row], binary);
-            stream.input_bytes = input.get_array_memory_size();
-            assert_eq!(stream.update(&input, 0).unwrap(), 1);
-            assert_charged(&stream);
-        }
-        let input = batch(&rows[8..=8], binary);
-        stream.input_bytes = input.get_array_memory_size();
-        assert_eq!(stream.update(&input, 0).unwrap(), 0);
-        assert_charged(&stream);
-        assert!(stream.output_ready && stream.current.is_none());
+        let range = RangeQuery::new(600, 800, 50);
+        let mut stream = stream_at_ending(&rows, &range, binary, Ending::UnderWay, &ctx).await;
         let output = stream.output.as_ref().unwrap();
         assert_eq!(
             (output.samples.sample_capacity(), output.tail().len()),
             (32, 8)
         );
-        assert_eq!((output.sample_count(), tail_samples(output)), (36, 4));
+        // One of the seventh row's samples waits in the tail.
+        assert_eq!((output.sample_count(), tail_samples(output)), (33, 1));
+        // The series under way grew its own vectors: none went on from the
+        // row that waits.
+        let own = held(&stream).expect("five steps answered");
+        assert_eq!((own.2, own.3), (5, 8));
 
         let out = stream.emit().unwrap();
         assert_charged(&stream);
         let samples = out.column_by_name(SAMPLES).unwrap().as_list::<i32>();
-        assert_eq!(samples.values().len(), 36);
+        assert_eq!(samples.values().len(), 33);
         for child in samples.values().as_struct().columns() {
-            assert_eq!(child.to_data().buffers()[0].capacity(), 36 * 8);
+            assert_eq!(child.to_data().buffers()[0].capacity(), 33 * 8);
         }
-        let steps = |early: f64, last: f64| {
-            let mut steps: Vec<_> = (600..800)
-                .step_by(50)
-                .map(|t| (t, early.to_bits()))
-                .collect();
-            steps.push((800, last.to_bits()));
-            steps
-        };
         let mut expected: Vec<_> = ["a", "b", "c", "d", "e"]
             .into_iter()
-            .map(|pod| (pod.to_owned(), steps(1., 5.)))
+            .map(|pod| (pod.to_owned(), step_answers(600, 1., 5.)))
             .collect();
         expected.extend([
-            ("f".to_owned(), steps(2., 6.)),
-            ("g".to_owned(), vec![(800, 3f64.to_bits())]),
-            ("h".to_owned(), steps(4., 7.)),
+            ("f".to_owned(), step_answers(600, 2., 6.)),
+            ("g".to_owned(), step_answers(700, 3., 3.)),
         ]);
         assert_eq!(answers(&[out]), expected);
+        // The series under way is as it was, and its row follows.
+        assert_eq!(held(&stream), Some(own));
+        assert!(stream.finish_series().unwrap());
+        let last = ("h".to_owned(), step_answers(600, 4., 7.));
+        assert_eq!(answers(&[stream.emit().unwrap()]), [last]);
+        assert_charged(&stream);
         stream.release();
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }
 
 /// Within a batch a series writes its label values over the strings the
-/// one before it left where they hold exactly its values' bytes, and takes
-/// strings of its own where they do not, so it holds what an owned copy of
-/// its values would. The series here have one sample and no vectors, so
-/// their strings go on alone.
+/// one before it left, each resized to exactly its value's bytes, so it
+/// holds what an owned copy of its values would. The series here have one
+/// sample and no vectors, so their strings go on alone.
 #[tokio::test]
-async fn a_series_writes_its_label_values_over_strings_that_fit_them_exactly() {
+async fn a_series_writes_its_label_values_over_strings_resized_to_fit_them() {
     let long = "first-long-label-value";
     let other = "other-long-label-value";
     for binary in [false, true] {
@@ -900,7 +1088,7 @@ async fn a_series_writes_its_label_values_over_strings_that_fit_them_exactly() {
         run(&mut stream, 1);
         assert_eq!(label(&stream), (other.to_owned(), pointer, capacity));
 
-        // A shorter one takes a string of its own, and nothing of the long
+        // For a shorter one the string shrinks, and nothing of the long
         // one stays with the series.
         run(&mut stream, 2);
         let (value, pointer, capacity) = label(&stream);
@@ -1062,6 +1250,47 @@ async fn a_series_held_back_by_a_full_batch_keeps_only_its_own_samples() {
     assert_eq!((pod.as_str(), samples.len()), ("k", SHORT as usize));
     assert_eq!(samples[0], (STEPS - SHORT, 4f64.to_bits()));
     assert_eq!(samples[SHORT as usize - 1], (STEPS - 1, 4f64.to_bits()));
+    stream.release();
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// A batch that reaches its sample budget with a row is full with it: it
+/// goes out before the next series opens, and that row takes the room the
+/// output lent in the output's own vectors.
+#[tokio::test]
+async fn a_batch_full_by_its_samples_goes_out_before_the_next_series_opens() {
+    // Sixteen series of 65,536 samples are the budget exactly.
+    const STEPS: i64 = 65_536;
+    assert_eq!(16 * STEPS as usize, BATCH_SAMPLES);
+    let span = block(0, 200_000);
+    let whole: &[(i64, f64)] = &[(0, 1.)];
+    let rows: Vec<Row<'_>> = (1..=17).map(|id| (span, id, "a", whole)).collect();
+    let source = Raw(vec![batch(&rows, false)]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(0, STEPS - 1, 1)).await;
+    let ctx = SessionContext::new();
+    let mut stream = private_stream(lower(&physical), &ctx, 8192);
+    stream.input_bytes = source.0[0].get_array_memory_size();
+    // The seventeenth series closes the sixteenth and is not opened.
+    assert_eq!(stream.update(&source.0[0], 0).unwrap(), 16);
+    assert!(stream.output_ready && stream.current.is_none());
+    assert_charged(&stream);
+    let output = stream.output.as_ref().unwrap();
+    assert_eq!(
+        (output.samples.sample_capacity(), output.tail().len()),
+        (BATCH_SAMPLES, 0)
+    );
+    let first = stream.emit().unwrap();
+    assert_eq!(first.num_rows(), 16);
+    assert_charged(&stream);
+
+    assert_eq!(stream.update(&source.0[0], 16).unwrap(), 17);
+    assert!(stream.finish_series().unwrap());
+    let last = stream.emit().unwrap();
+    let samples = last.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+    assert_eq!(
+        (last.num_rows(), samples.values().len()),
+        (1, STEPS as usize)
+    );
     stream.release();
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
@@ -1244,15 +1473,37 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
         values.extend(timestamps.iter().map(|&sample| sample as f64));
         state::SingleSeriesSamples::Heap { timestamps, values }
     }
+    // What the last row of a full batch found: room in the vectors, or
+    // none, in room that does not rise or that rises with it, each with
+    // and without rows in a tail.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Last {
+        Fits,
+        Sized,
+        Merges,
+        Rises,
+        RisesMerging,
+    }
     // Rows whose vectors went on, and the times a buffer was sized: the
     // output's sample vectors by `make_room`, its tail, and the vectors
-    // again by appending a row.
-    fn run(lengths: &[usize]) -> (usize, usize, usize, usize) {
+    // again by appending a row. The batch is `full` with its last row, as
+    // one that reached its row or sample budget or the end of its block,
+    // or goes out for another reason with a series still to follow.
+    fn run(lengths: &[usize], full: bool) -> (usize, usize, usize, usize) {
+        drive(lengths, full).0
+    }
+    fn full(lengths: &[usize]) -> ((usize, usize, usize, usize), Last) {
+        let (counts, last) = drive(lengths, true);
+        (counts, last.expect("a last row"))
+    }
+    fn drive(lengths: &[usize], full: bool) -> ((usize, usize, usize, usize), Option<Last>) {
         let mut output = Output::new(BLOCK, &Fields::empty(), false);
         let mut alone = SamplesBuilder::default();
         let (mut spare, mut handed_on) = (0, 0);
         let (mut sized, mut tails, mut appended) = (0, 0, 0);
-        for &count in lengths {
+        let mut last = None;
+        for (row, &count) in lengths.iter().enumerate() {
+            let follows = !full || row + 1 != lengths.len();
             let total = output.sample_count() + count;
             let mut closing = series(count, spare, output.sample_count() as i64);
             let before = output.samples.sample_capacity();
@@ -1260,9 +1511,11 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
             // An output that holds all appending alone had before the row.
             let whole = before == alone.sample_capacity();
             let held = closing.capacity();
-            let lends = output.make_room(total, &mut closing);
-            // A series with no vectors takes no room, wherever its row goes.
-            assert!(lends || held != 0);
+            let reached = output.grown();
+            let lends = output.make_room(total, &mut closing, follows);
+            // A series with no vectors takes no room, wherever its row goes,
+            // and nothing goes on from a row that none follows.
+            assert!(lends == follows || (!lends && held != 0));
             let made = output.samples.sample_capacity();
             sized += usize::from(made != before);
             let in_tail = output.tail().len();
@@ -1289,7 +1542,28 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
             assert_eq!(output.grown(), alone.sample_capacity());
             assert!(room >= total);
             let lent = if lends { closing.capacity() } else { 0 };
-            if whole && lent == 0 {
+            if !follows {
+                // The row that none follows leaves output and series as
+                // they were where the vectors hold it. Any other is
+                // appended to vectors sized for exactly the batch's
+                // samples, the rows of a tail with it, its series having
+                // given back what it was handed.
+                let found = if total <= before {
+                    assert_eq!((made, in_tail, closing.capacity()), (before, 0, held));
+                    Last::Fits
+                } else {
+                    assert_eq!((made, in_tail), (total, 0));
+                    assert_eq!(closing.capacity(), grown_alone(count));
+                    match (output.grown() != reached, tail != 0) {
+                        (false, false) => Last::Sized,
+                        (false, true) => Last::Merges,
+                        (true, false) => Last::Rises,
+                        (true, true) => Last::RisesMerging,
+                    }
+                };
+                last = Some(found);
+                assert_eq!(own, made, "appending the row sizes nothing");
+            } else if whole && lent == 0 {
                 assert_eq!((made, in_tail), (before, 0), "left to the row");
                 assert_eq!(own, output.grown());
             } else {
@@ -1306,13 +1580,22 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
                 assert_eq!(lent, 0);
             }
             appended += usize::from(own != made);
+            // As the row is copied, the output and the series it came from
+            // hold no more than appending alone and a series that grew its
+            // own vectors.
+            assert!(room + closing.capacity() <= output.grown() + grown_alone(count));
             if lends {
                 spare = closing.capacity();
                 assert!(room + spare <= output.grown());
                 handed_on += usize::from(spare != 0);
             } else {
                 spare = 0;
-                assert_eq!(closing.capacity(), grown_alone(count));
+                // A series that another follows gave back what it was
+                // handed. One that none follows did so unless the vectors
+                // held its row.
+                if follows || total > before {
+                    assert_eq!(closing.capacity(), grown_alone(count));
+                }
                 assert!(room <= output.grown());
             }
             // To the byte: what the stream reserves for the output, and
@@ -1354,44 +1637,67 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
             .iter()
             .copied()
             .eq((0..total).map(|sample| sample as f64)));
-        (handed_on, sized, tails, appended)
+        ((handed_on, sized, tails, appended), last)
     }
 
     // Equal series: the first four rows leave no room and grow the output
     // by appending. Each doubling after them sizes it once, and a tail
     // holds the rows that need what it lent.
-    assert_eq!(run(&[5; 40]), (30, 4, 3, 3));
+    assert_eq!(run(&[5; 40], false), (30, 4, 3, 3));
     // The same rows going out from the tail, and at the doubling after it.
-    assert_eq!(run(&[5; 7]), (2, 1, 1, 3));
-    assert_eq!(run(&[5; 9]), (3, 2, 1, 3));
+    assert_eq!(run(&[5; 7], false), (2, 1, 1, 3));
+    assert_eq!(run(&[5; 9], false), (3, 2, 1, 3));
+    // The same rows where the batch is full with the last of them. The
+    // seventh needs room the output lent: the vectors are sized a second
+    // time, for it, and no tail is made. The eighth finds the seventh in
+    // the tail that row made, and the vectors are sized for both. With the
+    // ninth the room rises, and the vectors are sized for the batch. The
+    // fortieth fits and hands nothing on.
+    assert_eq!(full(&[5; 7]), ((2, 2, 0, 3), Last::Sized));
+    assert_eq!(full(&[5; 8]), ((2, 2, 1, 3), Last::Merges));
+    assert_eq!(full(&[5; 9]), ((2, 2, 1, 3), Last::RisesMerging));
+    assert_eq!(full(&[5; 40]), ((29, 4, 3, 3), Last::Fits));
+    // A last row of one sample in the eight slots the seventh handed on: it
+    // needs a slot of that room, and gives the eight back first.
+    assert_eq!(full(&[5, 5, 5, 5, 5, 5, 2, 1]), ((3, 2, 0, 3), Last::Sized));
+    // A last row that fits, from a series whose vectors a next one could
+    // be handed only from a smaller output: the output is not sized again.
+    assert_eq!(run(&[40, 8, 16], false), (2, 2, 0, 1));
+    assert_eq!(full(&[40, 8, 16]), ((1, 1, 0, 1), Last::Fits));
+    // A last row that fills the vectors to the slot, in eight slots it was
+    // handed for two samples: it keeps them until the caller frees it.
+    assert_eq!(full(&[5, 5, 5, 5, 5, 5, 2]), ((2, 1, 0, 3), Last::Fits));
+    // A batch of one row holds exactly that row.
+    assert_eq!(full(&[7]), ((0, 1, 0, 0), Last::Rises));
+    assert_eq!(full(&[0]), ((0, 0, 0, 0), Last::Fits));
     // A long series and a single sample in turn: the single samples carry
     // the long series' vectors to the next one.
     let alternating: Vec<_> = (0..60)
         .map(|row| if row % 2 == 0 { 300 } else { 1 })
         .collect();
-    assert_eq!(run(&alternating), (52, 4, 3, 2));
+    assert_eq!(run(&alternating, false), (52, 4, 3, 2));
     // One long series, then short ones: its row leaves no room, so its
     // vectors go nowhere and the output grows only by appending.
     let long_first: Vec<_> = std::iter::once(5_000).chain([1; 3_000]).collect();
-    assert_eq!(run(&long_first), (0, 0, 0, 2));
+    assert_eq!(run(&long_first, false), (0, 0, 0, 2));
     // Rising from nothing, and lengths with no pattern.
-    assert_eq!(run(&(0..200).collect::<Vec<_>>()), (183, 17, 11, 2));
+    assert_eq!(run(&(0..200).collect::<Vec<_>>(), false), (183, 17, 11, 2));
     let mixed: Vec<_> = (0..400).map(|row| (row * 7919) % 97).collect();
-    assert_eq!(run(&mixed), (379, 14, 6, 1));
+    assert_eq!(run(&mixed, false), (379, 14, 6, 1));
     // A row that needs the room lent takes all of it: the fifth series'
     // two slots would fit in what its row leaves, and do not go on.
-    assert_eq!(run(&[9, 3, 7, 9, 2, 4]), (2, 2, 1, 1));
+    assert_eq!(run(&[9, 3, 7, 9, 2, 4], false), (2, 2, 1, 1));
     // Vectors smaller than the room the output gave up for the ones before
     // them go on without sizing it: the fifth series' two slots after the
     // second's eight.
-    assert_eq!(run(&[40, 8, 3, 14, 2]), (3, 1, 0, 1));
+    assert_eq!(run(&[40, 8, 3, 14, 2], false), (3, 1, 0, 1));
     // A single sample in vectors its row leaves no room for: the ninth
     // series gives back the eight slots it was handed. The tenth has none,
     // and its row waits in the tail beside the ninth's.
-    assert_eq!(run(&[5, 5, 5, 5, 5, 5, 1, 1, 1, 1]), (4, 1, 1, 3));
+    assert_eq!(run(&[5, 5, 5, 5, 5, 5, 1, 1, 1, 1], false), (4, 1, 1, 3));
     // No vectors to hand on: the output is never sized here.
-    assert_eq!(run(&[1; 50]), (0, 0, 0, 5));
-    assert_eq!(run(&[0; 10]), (0, 0, 0, 0));
+    assert_eq!(run(&[1; 50], false), (0, 0, 0, 5));
+    assert_eq!(run(&[0; 10], false), (0, 0, 0, 0));
     // Whatever the lengths: every bound `run` asserts, row by row, for 500
     // generated batches of series with no samples, one, a few and thousands.
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -1402,6 +1708,7 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
         (state % bound as u64) as usize
     };
     let mut seen = (0, 0, 0, 0);
+    let mut last = [0; 5];
     for _ in 0..500 {
         let lengths: Vec<_> = (0..=below(120))
             .map(|_| match below(8) {
@@ -1412,7 +1719,8 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
                 _ => below(5_000),
             })
             .collect();
-        let (handed_on, sized, tails, appended) = run(&lengths);
+        let (handed_on, sized, tails, appended) = run(&lengths, false);
+        last[full(&lengths).1 as usize] += 1;
         seen = (
             seen.0 + handed_on,
             seen.1 + sized,
@@ -1423,6 +1731,15 @@ fn an_output_and_the_vectors_it_lent_hold_no_more_than_appending_alone() {
     // Every path is taken many times over: vectors handed on, the output
     // sized for them, rows in a tail, and rows that grow the output.
     assert!(seen.0 > 1_000 && seen.1 > 1_000 && seen.2 > 100 && seen.3 > 100);
+    // So is each thing the last row of a full batch can find, with every
+    // prefix of 200 batches of short rows going out as a full batch too.
+    for _ in 0..200 {
+        let lengths: Vec<_> = (0..=below(40)).map(|_| below(9)).collect();
+        for end in 1..=lengths.len() {
+            last[full(&lengths[..end]).1 as usize] += 1;
+        }
+    }
+    assert!(last.iter().all(|&found| found > 100), "{last:?}");
 }
 
 /// Short series carry a long series' vectors to the next long one: the

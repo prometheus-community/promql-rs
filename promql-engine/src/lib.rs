@@ -69,3 +69,9 @@ pub use params::{Params, Reach};
 pub use series::Series;
 pub use source::{Grouping, SelectHints, SelectorTable, SeriesSource, Shard};
 pub use value_type::{value_type, ValueType};
+
+/// Counts the allocator calls of the thread a unit test runs on, for the
+/// tests that say a path makes none.
+#[cfg(test)]
+#[global_allocator]
+pub(crate) static TEST_ALLOC: benchfmt::CountingAlloc = benchfmt::CountingAlloc::new();

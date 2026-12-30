@@ -500,7 +500,8 @@ struct CurrentSeries {
 /// at once, or they are dropped. Neither adds to what the stream would
 /// hold without them: the output lends the vectors their capacity
 /// ([`Output::make_room`]) and none go on that it cannot lend, and a label
-/// string is written over only where it fits the next value exactly.
+/// string is resized to exactly the next value before that is written over
+/// it.
 #[derive(Default)]
 struct Spare {
     labels: Vec<String>,
@@ -545,13 +546,16 @@ enum Room {
     /// vectors handed to the series under way had when they went on.
     Grown(usize),
     /// The samples past the room of `samples`, in the room it lent: there
-    /// from the row that needs that room until `samples` next grows or the
-    /// batch goes out. So `samples` grows once a doubling, as it does where
+    /// from the row that needs that room until `samples` is next sized, as
+    /// its room rises, for a row that none follows, or as the batch goes
+    /// out. So `samples` grows once a doubling, as it does where
     /// nothing is handed on, and is otherwise resized only to give up room
-    /// it lends and, as a batch goes out, to take what waits here. The tail
-    /// is all the room `samples` lacks: the two together are what appending
-    /// would have reached, nothing is lent while it is there, and it is
-    /// never resized. The rows' offsets say how many of its slots are
+    /// it lends, to hold a row that none follows, and, as a batch goes out,
+    /// to take what waits here or to hold just its samples where it has
+    /// room for more than twice as many (`SamplesBuilder::take_first`). The
+    /// tail is all the room `samples` lacks: the two together are what
+    /// appending would have reached, nothing is lent while it is there, and
+    /// it is never resized. The rows' offsets say how many of its slots are
     /// filled.
     Tail(Box<[(i64, f64)]>),
 }
@@ -618,15 +622,32 @@ impl Output {
     /// do not fit, the series first gives back what it was handed, and the
     /// caller frees it once the row is copied.
     ///
-    /// A row that needs room the output lent does not grow `samples` again:
-    /// a tail takes all the room `samples` lacks, and with it what `samples`
-    /// cannot hold, until that room next rises. No vectors go on from a row
-    /// that waits there.
+    /// A row that needs room the output lent, with another series still to
+    /// come, does not grow `samples` again: a tail takes all the room
+    /// `samples` lacks, and with it what `samples` cannot hold, until
+    /// `samples` is next sized. No vectors go on from a row that waits
+    /// there.
     ///
-    /// An output that holds all of its room and lends nothing is not
-    /// touched here: appending the row grows it, as it does where nothing
-    /// is handed on.
-    fn make_room(&mut self, total: usize, series: &mut state::SingleSeriesSamples) -> bool {
+    /// With another series still to come, an output that holds all of its
+    /// room and lends nothing is not touched here: appending the row grows
+    /// it, as it does where nothing is handed on.
+    ///
+    /// `follows` says whether another series may fill the vectors in this
+    /// batch. None does after the row that fills the batch, or ends a block
+    /// or the input: the batch goes out before another series opens. So
+    /// nothing goes on from that row, and the output gives up no room. A
+    /// row that fits what `samples` holds leaves output and series as they
+    /// are, for the caller to free the series once the row is copied. One
+    /// that does not is appended to `samples` sized for exactly the batch's
+    /// samples, the rows of a tail with it, once its series has given back
+    /// what it was handed: a tail would at once be emptied as the batch
+    /// goes out.
+    fn make_room(
+        &mut self,
+        total: usize,
+        series: &mut state::SingleSeriesSamples,
+        follows: bool,
+    ) -> bool {
         let before = self.grown();
         let grown = if total > before {
             before.saturating_mul(2).max(total).max(4)
@@ -634,6 +655,17 @@ impl Output {
             before
         };
         let capacity = self.samples.sample_capacity();
+        if !follows {
+            if total > capacity {
+                // The series is held beside the vectors as they are sized,
+                // so it first gives back what it would not have grown.
+                series.trim();
+                self.samples.set_sample_capacity(total);
+                self.take_tail(grown);
+            }
+            debug_assert!(self.samples.sample_capacity() + self.tail().len() <= grown);
+            return false;
+        }
         // The row needs room that `samples` lent, and leaves none to lend:
         // the tail takes all there is.
         let waits = grown == before && total > capacity;
@@ -861,7 +893,11 @@ impl SeriesStream {
         }
         let output = self.output.as_mut().expect("output builders");
         let current = self.current.as_mut().expect("sealed series");
-        let lends = output.make_room(total, &mut current.fold.out);
+        // A full batch goes out before another series opens, and a block
+        // or the input may end with none to open.
+        let full = output.rows() + 1 >= self.batch_size || total >= BATCH_SAMPLES;
+        let follows = reuse && !full;
+        let lends = output.make_room(total, &mut current.fold.out, follows);
         output.append(&current.fold.out);
         if let Some(builders) = &mut output.labels {
             for (builder, value) in builders
@@ -874,11 +910,8 @@ impl SeriesStream {
         // Both owned labels/results and their copied destination must fit.
         self.charge(0)?;
         let current = self.current.take().expect("sealed series");
-        let output = self.output.as_ref().expect("finished output row");
-        self.output_ready = output.rows() >= self.batch_size || total >= BATCH_SAMPLES;
-        if self.output_ready || !reuse {
-            // A full batch goes out before another series opens, and a block
-            // or the input may end with none to open.
+        self.output_ready = full;
+        if !follows {
             drop(current);
             self.charge(0)?;
             return Ok(Some(Spare::default()));

@@ -167,10 +167,10 @@ pub(crate) fn copy_label_values(labels: &StructArray, row: usize) -> Vec<String>
 }
 
 /// `row`'s label values written into `values`, the strings a finished
-/// series left behind. A string is written over only where its capacity
-/// is exactly the new value's length, and any other is allocated to fit. So
-/// the strings hold what an owned copy of the values would, and a series
-/// whose values are as long as the ones before it allocates nothing here.
+/// series left behind. A string is first resized to exactly the new value's
+/// length, which an allocator does in place where it can. So the strings
+/// hold what an owned copy of the values would, and a series whose values
+/// are as long as the ones before it calls no allocator here.
 pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &mut Vec<String>) {
     let columns = labels.columns();
     if values.capacity() == 0 {
@@ -179,10 +179,11 @@ pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &
     values.resize_with(columns.len(), String::new);
     for (value, column) in values.iter_mut().zip(columns) {
         let label = column.as_string_view().value(row);
-        if value.capacity() == label.len() {
-            value.clear();
+        value.clear();
+        if value.capacity() < label.len() {
+            value.reserve_exact(label.len());
         } else {
-            *value = String::with_capacity(label.len());
+            value.shrink_to(label.len());
         }
         value.push_str(label);
     }

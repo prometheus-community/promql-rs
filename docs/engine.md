@@ -201,14 +201,21 @@ vectors keep less than that room by the capacity of the vectors handed on, so
 output and vectors together hold no more than the output alone would. An
 identity whose vectors do not fit in the room its row leaves hands on only its
 label strings.
-A row that needs room the output lent goes, past what the output's vectors
-hold, into a tail that takes all of that room until they next grow or the
-batch goes out. So they grow once a doubling, and are otherwise resized only
-to give up room they lend and, as a batch goes out, to take what waits in the
-tail. No vectors are handed on from a row that waits there. The tail is
+A row that needs room the output lent, with another identity of its batch
+still to come, goes, past what the output's vectors hold, into a tail that
+takes all of that room until they are next sized: as their room rises, for a
+row that no identity follows, or as the batch goes out. So they grow once a
+doubling, and are otherwise resized only to give up room they lend, to hold a
+row that no identity follows, and, as a batch goes out, to take what waits in
+the tail or to hold just its samples where they have room for more than twice
+as many. No vectors are handed on from a row that waits there. The tail is
 allocated only while rows wait in it, and holds with the output's vectors what
-they alone would. A label string is written over only where its capacity is
-exactly the next value's length, and any other is allocated to fit. The stream
+they alone would. The identity that fills a batch, or is the last of its block
+or of the input, has none to hand its vectors to: the output gives up no room
+for them, and a row of it that the output's vectors have no room for is
+appended to them sized for exactly the batch's samples, the rows of a tail
+with it. A label string is resized to exactly the next value's length before
+that value is written over it, in place where the allocator can. The stream
 keeps nothing between identities: what is handed on goes at once to the
 identity that opens next, vectors that are not handed on are freed and
 uncharged at once, and so is the whole of an identity closed as a batch fills,

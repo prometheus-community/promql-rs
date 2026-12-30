@@ -573,11 +573,35 @@ fn label_rows(columns: &[(&str, &[&str])]) -> StructArray {
     )
 }
 
-/// What the next series does with a finished one's label strings: it
-/// writes over a string that holds exactly its value's bytes and allocates
-/// any other to fit, so the strings always hold what an owned copy would.
+/// A series whose label values are as long as those of the one before it
+/// calls no allocator for them: the strings are written over, not taken
+/// anew. A value one byte longer grows its string, once, and leaves the
+/// other alone.
 #[test]
-fn a_label_string_is_written_over_only_where_it_fits_the_value_exactly() {
+fn label_values_as_long_as_the_last_are_written_over_without_an_allocator_call() {
+    let labels = label_rows(&[
+        ("pod", &["web-1", "web-2", "web-3", "web-10"]),
+        ("job", &["api", "api", "db1", "db1"]),
+    ]);
+    let mut values = Vec::new();
+    copy_label_values_into(&labels, 0, &mut values);
+    let calls = |row: usize, values: &mut Vec<String>| {
+        let before = crate::TEST_ALLOC.snapshot();
+        copy_label_values_into(&labels, row, values);
+        before.delta_to(crate::TEST_ALLOC.snapshot()).allocs
+    };
+    assert_eq!(calls(1, &mut values), 0);
+    assert_eq!(calls(2, &mut values), 0);
+    assert_eq!(values, ["web-3", "db1"]);
+    assert_eq!(calls(3, &mut values), 1);
+    assert_eq!(values, ["web-10", "db1"]);
+}
+
+/// What the next series does with a finished one's label strings: it
+/// resizes each to exactly its value's bytes and writes the value over it,
+/// so the strings always hold what an owned copy would.
+#[test]
+fn a_label_string_is_resized_to_exactly_the_value_written_over_it() {
     let long = "a-job-name-longer-than-the-first";
     let labels = label_rows(&[
         (
@@ -600,8 +624,8 @@ fn a_label_string_is_written_over_only_where_it_fits_the_value_exactly() {
     );
     let (vector, pod) = (values.as_ptr(), values[0].as_ptr());
 
-    // A value as long as the one before it goes into that string. A longer
-    // one gets its own, and nothing of the three bytes is kept beside it.
+    // A value as long as the one before it goes into that string as it is.
+    // The string of a longer one grows to exactly its length.
     copy_label_values_into(&labels, 1, &mut values);
     assert_eq!(values, ["other-long-label-value", long]);
     assert_eq!((values.as_ptr(), values[0].as_ptr()), (vector, pod));
@@ -610,7 +634,8 @@ fn a_label_string_is_written_over_only_where_it_fits_the_value_exactly() {
         2 * std::mem::size_of::<String>() + "other-long-label-value".len() + long.len()
     );
 
-    // So does a shorter one: neither long string stays with the series.
+    // That of a shorter one shrinks to it: nothing of either long value
+    // stays with the series.
     copy_label_values_into(&labels, 2, &mut values);
     assert_eq!(values, ["b", "x"]);
     assert_eq!(values.as_ptr(), vector);
@@ -628,6 +653,21 @@ fn a_label_string_is_written_over_only_where_it_fits_the_value_exactly() {
         let copy = copy_label_values(&labels, row);
         assert_eq!(values, copy);
         assert_eq!(owned(&values), label_values_heap_size(&copy).unwrap());
+    }
+
+    // Values a byte or two longer or shorter than the one before them, as
+    // the names of neighbouring series are, each leave exactly their bytes.
+    let neighbours = label_rows(&[
+        ("pod", &["web-9", "web-10", "web-100", "web-8"]),
+        ("job", &["api", "api", "api", "api"]),
+    ]);
+    for row in 0..neighbours.len() {
+        copy_label_values_into(&neighbours, row, &mut values);
+        assert_eq!(values, copy_label_values(&neighbours, row));
+        assert_eq!(
+            owned(&values),
+            label_values_heap_size(&copy_label_values(&neighbours, row)).unwrap()
+        );
     }
 
     // The vector follows the schema it is given.
