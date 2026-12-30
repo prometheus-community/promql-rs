@@ -307,7 +307,7 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<LogicalPlan, EngineError> {
-        self.deadline()
+        self.deadline_for_expr()?
             .bound(QueryPhase::Plan, self.plan_range(source, expr, range))
             .await
     }
@@ -351,7 +351,7 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<LogicalPlan, EngineError> {
-        self.deadline()
+        self.deadline_for_expr()?
             .bound(QueryPhase::Plan, self.plan_instant(source, expr, at_ms))
             .await
     }
@@ -383,6 +383,14 @@ impl Engine {
 
     fn deadline(&self) -> Deadline {
         Deadline::after(self.options.timeout)
+    }
+
+    /// The deadline of a call that has nothing to parse, refused if it has
+    /// already passed as [`Self::parse_by`] refuses it.
+    fn deadline_for_expr(&self) -> Result<Deadline, EngineError> {
+        let deadline = self.deadline();
+        deadline.check(QueryPhase::Parse)?;
+        Ok(deadline)
     }
 
     /// [`Self::parse`], then the deadline. A query that does not parse is
@@ -419,7 +427,8 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<PreparedQuery, EngineError> {
-        self.prepare_by(self.deadline(), source, expr, range).await
+        self.prepare_by(self.deadline_for_expr()?, source, expr, range)
+            .await
     }
 
     async fn prepare_by(
@@ -490,7 +499,7 @@ impl Engine {
         expr: &Expr,
         range: &RangeQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        self.range_query_by(self.deadline(), source, expr, range)
+        self.range_query_by(self.deadline_for_expr()?, source, expr, range)
             .await
     }
 
@@ -535,7 +544,7 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
-        self.instant_query_by(self.deadline(), source, expr, at_ms)
+        self.instant_query_by(self.deadline_for_expr()?, source, expr, at_ms)
             .await
     }
 
@@ -546,8 +555,6 @@ impl Engine {
         expr: &Expr,
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
-        // A string has no plan to bound, and Go Prometheus refuses it too.
-        deadline.check(QueryPhase::Plan)?;
         if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }

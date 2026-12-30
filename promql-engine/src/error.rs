@@ -36,6 +36,8 @@ impl From<String> for SeriesError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueryPhase {
+    /// Before planning began: once the text has parsed, or at the start of a
+    /// call that takes an expression.
     Parse,
     /// Logical and physical planning, including the store's
     /// [`select`](crate::SeriesSource::select).
@@ -44,14 +46,14 @@ pub enum QueryPhase {
     Execute,
 }
 
-impl std::fmt::Display for QueryPhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            QueryPhase::Parse => "query parsing",
-            QueryPhase::Plan => "query planning",
-            // `env` in Go Prometheus, which has no name for the other two.
-            QueryPhase::Execute => "query execution",
-        })
+impl QueryPhase {
+    /// What Go Prometheus calls this moment. It selects the series as part of
+    /// the evaluation, so planning has no name of its own there.
+    fn upstream_name(self) -> &'static str {
+        match self {
+            QueryPhase::Parse => "query execution",
+            QueryPhase::Plan | QueryPhase::Execute => "expression evaluation",
+        }
     }
 }
 
@@ -122,12 +124,12 @@ pub enum EngineError {
     RuntimeBuild(#[source] std::io::Error),
 
     /// The deadline of [`EngineOptions::timeout`] passed:
-    /// `ErrQueryTimeout` in Go Prometheus, with its text but not always its
-    /// phase: past the start of the evaluation it says "expression
-    /// evaluation". Not a user error: Go Prometheus answers it with a 503.
+    /// `ErrQueryTimeout` in Go Prometheus, with its text. That has two names
+    /// for the phases, so match on [`QueryPhase`] to tell them apart. Not a
+    /// user error: Go Prometheus answers it with a 503.
     ///
     /// [`EngineOptions::timeout`]: crate::EngineOptions::timeout
-    #[error("query timed out in {0}")]
+    #[error("query timed out in {}", .0.upstream_name())]
     Timeout(QueryPhase),
 }
 

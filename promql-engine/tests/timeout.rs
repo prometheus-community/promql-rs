@@ -1,4 +1,5 @@
-//! `EngineOptions::timeout`: one deadline per call, and nothing left running.
+//! `EngineOptions::timeout`: one deadline per call, and nothing left running
+//! that yields. Work that holds its thread can outlive the call.
 //!
 //! Most tests run on Tokio's paused clock, which moves only when every task
 //! waits, so the deadline falls in the same place however slow the machine is.
@@ -277,28 +278,27 @@ async fn preparing_and_each_execution_have_their_own_deadline() {
     assert_eq!(values(&batches), [1.0, 2.0]);
 }
 
-/// All methods that plan, with the phase each one reports.
-async fn plan_every_way(engine: &Engine, source: &Slow, from_text: QueryPhase) {
+/// All methods that plan report `want`.
+async fn plan_every_way(engine: &Engine, source: &Slow, want: QueryPhase) {
     let expr = engine.parse("x").unwrap();
-    let plan = QueryPhase::Plan;
     let r = &RANGE;
-    assert_eq!(phase(engine.plan_async(source, "x", r).await), from_text);
-    assert_eq!(phase(engine.plan_expr_async(source, &expr, r).await), plan);
+    assert_eq!(phase(engine.plan_async(source, "x", r).await), want);
+    assert_eq!(phase(engine.plan_expr_async(source, &expr, r).await), want);
     let got = engine.plan_instant_async(source, "x", 0).await;
-    assert_eq!(phase(got), from_text);
+    assert_eq!(phase(got), want);
     let got = engine.plan_instant_expr_async(source, &expr, 0).await;
-    assert_eq!(phase(got), plan);
-    assert_eq!(phase(engine.prepare_async(source, "x", r).await), from_text);
+    assert_eq!(phase(got), want);
+    assert_eq!(phase(engine.prepare_async(source, "x", r).await), want);
     let got = engine.prepare_expr_async(source, &expr, r).await;
-    assert_eq!(phase(got), plan);
+    assert_eq!(phase(got), want);
     let got = engine.range_query_async(source, "x", r).await;
-    assert_eq!(phase(got), from_text);
+    assert_eq!(phase(got), want);
     let got = engine.range_query_expr_async(source, &expr, r).await;
-    assert_eq!(phase(got), plan);
+    assert_eq!(phase(got), want);
     let got = engine.instant_query_async(source, "x", 0).await;
-    assert_eq!(phase(got), from_text);
+    assert_eq!(phase(got), want);
     let got = engine.instant_query_expr_async(source, &expr, 0).await;
-    assert_eq!(phase(got), plan);
+    assert_eq!(phase(got), want);
 }
 
 #[tokio::test(start_paused = true)]
@@ -308,7 +308,8 @@ async fn a_store_that_waits_in_select_times_out_in_planning() {
     assert_eq!(source.started.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+/// On the paused clock the deadline is exactly now.
+#[tokio::test(start_paused = true)]
 async fn zero_has_already_passed() {
     let engine = engine(Duration::ZERO);
     let (source, _drops) = slow(Delay::Wait(secs(0)), Delay::Wait(secs(0)));
@@ -320,7 +321,7 @@ async fn zero_has_already_passed() {
     assert_eq!(phase(string), QueryPhase::Parse);
     let string = engine.parse("'s'").unwrap();
     let string = engine.instant_query_expr_async(&source, &string, 0).await;
-    assert_eq!(phase(string), QueryPhase::Plan);
+    assert_eq!(phase(string), QueryPhase::Parse);
 
     let prepared = Engine::new()
         .prepare_async(&source, "x", &RANGE)
@@ -356,6 +357,31 @@ async fn a_phase_that_never_yields_is_refused_when_it_ends() {
         .unwrap();
     let result = engine.execute_async(&prepared).await;
     assert_eq!(phase(result), QueryPhase::Execute);
+}
+
+/// `finalize` finds the duplicate label set, and sorts the whole result. Late,
+/// its error is kept because it runs inside the deadline.
+#[tokio::test]
+async fn the_final_checks_are_inside_the_deadline() {
+    let (mut source, _drops) = slow(
+        Delay::Wait(secs(0)),
+        Delay::Block(Duration::from_millis(50)),
+    );
+    let series =
+        ["x", "y"].map(|name| Series::new(&[("__name__", name)], vec![0], vec![1.0]).unwrap());
+    source.data = MemorySeriesSource::try_new(series.into())
+        .unwrap()
+        .partitions(NonZeroUsize::new(PARTITIONS).unwrap());
+    let prepared = Engine::new()
+        .prepare_async(&source, r#"-{__name__=~"x|y"}"#, &RANGE)
+        .await
+        .unwrap();
+    let engine = engine(Duration::from_millis(20));
+    let result = engine.execute_async(&prepared).await;
+    assert!(
+        matches!(&result, Err(EngineError::Query(m)) if m.contains("same labelset")),
+        "{result:?}"
+    );
 }
 
 /// Fails in `select`, once the deadline has passed.
@@ -513,9 +539,13 @@ fn no_timeout_needs_no_timer() {
 #[test]
 fn the_error_reads_as_in_go_prometheus() {
     let text = |phase| EngineError::Timeout(phase).to_string();
-    // `ErrQueryTimeout("query execution")` in promql/engine.go.
-    let execution = "query timed out in query execution";
-    assert_eq!(text(QueryPhase::Execute), execution);
-    assert_eq!(text(QueryPhase::Plan), "query timed out in query planning");
-    assert_eq!(text(QueryPhase::Parse), "query timed out in query parsing");
+    // The arguments of `contextDone` in promql/engine.go: `env` until the
+    // evaluation begins, "expression evaluation" from there on.
+    let evaluation = "query timed out in expression evaluation";
+    assert_eq!(
+        text(QueryPhase::Parse),
+        "query timed out in query execution"
+    );
+    assert_eq!(text(QueryPhase::Plan), evaluation);
+    assert_eq!(text(QueryPhase::Execute), evaluation);
 }
