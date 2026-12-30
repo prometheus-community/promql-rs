@@ -34,6 +34,9 @@ tikv-jemallocator = { version = "0.7", features = ["profiling"] }
 # would otherwise end up with two Arrows and a type mismatch at the seam.
 datafusion = "56.0.0"
 futures = "0.3"
+# Property-based tests (`#[hegel::test]`); the engine is a Rust dependency, no
+# server or Python. Still in beta upstream, so pin the minor version.
+hegeltest = "0.54.8"
 insta = { version = "1", features = ["filters"] }
 lrlex = "0.13"
 lrpar = "0.13"
@@ -48,6 +51,11 @@ serde_json = "1.0"
 thiserror = "2.0"
 toml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# Hegel's engine generates, replays and shrinks every property-test case; a
+# debug build of it runs the parser properties several times slower.
+[profile.dev.package.hegeltest-c]
+opt-level = 3
 
 [profile.bench]
 # Full debug info, which pprof reads to name inlined frames in a profile.
