@@ -66,6 +66,10 @@ pub struct EngineOptions {
     /// answers. A duration and not a function of the range: Go Prometheus
     /// ignores that argument.
     ///
+    /// Go Prometheus sets it again on every config reload. An engine keeps the
+    /// one it was built with, so a server builds a new [`Engine`] for a changed
+    /// interval.
+    ///
     /// No effect yet: every subquery is refused until the engine can evaluate
     /// one, see <https://github.com/prometheus-community/promql-rs/issues/140>.
     pub no_step_subquery_interval: Duration,

@@ -254,7 +254,7 @@ async fn plan_grid(
     let mut planner = Planner {
         state,
         source,
-        statement: query,
+        statement: Statement::of(query),
         grid: *query,
         root: unwrap_arg(expr),
         selectors: 0,
@@ -509,12 +509,30 @@ struct Planned {
     marked: bool,
 }
 
+/// The bounds of the query as asked for, which `@ start()` and `@ end()` name
+/// at any depth: `PreprocessExpr` resolves them before a subquery has a grid.
+///
+/// Not a [`RangeQuery`], so that passing it where a grid is wanted does not
+/// compile. The mistake would show only inside a subquery.
+#[derive(Debug, Clone, Copy)]
+struct Statement {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl Statement {
+    fn of(query: &RangeQuery) -> Self {
+        Self {
+            start_ms: query.start_ms,
+            end_ms: query.end_ms,
+        }
+    }
+}
+
 struct Planner<'a> {
     state: &'a dyn Session,
     source: &'a dyn SeriesSource,
-    /// The query as asked for, which `@ start()` and `@ end()` name at any
-    /// depth: `PreprocessExpr` resolves them before a subquery has a grid.
-    statement: &'a RangeQuery,
+    statement: Statement,
     /// The grid the node being planned evaluates on: the statement's, or
     /// inside a subquery that subquery's own.
     grid: RangeQuery,
@@ -1927,7 +1945,7 @@ fn check_selector_bounds(at_ms: Option<i64>, offset_ms: i64) -> Result<(), Engin
 fn resolve_at(
     timestamp: Option<i64>,
     start_or_end: Option<AtModifier>,
-    statement: &RangeQuery,
+    statement: Statement,
 ) -> Option<i64> {
     match (timestamp, start_or_end) {
         (Some(ts), _) => Some(ts),
@@ -2079,8 +2097,9 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
+    use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionContext;
-    use promql_parser::ast::{Expr, LabelMatcher};
+    use promql_parser::ast::{DurationExpr, Expr, LabelMatcher};
 
     use super::*;
     use crate::memory::MemorySeriesSource;
@@ -2345,7 +2364,7 @@ mod tests {
         let mut planner = Planner {
             state: &ctx.state(),
             source: &source,
-            statement: &range,
+            statement: Statement::of(&range),
             grid: range,
             root: &expr,
             selectors: 0,
@@ -2361,7 +2380,7 @@ mod tests {
             "the inner grid was in place for the selector"
         );
 
-        // The parser refuses both of these, a caller's own `Expr` can hold
+        // The parser refuses all of these, a caller's own `Expr` can hold
         // them. The range is named, not the grid start it would put off.
         let written = std::mem::replace(&mut sq.range_secs, 3e15);
         let err = planner.subquery(&sq, Above::default()).await.err().unwrap();
@@ -2370,34 +2389,54 @@ mod tests {
             "{err}"
         );
         sq.range_secs = written;
-        sq.range_expr = Some(Box::new(promql_parser::ast::DurationExpr {
-            op: ItemType::Step,
-            lhs: None,
-            rhs: None,
-            wrapped: false,
-            start_pos: 0,
-            end_pos: 0,
-        }));
-        let err = planner.subquery(&sq, Above::default()).await.err().unwrap();
-        assert!(
-            matches!(&err, EngineError::Unsupported(what)
-                if what == "a subquery with a duration expression"),
-            "{err}"
-        );
+        type Field = fn(&mut SubqueryExpr) -> &mut Option<Box<DurationExpr>>;
+        let fields: [(&str, Field); 3] = [
+            ("range", |sq| &mut sq.range_expr),
+            ("step", |sq| &mut sq.step_expr),
+            ("offset", |sq| &mut sq.original_offset_expr),
+        ];
+        for (name, field) in fields {
+            let mut sq = sq.clone();
+            *field(&mut sq) = Some(Box::new(DurationExpr {
+                op: ItemType::Step,
+                lhs: None,
+                rhs: None,
+                wrapped: false,
+                start_pos: 0,
+                end_pos: 0,
+            }));
+            let err = planner.subquery(&sq, Above::default()).await.err();
+            assert!(
+                matches!(&err, Some(EngineError::Unsupported(what))
+                    if what == "a subquery with a duration expression"),
+                "{name}: {err:?}"
+            );
+        }
     }
 
-    /// Everything inside a subquery is on its grid: a scalar series has its
-    /// steps, the operators above one keep them, and an argument that moves
-    /// along it is refused, though the instant query around it has one step.
+    /// Everything inside a subquery is on its grid: a selector, a range
+    /// function, `absent` and a scalar series have its steps, the operators
+    /// above one keep them, and an argument that moves along it is refused,
+    /// though the instant query around it has one step. The hints cannot show
+    /// this: the step a kernel evaluates on is not the one the store hears.
     #[tokio::test]
     async fn what_is_inside_a_subquery_follows_its_grid() {
-        let ctx = SessionContext::new();
-        let source = MemorySeriesSource::default();
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_query_planner(Arc::new(crate::series_eval::SeriesEvalQueryPlanner))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        // A sample every minute, whose value is the minute.
+        let a = promql_parser::parse_series_desc("a 0+1x10").expect("series line parses");
+        let source = MemorySeriesSource::from_descriptions(&[a], 60.0);
         let range = RangeQuery::new(600_000, 600_000, 1);
-        for query in [
-            "vector(time())[2m:1m]",
-            "sum(vector(time()))[2m:1m]",
-            "(vector(time()) + vector(0))[2m:1m]",
+        for (query, values) in [
+            ("a[2m:1m]", [9., 10.]),
+            ("last_over_time(a[90s])[2m:1m]", [9., 10.]),
+            ("absent(missing)[2m:1m]", [1., 1.]),
+            ("vector(time())[2m:1m]", [540., 600.]),
+            ("sum(vector(time()))[2m:1m]", [540., 600.]),
+            ("(vector(time()) + vector(0))[2m:1m]", [540., 600.]),
         ] {
             let expr = promql_parser::parse_expr(query).expect("query parses");
             let Expr::Subquery(sq) = &expr else {
@@ -2406,7 +2445,7 @@ mod tests {
             let mut planner = Planner {
                 state: &ctx.state(),
                 source: &source,
-                statement: &range,
+                statement: Statement::of(&range),
                 grid: range,
                 root: &expr,
                 selectors: 0,
@@ -2422,7 +2461,7 @@ mod tests {
                 panic!("{query}: one series, got {series:?}");
             };
             assert_eq!(series.timestamps(), [540_000, 600_000], "{query}");
-            assert_eq!(series.values(), [540., 600.], "{query}");
+            assert_eq!(series.values(), values, "{query}");
         }
 
         let err = plan_of("max_over_time(clamp_max(a, time())[5m:1m])", range)
