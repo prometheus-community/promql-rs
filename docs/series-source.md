@@ -73,7 +73,8 @@ special case for these modifiers.
 The remaining hints are advisory and may be ignored without changing results:
 
 - `step_ms` and `range_ms` may help choose aligned/downsampled data or prune
-  chunks, but never license changing exact window semantics.
+  chunks, but never license changing exact window semantics. Inside a subquery,
+  `step_ms` is the subquery's step.
 - `func` names the nearest function, not the entire expression. For example,
   `count_over_time` needs presence but `rate` needs values across its windows.
 - `grouping` carries the nearest `by` through label-keeping calls:

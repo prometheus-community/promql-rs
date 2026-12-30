@@ -73,6 +73,25 @@ one layer. The typed evaluator folds chunks directly, retaining numerical
 history separately from the source batch. Its current allocation limits are
 described below.
 
+## Subqueries
+
+A subquery is a range query of its own, planned on its own step grid
+(`subquery.rs`, after `subqueryEvaluationTimes`). Its steps are multiples of
+the subquery's step, from the first one inside the first outer window to the
+end of the last outer window. The planner swaps that grid in while it plans the
+inner expression, so nested subqueries, scalar folds and selectors all follow
+it. `@ start()` and `@ end()` still name the bounds of the whole query. A
+subquery without a step takes `EngineOptions::no_step_subquery_interval`.
+
+A selector inside a subquery asks the store for the range its grid reads. That
+can be narrower than the range Go Prometheus asks for: `getTimeRangesForSelector`
+adds up ranges and offsets without aligning them to a grid.
+
+Subqueries are still refused as unsupported, before the store is asked for the
+series inside them. No operator yet turns the inner rows into the samples the
+function over them reads. Only unit tests plan the inner expression, to check
+its grid.
+
 ## Blocks and transitions
 
 The store cuts time and stamps every row with `block_start` and `block_end`.
