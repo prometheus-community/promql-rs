@@ -542,8 +542,7 @@ fn a_label_name_may_not_contain_a_colon() {
 
 /// Upstream lexes a word with a colon as a metric identifier and never
 /// as an identifier, so it names no function: `a:b(c)` is an unexpected
-/// `(`. `lexer.l`'s rule for a name with a colon and its rule for a word
-/// match such a name at the same length, and the first one has to win.
+/// `(`.
 #[test]
 fn a_name_with_a_colon_is_not_a_function_name() {
     assert!(parse_expr("a:b").is_ok());

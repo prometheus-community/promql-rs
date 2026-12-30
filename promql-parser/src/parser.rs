@@ -113,26 +113,31 @@ impl<'input> NonStreamingLexer<'input, LexerTypes> for InjectingLexer<'_, '_, 'i
     }
 }
 
-/// Gives a word outside `{...}` its token: a keyword's if the whole word
-/// is that keyword in any ASCII case, `IDENT` otherwise. Upstream's
-/// `lexKeywordOrIdentifier` does the same: it looks the word up in `key`
-/// and keeps a word with a non-ASCII letter a name. `key` holds `inf`
-/// and `nan` too, as `NUMBER`, and so does the list here.
+/// Gives a word outside `{...}` its token, as upstream's
+/// `lexKeywordOrIdentifier` does: a keyword's if the whole word is that
+/// keyword in any ASCII case, `METRIC_IDENTIFIER` if it has a colon, and
+/// `IDENT` otherwise. Upstream looks the word up in `key` and keeps a
+/// word with a non-ASCII letter a name. `key` holds `inf` and `nan` too,
+/// as `NUMBER`, and so does the list here.
 ///
 /// `lexer.l` has one rule for such a word, `WORD`, and none for a
-/// keyword. lrlex tries every rule at every token, so a rule for each
-/// keyword is a cost every token of every query pays. The words are
-/// listed once, in `build.rs`, which writes `keyword_token` from them.
-/// Looking up every `IDENT` lexeme would be wrong: `build.rs` aliases a
-/// label name inside `{...}` onto `IDENT`, and the `group` of
-/// `{group="a"}` is a name.
+/// keyword or for a name with a colon. lrlex tries every rule at every
+/// token, so each such rule is a cost every token of every query pays.
+/// The words are listed once, in `build.rs`, which writes
+/// `keyword_token` from them. Looking up every `IDENT` lexeme would be
+/// wrong: `build.rs` aliases a label name inside `{...}` onto `IDENT`,
+/// and the `group` of `{group="a"}` is a name.
 fn keyword_or_identifier(input: &str, lexeme: Lexeme_) -> Lexeme_ {
     if lexeme.tok_id() != start_tokens::WORD {
         return lexeme;
     }
     let span = lexeme.span();
-    let tok = start_tokens::keyword_token(&input[span.start()..span.end()])
-        .unwrap_or(start_tokens::IDENT);
+    let word = &input[span.start()..span.end()];
+    let tok = match start_tokens::keyword_token(word) {
+        Some(tok) => tok,
+        None if word.contains(':') => start_tokens::METRIC_IDENTIFIER,
+        None => start_tokens::IDENT,
+    };
     Lexeme_::new(tok, span.start(), span.len())
 }
 
