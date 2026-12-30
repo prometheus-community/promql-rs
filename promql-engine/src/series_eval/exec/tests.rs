@@ -400,7 +400,7 @@ async fn literal_fixed_lookup_semantics_and_modifiers_keep_bits_and_overlap_prec
         ("{pod=~\".*\"} @ start()", RangeQuery::new(600, 600, 100)),
     ] {
         let range = RangeQuery {
-            lookback_ms: 300,
+            lookback: Some(std::time::Duration::from_millis(300)),
             ..range
         };
         let physical = plan(&source, query, &range).await;
@@ -438,7 +438,7 @@ async fn literal_fixed_lookup_semantics_and_modifiers_keep_bits_and_overlap_prec
     }
     // @ end() resolves the external end (650), not the only grid step (600).
     let range = RangeQuery {
-        lookback_ms: 300,
+        lookback: Some(std::time::Duration::from_millis(300)),
         ..RangeQuery::new(600, 650, 100)
     };
     let physical = plan(&source, "{pod=~\".*\"} @ end()", &range).await;
@@ -467,7 +467,7 @@ async fn same_id_across_blocks_closes_afresh_and_keeps_empty_rows() {
         false,
     )]);
     let range = RangeQuery {
-        lookback_ms: 200,
+        lookback: Some(std::time::Duration::from_millis(200)),
         ..RangeQuery::new(600, 750, 150)
     };
     let physical = plan(&source, "{pod=~\".*\"}", &range).await;
@@ -1066,7 +1066,7 @@ async fn all_kernels_and_multistep_modifiers_match_one_chunk_with_bounded_batche
     let nan = f64::from_bits(0x7ff8_0000_0000_1234);
     let names: Vec<_> = (0..17).map(|i| format!("pod-{i}")).collect();
     let range = RangeQuery {
-        lookback_ms: 1000,
+        lookback: Some(std::time::Duration::from_millis(1000)),
         ..RangeQuery::new(650, 950, 50)
     };
     for binary in [false, true] {
@@ -1113,7 +1113,7 @@ async fn all_kernels_and_multistep_modifiers_match_one_chunk_with_bounded_batche
 #[tokio::test]
 async fn all_kernels_and_modifiers_have_independent_nonempty_literal_answers() {
     let range = RangeQuery {
-        lookback_ms: 1000,
+        lookback: Some(std::time::Duration::from_millis(1000)),
         ..RangeQuery::new(650, 950, 50)
     };
     for binary in [false, true] {
@@ -1912,7 +1912,7 @@ async fn legal_nested_sample_metadata_matches_canonical_and_projected_output_typ
         ] {
             let source = Raw(vec![input.slice(1, if lookback_ms == 20 { 2 } else { 1 })]);
             let range = RangeQuery {
-                lookback_ms,
+                lookback: Some(std::time::Duration::from_millis(lookback_ms)),
                 ..RangeQuery::new(600, 600, 1)
             };
             let output = Engine::new()
@@ -1949,7 +1949,7 @@ async fn empty_output_projection_preserves_row_counts_without_retaining_labels()
         false,
     )]);
     let range = RangeQuery {
-        lookback_ms: 300,
+        lookback: Some(std::time::Duration::from_millis(300)),
         ..RangeQuery::new(600, 600, 1)
     };
     let physical = plan(&source, "{pod=~\".*\"}", &range).await;

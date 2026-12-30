@@ -6,6 +6,7 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
@@ -17,10 +18,10 @@ use datafusion::catalog::Session;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use promql_engine::{
-    series, Engine, EngineError, InstantResult, MemorySeriesSource, RangeQuery, SelectHints,
-    SeriesSource,
+    series, Engine, EngineError, EngineOptions, InstantQuery, InstantResult, MemorySeriesSource,
+    RangeQuery, SelectHints, SeriesSource,
 };
-use promql_parser::SeriesDescription;
+use promql_parser::{ParserOptions, SeriesDescription};
 
 fn load(lines: &[&str]) -> Vec<SeriesDescription> {
     lines
@@ -564,4 +565,88 @@ async fn instant_matrix_and_scalar_accept_sliced_reordered_sources_with_metadata
         assert_eq!(decoded[0].label("__name__"), "");
         assert_eq!(decoded[0].values()[0].to_bits(), 0.0f64.to_bits());
     }
+}
+
+/// `newQuery` (`engine.go`) takes the lookback of the query, else that of
+/// the engine, which is 5m if not set, and zero is not set. One below the
+/// millisecond is no milliseconds. The last sample is at 20ms; Go's engine
+/// gives these answers.
+#[tokio::test]
+async fn the_lookback_is_that_of_the_query_then_of_the_engine() {
+    let line = load(&["x 0+1x20"]);
+    let source = MemorySeriesSource::from_descriptions(&line, 0.001);
+    for (engine_us, query_us, at_ms, found) in [
+        (None, None, 26, true),
+        (Some(0), Some(0), 26, true),
+        (None, Some(6_000), 25, true),
+        (None, Some(6_000), 26, false),
+        (None, Some(500), 20, false),
+        (Some(5_000), None, 24, true),
+        (Some(5_000), None, 25, false),
+        (Some(5_000), Some(0), 25, false),
+        (Some(5_000), Some(6_000), 25, true),
+        (Some(5_000), Some(6_000), 26, false),
+        (Some(1_500), None, 20, true),
+        (Some(1_500), None, 21, false),
+        (Some(500), None, 20, false),
+    ] {
+        let case = format!("engine {engine_us:?}us, query {query_us:?}us, at {at_ms}ms");
+        let mut options = EngineOptions::new();
+        let mut instant = InstantQuery::new(at_ms);
+        // `new` has to leave the lookback to the engine.
+        let mut range = RangeQuery::new(at_ms, at_ms, 1);
+        if let Some(us) = engine_us {
+            options = options.with_lookback_delta(Duration::from_micros(us));
+        }
+        if let Some(us) = query_us {
+            instant = instant.with_lookback(Duration::from_micros(us));
+            range = range.with_lookback(Duration::from_micros(us));
+        }
+        let engine = Engine::with_options(options);
+        let answer = engine.instant_query_async(&source, "x", instant).await;
+        let InstantResult::Vector(batches) = answer.unwrap() else {
+            panic!("{case}: not a vector")
+        };
+        let vector = series::decode(&batches).unwrap();
+        assert_eq!(vector.len(), found as usize, "{case}");
+        let answer = engine.range_query_async(&source, "x", &range).await;
+        let matrix = series::decode(&answer.unwrap()).unwrap();
+        assert_eq!(matrix.len(), found as usize, "{case}");
+    }
+}
+
+/// The plan that an instant method returns, and the samples before the window
+/// of a bare `anchored` selector, use the lookback of the engine too.
+#[tokio::test]
+async fn the_engine_lookback_reaches_the_plan_and_a_bare_range_selector() {
+    let line = load(&["s 1 _x9 5 _x9 9"]);
+    let source = MemorySeriesSource::from_descriptions(&line, 0.001);
+    let options = EngineOptions::new()
+        .with_lookback_delta(Duration::from_millis(5))
+        .with_parser_options(ParserOptions::new().with_extended_range_selectors(true));
+    let engine = Engine::with_options(options);
+
+    let plan = engine.plan_instant_async(&source, "s", 14).await.unwrap();
+    let plan = promql_engine::explain_plan(&plan);
+    assert!(plan.contains("lookback 5ms"), "{plan}");
+
+    // The window starts at 17ms: 5 at 10ms is too old to be its left edge.
+    let answer = engine.instant_query_async(&source, "s[3ms] anchored", 20);
+    let InstantResult::Matrix(batches) = answer.await.unwrap() else {
+        panic!("not a matrix")
+    };
+    let matrix = series::decode(&batches).unwrap();
+    assert_eq!(matrix.len(), 1);
+    assert_eq!(matrix[0].values(), [9.0, 9.0]);
+}
+
+#[tokio::test]
+async fn an_engine_lookback_the_arithmetic_cannot_hold_is_a_query_error() {
+    let options = EngineOptions::new().with_lookback_delta(Duration::MAX);
+    let engine = Engine::with_options(options);
+    let source = source();
+    let answer = engine.instant_query_async(source.as_ref(), "temperature", 0);
+    let err = answer.await.unwrap_err();
+    assert!(matches!(err, EngineError::Query(_)), "{err}");
+    assert!(err.to_string().contains("lookback"), "{err}");
 }

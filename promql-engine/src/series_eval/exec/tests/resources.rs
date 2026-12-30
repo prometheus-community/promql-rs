@@ -27,7 +27,7 @@ async fn one_raw_row_and_one_large_eof_close_yield_to_cancellation() {
             false,
         )]);
         let range = RangeQuery {
-            lookback_ms: end + 1,
+            lookback: Some(std::time::Duration::from_millis(end as u64 + 1)),
             ..RangeQuery::new(0, end, 1)
         };
         let query = if closing {
@@ -140,7 +140,7 @@ async fn suspended_transition_close_does_not_open_the_next_identity() {
         true,
     )]);
     let range = RangeQuery {
-        lookback_ms: 300_000,
+        lookback: Some(std::time::Duration::from_millis(300_000)),
         ..RangeQuery::new(0, 200_000, 1)
     };
     let physical = plan(&source, "{pod=~\".*\"}", &range).await;
@@ -181,7 +181,7 @@ async fn suspended_close_growth_cannot_hide_behind_releasing_numerical_input() {
         false,
     )]);
     let range = RangeQuery {
-        lookback_ms: 300_000,
+        lookback: Some(std::time::Duration::from_millis(300_000)),
         ..RangeQuery::new(0, 200_000, 1)
     };
     let physical = plan(&source, "{pod=~\".*\"}", &range).await;
@@ -682,7 +682,7 @@ async fn sample_budget_lookahead_seals_once_and_owns_only_one_binary_id() {
         true,
     )]);
     let range = RangeQuery {
-        lookback_ms: 800_000,
+        lookback: Some(std::time::Duration::from_millis(800_000)),
         ..RangeQuery::new(0, 600_000, 1)
     };
     let physical = plan(&source, "{pod=~\".*\"}", &range).await;
@@ -717,7 +717,7 @@ async fn one_maximum_supported_grid_row_owns_only_its_output_backing() {
     let span = block(0, 2_000_000);
     let max = crate::aggregate::MAX_STEPS;
     let range = RangeQuery {
-        lookback_ms: 2_000_000,
+        lookback: Some(std::time::Duration::from_millis(2_000_000)),
         ..RangeQuery::new(0, max as i64 - 1, 1)
     };
     let source = Raw(vec![batch(&[(span, 1, "a", &[(0, 1.)])], false)]);

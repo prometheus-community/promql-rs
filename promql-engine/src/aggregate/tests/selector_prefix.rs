@@ -137,7 +137,7 @@ async fn selectors_and_ranges_release_upper_block_prefixes_through_exchange_befo
         };
         let engine = Engine::new();
         let mut range = RangeQuery::new(0, 63, 1);
-        range.lookback_ms = 1;
+        range.lookback = Some(std::time::Duration::from_millis(1));
         let prepared = engine.prepare_async(&source, query, &range).await.unwrap();
         let plan = prepared.physical_plan().clone();
         let mut stack = vec![plan.clone()];

@@ -4,6 +4,7 @@
 //! store ordering error blamed on the source.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
@@ -55,12 +56,12 @@ fn run(query: &str, range: RangeQuery) -> Result<Rows, EngineError> {
         .collect())
 }
 
-fn literal(start_ms: i64, end_ms: i64, lookback_ms: i64) -> RangeQuery {
+fn literal(start_ms: i64, end_ms: i64, lookback: Duration) -> RangeQuery {
     RangeQuery {
         start_ms,
         end_ms,
         step_ms: 30_000,
-        lookback_ms,
+        lookback: Some(lookback),
     }
 }
 
@@ -68,14 +69,10 @@ fn literal(start_ms: i64, end_ms: i64, lookback_ms: i64) -> RangeQuery {
 fn a_zero_lookback_is_the_default() {
     let default = run("up", RangeQuery::new(0, 300_000, 30_000)).unwrap();
     assert!(!default.is_empty());
-    assert_eq!(run("up", literal(0, 300_000, 0)).unwrap(), default);
-}
-
-#[test]
-fn a_negative_lookback_is_the_default() {
-    let default = run("up", RangeQuery::new(0, 300_000, 30_000)).unwrap();
-    assert_eq!(run("up", literal(0, 300_000, -1)).unwrap(), default);
-    assert_eq!(run("up", literal(0, 300_000, i64::MIN)).unwrap(), default);
+    assert_eq!(
+        run("up", literal(0, 300_000, Duration::ZERO)).unwrap(),
+        default
+    );
 }
 
 #[test]
@@ -87,18 +84,26 @@ fn a_start_after_the_end_is_a_query_error() {
 
 #[test]
 fn a_lookback_the_arithmetic_cannot_hold_is_a_query_error() {
-    let err = run("up @ 0 offset 1s", literal(0, 300_000, i64::MAX)).unwrap_err();
+    let err = run("up @ 0 offset 1s", literal(0, 300_000, Duration::MAX)).unwrap_err();
     assert!(matches!(err, EngineError::Query(_)), "{err}");
     assert!(err.to_string().contains("lookback"), "{err}");
 }
 
 #[test]
 fn a_start_or_end_the_arithmetic_cannot_hold_is_a_query_error() {
-    let err = run("up offset 1m", literal(i64::MIN, i64::MIN, 300_000)).unwrap_err();
+    let err = run(
+        "up offset 1m",
+        literal(i64::MIN, i64::MIN, RangeQuery::DEFAULT_LOOKBACK),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::Query(_)), "{err}");
     assert!(err.to_string().contains("start"), "{err}");
 
-    let err = run("up offset 1m", literal(0, i64::MAX, 300_000)).unwrap_err();
+    let err = run(
+        "up offset 1m",
+        literal(0, i64::MAX, RangeQuery::DEFAULT_LOOKBACK),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::Query(_)), "{err}");
     assert!(err.to_string().contains("end"), "{err}");
 }
