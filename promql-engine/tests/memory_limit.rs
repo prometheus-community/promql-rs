@@ -111,7 +111,9 @@ fn a_query_over_the_memory_limit_fails_and_gives_its_memory_back() {
     assert!(full_peak > 0, "expected the query to reserve memory");
     assert_eq!(measure.reserved(), 0);
 
-    let limit = full_peak / 2;
+    // Half of the peak would refuse the input batch, and leave next to
+    // nothing to give back.
+    let limit = full_peak / 4 * 3;
     let pool = Arc::new(PeakPool {
         pool: GreedyMemoryPool::new(limit),
         peak: AtomicUsize::new(0),
@@ -122,8 +124,8 @@ fn a_query_over_the_memory_limit_fails_and_gives_its_memory_back() {
         assert_resources_exhausted(error);
         let peak = pool.peak.swap(0, Ordering::Relaxed);
         assert!(
-            peak > 0,
-            "expected reservations before failure (limit {limit}, full peak {full_peak})"
+            peak > limit / 2,
+            "held only {peak} before failure (limit {limit}, full peak {full_peak})"
         );
         assert_eq!(pool.reserved(), 0);
     }
