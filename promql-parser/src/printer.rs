@@ -440,7 +440,7 @@ impl VectorSelector {
     }
 }
 
-/// The character classes of `lexer.l`'s `BRACE_IDENT` and `IDENT`, in the
+/// The character classes of `lexer.l`'s `BRACE_IDENT` and `WORD`, in the
 /// regex engine that lexes them, so what prints bare is what parses bare.
 /// `\p{L}` is Go's `unicode.IsLetter`, upstream's `isNameStart`.
 static LABEL_NAME: LazyLock<Regex> =

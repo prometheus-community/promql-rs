@@ -137,11 +137,12 @@ fn number_literals_stay_numbers() {
 }
 
 /// Upstream drops a word's keyword reading when it holds any non-ASCII rune,
-/// because Go's `strings.ToLower` folds the long s and the Kelvin sign to
-/// ASCII. Rust regex's `(?i)` folds them too, so `lexer.l` matches keywords
-/// with ASCII-only `(?i-u)`. A bare word cannot tell the two apart, since the
-/// grammar takes keywords as metric names too; each input here parses only if
-/// the word is read as a keyword.
+/// because Go's `strings.ToLower` folds the dotted capital I and the Kelvin
+/// sign to ASCII. `keyword_or_identifier` compares in ASCII case only, so it
+/// never reads such a word as a keyword, nor one with the long s, which a
+/// Unicode `(?i)` regex folds. A bare word cannot tell the two apart, since
+/// the grammar takes keywords as metric names too; each input here parses
+/// only if the word is read as a keyword.
 #[test]
 fn a_keyword_spelled_with_non_ascii_letters_is_a_name() {
     for input in [
@@ -149,6 +150,7 @@ fn a_keyword_spelled_with_non_ascii_letters_is_a_name() {
         "top\u{212a} by (a) (1, foo)",
         "foo ofſet 5m",
         "sum by (a) (foo) unleſs bar",
+        "sum w\u{0130}thout (a) (foo)",
     ] {
         assert!(parse_expr(input).is_err(), "{input} parsed");
     }

@@ -2,6 +2,106 @@ use cfgrammar::yacc::YaccKind;
 use lrlex::CTLexerBuilder;
 use lrpar::CTParserBuilder;
 
+/// The id of `lexer.l`'s WORD rule, see where it is put into the token map.
+const WORD: u32 = u32::MAX;
+
+/// The words that have a token of their own outside `{...}`, each with
+/// that token, in the order of upstream's `key` map. This is the only
+/// list the parser reads: `lexer.l` has no rule for any of them, and
+/// [`keyword_lookup`] writes the function `parser.rs` asks.
+const KEYWORDS: &[(&str, &str)] = &[
+    // Operators.
+    ("and", "LAND"),
+    ("or", "LOR"),
+    ("unless", "LUNLESS"),
+    ("atan2", "ATAN2"),
+    ("bitand", "BITAND"),
+    ("bitor", "BITOR"),
+    ("bitxor", "BITXOR"),
+    // Aggregators.
+    ("sum", "SUM"),
+    ("avg", "AVG"),
+    ("count", "COUNT"),
+    ("min", "MIN"),
+    ("max", "MAX"),
+    ("group", "GROUP"),
+    ("stddev", "STDDEV"),
+    ("stdvar", "STDVAR"),
+    ("topk", "TOPK"),
+    ("bottomk", "BOTTOMK"),
+    ("count_values", "COUNT_VALUES"),
+    ("quantile", "QUANTILE"),
+    ("limitk", "LIMITK"),
+    ("limit_ratio", "LIMIT_RATIO"),
+    // Keywords.
+    ("offset", "OFFSET"),
+    ("smoothed", "SMOOTHED"),
+    ("anchored", "ANCHORED"),
+    ("by", "BY"),
+    ("without", "WITHOUT"),
+    ("on", "ON"),
+    ("ignoring", "IGNORING"),
+    ("group_left", "GROUP_LEFT"),
+    ("group_right", "GROUP_RIGHT"),
+    ("fill", "FILL"),
+    ("fill_left", "FILL_LEFT"),
+    ("fill_right", "FILL_RIGHT"),
+    ("bool", "BOOL"),
+    // Preprocessors. Upstream's `max_of` and `min_of` are not here: the
+    // `max_of_min_of` alternatives of `grammar.y` have no action yet, and
+    // as names `min_of(a, b)` still parses as a call.
+    ("start", "START"),
+    ("end", "END"),
+    ("step", "STEP"),
+    ("range", "RANGE"),
+    // Special numbers, which upstream's `init` adds to `key`.
+    ("inf", "NUMBER"),
+    ("nan", "NUMBER"),
+    // Not keywords upstream, which spells these two operators `</` and
+    // `>/` and reads the words as names. Here the words are the only
+    // spelling of the two tokens: `lexer.l` has no `</` and `>/`.
+    ("trim_upper", "TRIM_UPPER"),
+    ("trim_lower", "TRIM_LOWER"),
+];
+
+/// Writes `keyword_token`, which gives the token of a word of the list
+/// in any ASCII case, and the list itself for the test that holds it to
+/// upstream's map.
+///
+/// The function looks at the word's length first and compares only with
+/// the keywords of that length, so a word longer than every keyword, as
+/// most metric names are, is compared with none. `eq_ignore_ascii_case`
+/// folds ASCII letters only and allocates nothing.
+fn keyword_lookup(token_id: impl Fn(&str) -> Result<u32, String>) -> Result<String, String> {
+    let mut by_len = std::collections::BTreeMap::<usize, Vec<(&str, &str, u32)>>::new();
+    for &(word, token) in KEYWORDS {
+        by_len
+            .entry(word.len())
+            .or_default()
+            .push((word, token, token_id(token)?));
+    }
+    let mut out = String::from(
+        "/// The token of `word` if `build.rs` lists it, in any ASCII case.\n\
+         pub fn keyword_token(word: &str) -> Option<u32> {\n    match word.len() {\n",
+    );
+    for (len, words) in &by_len {
+        out.push_str(&format!("        {len} => {{\n"));
+        for (word, token, id) in words {
+            out.push_str(&format!(
+                "            if word.eq_ignore_ascii_case({word:?}) {{\n                return Some({id}); // {token}\n            }}\n"
+            ));
+        }
+        out.push_str("            None\n        }\n");
+    }
+    out.push_str("        _ => None,\n    }\n}\n");
+    out.push_str("#[cfg(test)]\npub const KEYWORD_TOKEN_NAMES: &[(&str, &str)] = &[\n");
+    for (word, token) in KEYWORDS {
+        out.push_str(&format!("    ({word:?}, {token:?}),\n"));
+    }
+    out.push_str("];\n");
+    Ok(out)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A build script that emits no `rerun-if-changed` is rerun by Cargo
     // on *any* change inside the package, so editing a source file or a
@@ -76,6 +176,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or_else(|| format!("grammar.y has no token {token} to alias {alias} onto"))?;
         expr_tokens.insert(alias.to_string(), id);
     }
+    // A word outside `{...}` is a keyword, an identifier or, with a colon,
+    // a metric identifier, and `lexer.l` has one rule for all three, WORD.
+    // `parser.rs` gives every WORD lexeme one of those tokens before the
+    // grammar sees it, so WORD needs only an id that nothing else has.
+    // The largest one is as far as an id can be from the grammar's, which
+    // count up from zero, from its end-of-input token, and from the ids
+    // `series.l` uses.
+    if expr_tokens.contains_key("WORD") {
+        return Err("grammar.y has a WORD token, and lexer.l's WORD rule needs the name".into());
+    }
+    expr_tokens.insert("WORD".to_string(), WORD);
     // `allow_missing_tokens_in_parser` below has to stay on for the
     // generated grammar's sake, and it also swallows a BRACE_* rule
     // whose alias was forgotten: lrlex drops the rule and the first
@@ -129,11 +240,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // their ids to prepend one to the lexeme stream. Upstream reads
     // them straight off the goyacc-generated constants; we write the
     // equivalent out here.
+    let token_id = |token: &str| -> Result<u32, String> {
+        ctp.token_map()
+            .get(token)
+            .copied()
+            .ok_or_else(|| format!("grammar.y has no {token} token"))
+    };
     let mut consts = String::from(
-        "// Generated by build.rs from grammar.y's token map. Token ids\n\
-         // for the START_* pseudo-tokens injected by `parser.rs`, for\n\
-         // the keywords it demotes to IDENT by lookahead, and for the\n\
-         // bitwise keywords it tells apart by their text.\n",
+        "// Generated by build.rs from grammar.y's token map and from\n\
+         // KEYWORDS: the ids of the START_* pseudo-tokens `parser.rs`\n\
+         // injects, of IDENT and the keywords it demotes to it by\n\
+         // lookahead, of METRIC_IDENTIFIER and WORD, and the keyword\n\
+         // lookup.\n",
     );
     for token in [
         "START_EXPRESSION",
@@ -144,16 +262,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "FILL_LEFT",
         "FILL_RIGHT",
         "IDENT",
-        "BITAND",
-        "BITOR",
-        "BITXOR",
+        "METRIC_IDENTIFIER",
     ] {
-        let id = ctp
-            .token_map()
-            .get(token)
-            .ok_or_else(|| format!("grammar.y has no {token} token"))?;
+        let id = token_id(token)?;
         consts.push_str(&format!("pub const {token}: u32 = {id};\n"));
     }
+    consts.push_str(&format!("pub const WORD: u32 = {WORD};\n"));
+    consts.push_str(&keyword_lookup(token_id)?);
     std::fs::write(out_dir.join("start_tokens.rs"), consts)?;
 
     Ok(())

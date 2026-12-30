@@ -92,7 +92,7 @@ impl Lexer<LexerTypes> for InjectingLexer<'_, '_, '_> {
                     .iter()
                     // One closure, so the boxed iterator holds `input` once.
                     .map(move |l| {
-                        l.map(|l| split_bitwise_keyword(input, demote_fill_keyword(input, l)))
+                        l.map(|l| demote_fill_keyword(input, keyword_or_identifier(input, l)))
                     }),
             ),
         )
@@ -113,12 +113,41 @@ impl<'input> NonStreamingLexer<'input, LexerTypes> for InjectingLexer<'_, '_, 'i
     }
 }
 
+/// Gives a word outside `{...}` its token, as upstream's
+/// `lexKeywordOrIdentifier` does: a keyword's if the whole word is that
+/// keyword in any ASCII case, `METRIC_IDENTIFIER` if it has a colon, and
+/// `IDENT` otherwise. Upstream looks the word up in `key` and keeps a
+/// word with a non-ASCII letter a name. `key` holds `inf` and `nan` too,
+/// as `NUMBER`, and so does the list here.
+///
+/// `lexer.l` has one rule for such a word, `WORD`, and none for a
+/// keyword or for a name with a colon. lrlex tries every rule at every
+/// token, so each such rule is a cost every token of every query pays.
+/// The words are listed once, in `build.rs`, which writes
+/// `keyword_token` from them. Looking up every `IDENT` lexeme would be
+/// wrong: `build.rs` aliases a label name inside `{...}` onto `IDENT`,
+/// and the `group` of `{group="a"}` is a name.
+fn keyword_or_identifier(input: &str, lexeme: Lexeme_) -> Lexeme_ {
+    if lexeme.tok_id() != start_tokens::WORD {
+        return lexeme;
+    }
+    let span = lexeme.span();
+    let word = &input[span.start()..span.end()];
+    let tok = match start_tokens::keyword_token(word) {
+        Some(tok) => tok,
+        None if word.contains(':') => start_tokens::METRIC_IDENTIFIER,
+        None => start_tokens::IDENT,
+    };
+    Lexeme_::new(tok, span.start(), span.len())
+}
+
 /// `fill`, `fill_left` and `fill_right` are keywords only when the next
 /// non-space rune is `(` — upstream's `peekFollowedByLeftParen`, added
 /// so the modifiers could ship without breaking queries that already
 /// used those words as metric names. lrlex has no lookahead, so the
-/// decision moves one step downstream onto the lexeme stream; the `.l`
-/// rules and the generated grammar stay as upstream writes them.
+/// decision moves one step downstream onto the lexeme stream, after
+/// [`keyword_or_identifier`]; the generated grammar stays as upstream
+/// writes it.
 fn demote_fill_keyword(input: &str, lexeme: Lexeme_) -> Lexeme_ {
     let tok = lexeme.tok_id();
     if tok != start_tokens::FILL
@@ -139,26 +168,6 @@ fn demote_fill_keyword(input: &str, lexeme: Lexeme_) -> Lexeme_ {
         lexeme.span().start(),
         lexeme.span().len(),
     )
-}
-
-/// `lexer.l` matches `bitand`, `bitor` and `bitxor` with one rule, named
-/// `BITAND`: lrlex tries every rule at every token, so a rule for each
-/// keyword is a cost every query pays. The matched text says which of
-/// the three it is, and the grammar still gets upstream's three tokens.
-fn split_bitwise_keyword(input: &str, lexeme: Lexeme_) -> Lexeme_ {
-    if lexeme.tok_id() != start_tokens::BITAND {
-        return lexeme;
-    }
-    let span = lexeme.span();
-    let word = &input[span.start()..span.end()];
-    let tok = if word.eq_ignore_ascii_case("bitor") {
-        start_tokens::BITOR
-    } else if word.eq_ignore_ascii_case("bitxor") {
-        start_tokens::BITXOR
-    } else {
-        return lexeme;
-    };
-    Lexeme_::new(tok, span.start(), span.len())
 }
 
 /// Which `start` alternative the grammar takes, and therefore which
@@ -415,32 +424,84 @@ mod tests {
         });
     }
 
-    /// The grammar gives the three bitwise tokens the same productions
-    /// and the actions read the operator off the source text, so a wrong
-    /// split shows only here, and in the token id of an error message.
+    /// Holds `build.rs`'s list to upstream's `key` map, word for word and
+    /// token for token, so a keyword that a sync brings in fails here
+    /// until the list has it. The map is its literal and the entries
+    /// `init` adds to it.
     #[test]
-    fn bitwise_keywords_lex_to_their_own_tokens() {
-        let input = "bitand BitOr BITXOR bitandx";
-        let lexer = EXPR_LEXER.lexer(input);
-        let injecting = InjectingLexer {
-            inner: &lexer,
-            input,
-            inject: start_tokens::START_EXPRESSION,
-        };
-        let tokens: Vec<u32> = injecting
-            .iter()
-            .map(|l| l.expect("every word lexes").tok_id())
+    fn the_keyword_list_is_upstreams_key_map() {
+        let lex_go = include_str!("../upstream/lex.go");
+        let (_, after) = lex_go
+            .split_once("var key = map[string]ItemType{")
+            .expect("lex.go declares the key map");
+        let (map, _) = after.split_once("\n}").expect("the key map closes");
+        let expected: Vec<(&str, &str)> = map
+            .lines()
+            .filter_map(|line| {
+                let (word, token) = line.trim().strip_prefix('"')?.split_once("\":")?;
+                Some((word, token.trim().trim_end_matches(',')))
+            })
+            // `key["inf"] = NUMBER`
+            .chain(
+                lex_go
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("key[\"")?.split_once("\"] = ")),
+            )
+            // The two differences the list's comments give.
+            .filter(|(word, _)| !["max_of", "min_of"].contains(word))
+            .chain([("trim_upper", "TRIM_UPPER"), ("trim_lower", "TRIM_LOWER")])
             .collect();
-        assert_eq!(
-            tokens,
-            [
-                start_tokens::START_EXPRESSION,
-                start_tokens::BITAND,
-                start_tokens::BITOR,
-                start_tokens::BITXOR,
-                start_tokens::IDENT,
-            ]
+        let list = start_tokens::KEYWORD_TOKEN_NAMES;
+        let missing: Vec<_> = expected.iter().filter(|e| !list.contains(e)).collect();
+        let extra: Vec<_> = list.iter().filter(|e| !expected.contains(e)).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty() && list.len() == expected.len(),
+            "KEYWORDS in build.rs lacks {missing:?} of upstream's key map and has {extra:?} that the map has not ({} rows for {})",
+            list.len(),
+            expected.len()
         );
+    }
+
+    /// `build.rs` pairs each keyword with its token's id when it writes
+    /// `keyword_token`. No parse would show `bitor` paired with
+    /// `bitxor`'s id: the grammar gives the bitwise operators the same
+    /// productions, and the actions read the operator off the source
+    /// text. So each id is held to the name the generated grammar has for
+    /// it, in the letter cases a keyword comes in, and a word that only
+    /// starts or ends with a keyword is none.
+    #[test]
+    fn keyword_token_gives_each_keyword_its_own_token() {
+        for &(word, token) in start_tokens::KEYWORD_TOKEN_NAMES {
+            let upper = word.to_ascii_uppercase();
+            let mixed: String = word
+                .char_indices()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for spelling in [word, upper.as_str(), mixed.as_str()] {
+                let id = start_tokens::keyword_token(spelling)
+                    .unwrap_or_else(|| panic!("{spelling} is a keyword"));
+                assert_eq!(
+                    crate::grammar::token_epp(cfgrammar::TIdx(id)),
+                    Some(token),
+                    "{spelling}"
+                );
+            }
+            for name in [
+                format!("{word}_"),
+                format!("_{word}"),
+                format!("{word}{word}"),
+                word[..word.len() - 1].to_string(),
+            ] {
+                assert_eq!(start_tokens::keyword_token(&name), None, "{name}");
+            }
+        }
+        assert_eq!(start_tokens::keyword_token(""), None);
     }
 
     #[test]
