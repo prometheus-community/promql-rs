@@ -157,7 +157,9 @@ impl From<i64> for InstantQuery {
 /// The lookback of `newQuery` and `NewEngine` (`engine.go`): that of the
 /// query, else that of the engine, else the default, where zero is as good as
 /// none. One below the millisecond becomes no milliseconds, which finds
-/// nothing, and not the next in line. One too long for an `i64` is left for
+/// nothing, and not the next in line. Prometheus also finds nothing at one
+/// instant, but from the second step of a range it still finds a sample that
+/// is exactly at the step. One too long for an `i64` is left for
 /// [`check_time_bound`] to refuse.
 fn lookback_ms(query: Option<Duration>, engine: Option<Duration>) -> i64 {
     let set = |lookback: &Duration| !lookback.is_zero();

@@ -21,7 +21,7 @@ use promql_engine::{
     series, Engine, EngineError, EngineOptions, InstantQuery, InstantResult, MemorySeriesSource,
     RangeQuery, SelectHints, SeriesSource,
 };
-use promql_parser::SeriesDescription;
+use promql_parser::{ParserOptions, SeriesDescription};
 
 fn load(lines: &[&str]) -> Vec<SeriesDescription> {
     lines
@@ -613,6 +613,31 @@ async fn the_lookback_is_that_of_the_query_then_of_the_engine() {
         let matrix = series::decode(&answer.unwrap()).unwrap();
         assert_eq!(matrix.len(), found as usize, "{case}");
     }
+}
+
+/// The plan that an instant method returns, and the samples before the window
+/// of a bare `anchored` selector, use the lookback of the engine too.
+#[tokio::test]
+async fn the_engine_lookback_reaches_the_plan_and_a_bare_range_selector() {
+    let line = load(&["s 1 _x9 5 _x9 9"]);
+    let source = MemorySeriesSource::from_descriptions(&line, 0.001);
+    let options = EngineOptions::new()
+        .with_lookback_delta(Duration::from_millis(5))
+        .with_parser_options(ParserOptions::new().with_extended_range_selectors(true));
+    let engine = Engine::with_options(options);
+
+    let plan = engine.plan_instant_async(&source, "s", 14).await.unwrap();
+    let plan = promql_engine::explain_plan(&plan);
+    assert!(plan.contains("lookback 5ms"), "{plan}");
+
+    // The window starts at 17ms: 5 at 10ms is too old to be its left edge.
+    let answer = engine.instant_query_async(&source, "s[3ms] anchored", 20);
+    let InstantResult::Matrix(batches) = answer.await.unwrap() else {
+        panic!("not a matrix")
+    };
+    let matrix = series::decode(&batches).unwrap();
+    assert_eq!(matrix.len(), 1);
+    assert_eq!(matrix[0].values(), [9.0, 9.0]);
 }
 
 #[tokio::test]
