@@ -22,8 +22,9 @@ alone does not adapt a source that still implements the old ordering contract.
 
 The ordinary query and configuration entrypoints retain their signatures:
 `Engine::new`, `with_options`, `blocking`, `blocking_with_options`, `plan_async`,
-`plan_instant_async`, `range_query_async`, `range_query`, `instant_query_async`
-and `instant_query`. Both planning methods still return logical plans.
+`range_query_async` and `range_query`. `plan_instant_async`, `instant_query_async`
+and `instant_query` take `impl Into<InstantQuery>`, so an `i64` timestamp still
+works. Both planning methods still return logical plans.
 
 `prepare_async` prepares range queries, whose expressions must be scalars or
 instant vectors, even when the range has equal bounds. Use `instant_query_async`
