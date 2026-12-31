@@ -170,10 +170,12 @@ pub async fn plan(
     expr: &Expr,
     query: &RangeQuery,
     delayed_name_removal: bool,
+    max_depth: usize,
 ) -> Result<LogicalPlan, EngineError> {
     // Every query comes through here, so this covers a `RangeQuery` built
     // as a struct literal as well as through `new`.
     let query = &validate(query)?;
+    check_depth(expr, max_depth)?;
     check_expr(expr)?;
     // `NewRangeQuery` refuses every expression type but these two. A
     // string and a range vector are answered only by an instant query,
@@ -198,10 +200,12 @@ pub async fn plan_instant(
     expr: &Expr,
     at_ms: i64,
     delayed_name_removal: bool,
+    max_depth: usize,
 ) -> Result<LogicalPlan, EngineError> {
     // The step is nominal: `Grid::new` wants it positive, and with equal
     // bounds nothing reads it but the hint the store hears.
     let query = &validate(&RangeQuery::new(at_ms, at_ms, 1))?;
+    check_depth(expr, max_depth)?;
     check_expr(expr)?;
     plan_grid(state, source, expr, query, delayed_name_removal).await
 }
@@ -245,6 +249,50 @@ async fn plan_grid(
         }
     };
     planner.cleanup(planned)
+}
+
+/// Refuse an expression nested deeper than `max` levels, see
+/// [`crate::EngineOptions::max_depth`].
+///
+/// Upstream has no such rule, because a goroutine's stack grows. Here the
+/// planner, DataFusion's physical planner and the streams of the plan all
+/// recurse once per level on a thread stack that does not, and running out
+/// of it aborts the process.
+///
+/// Parentheses are not counted: they add nothing to the plan and
+/// [`Planner::expr`] steps over them without recursing. The walk keeps its
+/// own stack, since it must survive what it refuses.
+fn check_depth(expr: &Expr, max: usize) -> Result<(), EngineError> {
+    // The operators above each node, so a lone selector is no level.
+    let mut pending = vec![(expr, 0)];
+    while let Some((expr, depth)) = pending.pop() {
+        if depth > max {
+            return Err(EngineError::Query(format!(
+                "the query nests more than {max} operators, functions and aggregations"
+            )));
+        }
+        let below = depth + 1;
+        match expr {
+            Expr::Paren(p) => pending.push((&p.expr, depth)),
+            Expr::StepInvariant(e) => pending.push((e, depth)),
+            Expr::Binary(b) => pending.extend([(&*b.lhs, below), (&*b.rhs, below)]),
+            Expr::Unary(u) => pending.push((&u.expr, below)),
+            Expr::Aggregate(a) => {
+                pending.push((&a.expr, below));
+                pending.extend(a.param.iter().map(|param| (&**param, below)));
+            }
+            Expr::Call(c) => pending.extend(c.args.iter().map(|arg| (arg, below))),
+            Expr::Subquery(s) => pending.push((&s.expr, below)),
+            // The parser takes any expression before `[5m]`, and
+            // `check_expr` walks it before the planner refuses it.
+            Expr::MatrixSelector(ms) => pending.push((&ms.vector_selector, depth)),
+            Expr::VectorSelector(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+            | Expr::Duration(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The parse-time rules upstream holds an expression to before any of
@@ -593,10 +641,15 @@ impl Planner<'_> {
     /// Plan one node. `above` is what the store will be told sits over
     /// the selector this subtree bottoms out in.
     fn expr<'f>(&'f mut self, expr: &'f Expr, above: Above<'f>) -> Planning<'f> {
+        // In a loop, so that parentheses cost no stack and `check_depth` can
+        // leave them out.
+        let mut expr = expr;
+        while let Expr::Paren(p) = expr {
+            expr = &p.expr;
+        }
         Box::pin(async move {
             match expr {
                 Expr::VectorSelector(vs) => self.selector(vs, above, selector::Pick::Value).await,
-                Expr::Paren(p) => self.expr(&p.expr, above).await,
                 Expr::Aggregate(a) => self.aggregate(a).await,
                 Expr::Call(c) => self.call(c, above).await,
                 Expr::Binary(b) => self.binary(expr, b, above.reads).await,
@@ -1955,9 +2008,8 @@ fn range_selector(expr: &Expr) -> Option<&MatrixSelector> {
 /// parenthesised. Upstream evaluates `("Foo")` to the string `Foo` as it
 /// does `"Foo"`: `ParenExpr` is transparent in `eval`.
 pub fn string_literal(expr: &Expr) -> Option<&str> {
-    match expr {
+    match unwrap_arg(expr) {
         Expr::StringLiteral(s) => Some(&s.val),
-        Expr::Paren(p) => string_literal(&p.expr),
         _ => None,
     }
 }
@@ -2023,9 +2075,16 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true)
-            .await
-            .expect("query plans");
+        plan(
+            &ctx.state(),
+            &source,
+            &expr,
+            &range,
+            true,
+            crate::EngineOptions::DEFAULT_MAX_DEPTH,
+        )
+        .await
+        .expect("query plans");
         source.seen.into_inner().unwrap()
     }
 
@@ -2066,9 +2125,16 @@ mod tests {
         )
         .parse_expr("x[5m] smoothed")
         .expect("query parses");
-        plan_instant(&ctx.state(), &source, &expr, 600_000, true)
-            .await
-            .expect("query plans");
+        plan_instant(
+            &ctx.state(),
+            &source,
+            &expr,
+            600_000,
+            true,
+            crate::EngineOptions::DEFAULT_MAX_DEPTH,
+        )
+        .await
+        .expect("query plans");
         let matrix = source.seen.into_inner().unwrap();
         assert_eq!(span(&matrix[0]), (0, 900_000, 900_000, Some(300_000)));
         // `timestamp` reads a smoothed selector as a plain one.
@@ -2096,6 +2162,7 @@ mod tests {
                 &expr,
                 &RangeQuery::new(0, 0, 1000),
                 true,
+                crate::EngineOptions::DEFAULT_MAX_DEPTH,
             )
             .await
             .expect_err(query);
@@ -2232,7 +2299,15 @@ mod tests {
         )
         .parse_expr(query)
         .expect("query parses");
-        plan(&ctx.state(), &source, &expr, &range, true).await
+        plan(
+            &ctx.state(),
+            &source,
+            &expr,
+            &range,
+            true,
+            crate::EngineOptions::DEFAULT_MAX_DEPTH,
+        )
+        .await
     }
 
     #[tokio::test]

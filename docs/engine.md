@@ -292,6 +292,23 @@ Otherwise a `promql_drop_name` projection over the root, above a root sort,
 applies the cleanup and leaves an empty `__name__` field, which the shape
 reads as absent. Only a root sort is planned: a nested one orders nothing.
 
+## Nesting limits
+
+Go grows a goroutine's stack; a Rust thread that runs out of its stack aborts
+the process. Planning, physical planning and polling all recurse once per
+level of the query, so `EngineOptions::max_depth` refuses a query that nests
+more than 64 operators, functions and aggregations. Prometheus has no such
+limit. Parentheses are free, and a chain counts: `a or b or c` is two deep.
+Up to 64 a release build stays within about half of a Tokio worker's 2 MiB.
+A debug build uses several times as much and can still overflow. Raise the
+option together with the thread stack size.
+
+The parser has its own fixed limit of 1,000 levels, parentheses included,
+checked on the tokens before it builds a node: freeing a deeper tree would
+overflow as well. It counts every operator between two brackets or commas as
+a level, whatever its precedence, so a flat filter of more than 1,000
+operators is refused even where its tree is shallow.
+
 ## Public results and execution APIs
 
 The [query API migration guide](query-api.md) covers breaking call-site changes,
