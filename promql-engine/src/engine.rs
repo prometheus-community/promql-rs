@@ -45,7 +45,7 @@ use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_sca
 /// option goes here with its upstream default, so `Engine::new` keeps
 /// behaving as it did and a caller opts in by name:
 /// `EngineOptions::new().with_parser_options(ParserOptions::all())`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[must_use]
 pub struct EngineOptions {
     /// What the engine's parser accepts. Every query path parses with
@@ -59,9 +59,35 @@ pub struct EngineOptions {
     /// operator that drops `__name__` drops it and `__type__` and
     /// `__unit__` at once, so `abs(x) and on(__name__) x` matches nothing.
     pub delayed_name_removal: bool,
+    /// How many operators, functions and aggregations a query may nest;
+    /// parentheses are free. A chain nests too: `a or b or c` is two deep.
+    /// A deeper query is an [`EngineError::Query`].
+    ///
+    /// Not an upstream option. Go grows its stacks, while planning and
+    /// running a query here recurse once per level on a thread stack of a
+    /// fixed size, and a query that runs out of it aborts the process. The
+    /// default leaves about half of a Tokio worker's 2 MiB unused in a
+    /// release build. Raise it only together with
+    /// `tokio::runtime::Builder::thread_stack_size`: a level of vector
+    /// matching takes about 16 KiB, and several times that in a debug build.
+    pub max_depth: usize,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            parser: ParserOptions::default(),
+            execution: ExecutionOptions::default(),
+            delayed_name_removal: false,
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+        }
+    }
 }
 
 impl EngineOptions {
+    /// The default of [`Self::max_depth`].
+    pub const DEFAULT_MAX_DEPTH: usize = 64;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -78,6 +104,11 @@ impl EngineOptions {
 
     pub fn with_delayed_name_removal(mut self, delayed_name_removal: bool) -> Self {
         self.delayed_name_removal = delayed_name_removal;
+        self
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
         self
     }
 }
@@ -276,6 +307,7 @@ impl Engine {
             expr,
             range,
             self.options.delayed_name_removal,
+            self.options.max_depth,
         )
         .await
     }
@@ -306,6 +338,7 @@ impl Engine {
             expr,
             at_ms,
             self.options.delayed_name_removal,
+            self.options.max_depth,
         )
         .await
     }
@@ -442,6 +475,7 @@ impl Engine {
             expr,
             at_ms,
             self.options.delayed_name_removal,
+            self.options.max_depth,
         )
         .await?;
         let prepared = self.prepare_plan(plan).await?;

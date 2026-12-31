@@ -52,6 +52,7 @@ use lrpar::{LexError, Lexeme, Lexer, NonStreamingLexer};
 use crate::actions::ParseResult;
 use crate::ast::{Expr, LabelMatcher, SeriesDescription};
 use crate::context::ParserCtx;
+use crate::depth;
 use crate::error::{ParseError, ParseErrors};
 use crate::options::ParserOptions;
 use crate::posrange::{Pos, PositionRange};
@@ -216,6 +217,44 @@ fn error_range(e: &lrpar::LexParseError<u32, LexerTypes>) -> PositionRange {
     PositionRange::new(span.start() as Pos, span.end() as Pos)
 }
 
+/// What `tok` does to the nesting of the expression, for [`depth::nesting`].
+fn nesting_token(tok: u32) -> depth::Token {
+    use start_tokens as t;
+    match tok {
+        // A subquery is `expr [`, so its bracket also puts a node above
+        // the expression before it. A range selector's does too, once.
+        t::LBRACKET => depth::Token::Postfix,
+        t::LPAREN | t::LBRACE => depth::Token::Open,
+        t::RPAREN | t::RBRACKET | t::RBRACE => depth::Token::Close,
+        t::COMMA => depth::Token::Comma,
+        t::ADD | t::SUB | t::MUL | t::DIV | t::MOD | t::POW | t::ATAN2 => depth::Token::Operator,
+        t::LAND | t::LOR | t::LUNLESS => depth::Token::Operator,
+        t::EQLC | t::NEQ | t::GTR | t::GTE | t::LSS | t::LTE => depth::Token::Operator,
+        t::BITAND | t::BITOR | t::BITXOR | t::TRIM_UPPER | t::TRIM_LOWER => depth::Token::Operator,
+        _ => depth::Token::Other,
+    }
+}
+
+/// Refuse a query whose tree would be too deep to walk, before it is built.
+fn check_nesting(lexer: &InjectingLexer<'_, '_, '_>) -> Result<(), ParseErrors> {
+    // A lex error ends the stream here as it does for the grammar, which
+    // then reports it.
+    let tokens = lexer
+        .iter()
+        .map_while(Result::ok)
+        .map(|l| nesting_token(l.tok_id()));
+    match depth::nesting(tokens, depth::MAX_NESTING) {
+        Some(levels) if levels <= depth::MAX_NESTING => Ok(()),
+        _ => Err(ParseErrors::new(vec![ParseError::new(
+            format!(
+                "query is nested too deeply, the limit is {} levels",
+                depth::MAX_NESTING
+            ),
+            PositionRange::new(0, lexer.input.len() as Pos),
+        )])),
+    }
+}
+
 /// Run the grammar over `input` in the given parse mode. Upstream's
 /// `parseGenerated`.
 fn parse_generated(
@@ -234,6 +273,10 @@ fn parse_generated(
         input,
         inject: mode.start_token(),
     };
+
+    if mode == ParseMode::Expression {
+        check_nesting(&injecting)?;
+    }
 
     let ctx = ParserCtx::new(options);
     let (ast, errs) = crate::grammar::parse(&injecting, &ctx);

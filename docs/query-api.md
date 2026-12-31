@@ -33,7 +33,8 @@ path internally; strings are answered without an execution plan.
 
 All query paths honor `EngineOptions::parser`. Stock constructors keep the
 experimental [parser feature flags](feature-flags.md) off; preparing a query does
-not bypass them.
+not bypass them. They also refuse a query nested deeper than
+`EngineOptions::max_depth`, see [nesting limits](engine.md#nesting-limits).
 
 ## Inspect, then execute
 

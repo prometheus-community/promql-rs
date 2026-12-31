@@ -40,6 +40,7 @@
 pub(crate) mod actions;
 pub mod ast;
 pub(crate) mod context;
+mod depth;
 pub mod error;
 pub mod functions;
 pub mod options;
