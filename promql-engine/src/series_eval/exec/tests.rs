@@ -821,6 +821,9 @@ async fn stream_at_ending(
         stream.input_bytes = input.get_array_memory_size();
         assert_eq!(stream.update(&input, 0).unwrap(), 1);
         assert_charged(&stream);
+        // The batch is used up and dropped, as in `poll_inner`.
+        stream.input_bytes = 0;
+        stream.charge(0).unwrap();
     }
     match ending {
         // The next series finds the batch full, or its block another one.

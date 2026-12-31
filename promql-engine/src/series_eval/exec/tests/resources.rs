@@ -1250,15 +1250,31 @@ async fn a_batch_with_rows_in_its_tail_must_fit_as_it_goes_out() {
             futures::stream::pending(),
         )));
     };
-    // With no limit: the batch going out is the most the stream holds.
+    // With no limit: the most the stream is charged as the batch goes out,
+    // which is more than it holds while the batch waits.
     let need = {
         let ctx = SessionContext::new();
         let mut stream = stream_at_ending(&rows, &range, false, Ending::UnderWay, &ctx).await;
-        let before = stream.peak_memory.value();
+        // Every input batch was used up, so none is charged.
+        assert_eq!(stream.input_bytes, 0);
+        // The peak so far is of a row being read, with its input batch
+        // charged, so the gauge starts again from what the stream holds.
+        let waiting = stream.reservation.size();
+        stream.peak_memory.set(waiting);
         pending(&mut stream);
-        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 7);
+        let sent = stream.next().await.unwrap().unwrap();
+        assert_eq!(sent.num_rows(), 7);
         let need = stream.peak_memory.value();
-        assert!(need > before);
+        assert!(need > waiting);
+        // That is the stream with its series under way, the emptied output
+        // and the batch's arrays, and nothing for the tail.
+        let arrays: usize = sent
+            .columns()
+            .iter()
+            .map(|column| column.get_array_memory_size())
+            .sum();
+        let emptied = std::mem::size_of::<i32>() + std::mem::size_of::<StringViewBuilder>();
+        assert_eq!(need, stream.reservation.size() + emptied + arrays);
         drop(stream);
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
         need
