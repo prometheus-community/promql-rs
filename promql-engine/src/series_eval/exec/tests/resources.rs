@@ -889,10 +889,11 @@ async fn canonical_output_native_sum_controls_admission_including_projected_away
 
 #[tokio::test]
 async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_not_fill() {
-    // Two steps, so the first series leaves two-sample vectors. The second
-    // is under way in them, with no sample yet, when the first row goes
-    // out. The pool has room for the batch only without those vectors and
-    // without what the first label left in the second's string.
+    // Two steps, so the first series leaves two-sample vectors, and the
+    // output keeps two slots fewer than the four its first row gives it.
+    // The second series is under way in those vectors, with no sample yet,
+    // when the first row goes out. The pool has room for the batch only
+    // without them. The second's label string is its own, one byte.
     let long = "a-long-label-value";
     for projection in [0, 1, 2] {
         for fits in [false, true] {
@@ -920,17 +921,18 @@ async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_no
             let current = stream.current.as_ref().unwrap();
             assert!(!current.sealed);
             let vectors = 2 * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
-            let slack = if projection == 2 {
+            if projection == 2 {
                 assert!(current.labels.is_none());
-                0
             } else {
-                assert_eq!(current.labels.as_ref().unwrap()[0].capacity(), long.len());
-                long.len() - "b".len()
-            };
-            let kept = current.size().unwrap() - vectors - slack;
+                assert_eq!(current.labels.as_ref().unwrap()[0].capacity(), "b".len());
+            }
+            assert_eq!(current.fold.out.capacity(), 2);
+            let kept = current.size().unwrap() - vectors;
 
             let mut samples = SamplesBuilder::default();
             samples.append_samples(&[600, 650], &[1., 1.]);
+            assert_eq!(samples.sample_capacity(), 4);
+            samples.set_sample_capacity(2);
             samples.finish_row();
             let samples = samples.take_all();
             let [start, end] = BLOCK.columns(1);
@@ -991,5 +993,332 @@ async fn a_batch_is_charged_after_the_series_under_way_gave_back_what_it_will_no
             drop(other);
             assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
         }
+    }
+}
+
+// Six series that answer every step, one that answers from 650 and one that
+// answers the last steps at its close. The seventh row needs room the
+// output lent, with the eighth series, which holds no vectors, still to
+// come.
+fn rows_that_wait() -> [Row<'static>; 8] {
+    const WHOLE: &[(i64, f64)] = &[(590, 1.), (800, 5.)];
+    [
+        (BLOCK, 1, "a", WHOLE),
+        (BLOCK, 2, "b", WHOLE),
+        (BLOCK, 3, "c", WHOLE),
+        (BLOCK, 4, "d", WHOLE),
+        (BLOCK, 5, "e", WHOLE),
+        (BLOCK, 6, "f", WHOLE),
+        (BLOCK, 7, "g", &[(650, 3.)]),
+        (BLOCK, 8, "h", &[(790, 4.)]),
+    ]
+}
+
+/// A row that needs room the output lent is charged with the tail that
+/// takes it: the output's vectors, the tail and the closing series must
+/// fit together, and a pool with one byte less refuses the row.
+#[tokio::test]
+async fn a_row_that_waits_in_the_tail_must_fit_beside_it() {
+    // A step every millisecond: 201 samples a series in vectors of 256
+    // slots, which the output lends from its fifth row on. The seventh row
+    // has 151, five more than fit beside the sixth.
+    let rows = rows_that_wait();
+    let source = Raw(vec![batch(&rows, false)]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 1)).await;
+    let feed = |stream: &mut SeriesStream, row: usize| {
+        let input = batch(&rows[row..=row], false);
+        stream.input_bytes = input.get_array_memory_size();
+        stream.update(&input, 0)
+    };
+    // With no limit: closing the seventh series into the tail is the most
+    // the stream has held.
+    let need = {
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 100);
+        for row in 0..7 {
+            assert_eq!(feed(&mut stream, row).unwrap(), 1);
+        }
+        let before = stream.peak_memory.value();
+        assert!(stream.output.as_ref().unwrap().tail().is_empty());
+        assert_eq!(feed(&mut stream, 7).unwrap(), 1);
+        let need = stream.peak_memory.value();
+        assert!(need > before);
+        // The eighth series holds no vectors, so what stays charged is the
+        // output with its tail.
+        assert!(held(&stream).is_none());
+        assert!(stream.reservation.size() < need);
+        stream.release();
+        need
+    };
+    for fits in [false, true] {
+        let limit = 1_000_000;
+        let ctx = limited_context(limit);
+        let mut stream = private_stream(lower(&physical), &ctx, 100);
+        for row in 0..7 {
+            assert_eq!(feed(&mut stream, row).unwrap(), 1);
+        }
+        assert_charged(&stream);
+        let other =
+            MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
+        other
+            .try_resize(limit - if fits { need } else { need - 1 })
+            .unwrap();
+        let closed = feed(&mut stream, 7);
+        if fits {
+            assert_eq!(closed.unwrap(), 1);
+            assert_charged(&stream);
+            let output = stream.output.as_ref().unwrap();
+            assert_eq!(
+                (output.samples.sample_capacity(), output.tail().len()),
+                (1352, 256)
+            );
+            assert_eq!((output.sample_count(), tail_samples(output)), (1357, 5));
+            assert_eq!(stream.peak_memory.value(), need);
+        } else {
+            assert!(closed
+                .unwrap_err()
+                .to_string()
+                .contains("Resources exhausted"));
+        }
+        stream.release();
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), other.size());
+        drop(other);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// A row that fills its batch and needs room the output lent is charged
+/// with the output's vectors sized for the batch: they and the closing
+/// series must fit together, and a pool with one byte less refuses the row.
+#[tokio::test]
+async fn a_last_row_that_takes_room_in_the_vectors_must_fit_with_them() {
+    // A step every millisecond: 201 samples a series in vectors of 256
+    // slots, which the output lends from its fifth row on, keeping 1352.
+    // The seventh row's 146 samples fill those exactly, and the eighth,
+    // which fills the batch, needs 201 of the slots lent.
+    const WHOLE: &[(i64, f64)] = &[(590, 1.), (800, 5.)];
+    let rows: [Row<'_>; 9] = [
+        (BLOCK, 1, "a", WHOLE),
+        (BLOCK, 2, "b", WHOLE),
+        (BLOCK, 3, "c", WHOLE),
+        (BLOCK, 4, "d", WHOLE),
+        (BLOCK, 5, "e", WHOLE),
+        (BLOCK, 6, "f", WHOLE),
+        (BLOCK, 7, "g", &[(655, 3.)]),
+        (BLOCK, 8, "h", WHOLE),
+        (BLOCK, 9, "next", &[(590, 8.)]),
+    ];
+    let source = Raw(vec![batch(&rows, false)]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 1)).await;
+    let feed = |stream: &mut SeriesStream, row: usize| {
+        let input = batch(&rows[row..=row], false);
+        stream.input_bytes = input.get_array_memory_size();
+        stream.update(&input, 0)
+    };
+    // With no limit: closing the eighth series into vectors sized for the
+    // batch is the most the stream has held.
+    let need = {
+        let ctx = SessionContext::new();
+        let mut stream = private_stream(lower(&physical), &ctx, 8);
+        for row in 0..8 {
+            assert_eq!(feed(&mut stream, row).unwrap(), 1);
+        }
+        let before = stream.peak_memory.value();
+        let output = stream.output.as_ref().unwrap();
+        assert_eq!(
+            (output.samples.sample_capacity(), output.sample_count()),
+            (1352, 1352)
+        );
+        assert_eq!(feed(&mut stream, 8).unwrap(), 0);
+        let need = stream.peak_memory.value();
+        assert!(need > before);
+        stream.release();
+        need
+    };
+    for fits in [false, true] {
+        let limit = 1_000_000;
+        let ctx = limited_context(limit);
+        let mut stream = private_stream(lower(&physical), &ctx, 8);
+        for row in 0..8 {
+            assert_eq!(feed(&mut stream, row).unwrap(), 1);
+        }
+        assert_charged(&stream);
+        let other =
+            MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
+        other
+            .try_resize(limit - if fits { need } else { need - 1 })
+            .unwrap();
+        let closed = feed(&mut stream, 8);
+        if fits {
+            assert_eq!(closed.unwrap(), 0);
+            assert!(stream.output_ready && stream.current.is_none());
+            assert_charged(&stream);
+            let output = stream.output.as_ref().unwrap();
+            assert_eq!(
+                (output.samples.sample_capacity(), output.tail().len()),
+                (1553, 0)
+            );
+            assert_eq!(output.sample_count(), 1553);
+            assert_eq!(stream.peak_memory.value(), need);
+        } else {
+            assert!(closed
+                .unwrap_err()
+                .to_string()
+                .contains("Resources exhausted"));
+        }
+        stream.release();
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), other.size());
+        drop(other);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// A last row whose series was handed more room than it filled takes its
+/// room in the output's vectors out of what that series gives back: a pool
+/// with nothing to spare closes it.
+#[tokio::test]
+async fn a_last_row_takes_its_room_from_what_its_series_gives_back() {
+    // As above, but the eighth series answers five steps in the vectors of
+    // 256 slots the seventh left it. The output's vectors are full, so its
+    // row needs five slots of them, and the series would have grown eight.
+    const WHOLE: &[(i64, f64)] = &[(590, 1.), (800, 5.)];
+    let rows: [Row<'_>; 9] = [
+        (BLOCK, 1, "a", WHOLE),
+        (BLOCK, 2, "b", WHOLE),
+        (BLOCK, 3, "c", WHOLE),
+        (BLOCK, 4, "d", WHOLE),
+        (BLOCK, 5, "e", WHOLE),
+        (BLOCK, 6, "f", WHOLE),
+        (BLOCK, 7, "g", &[(655, 3.)]),
+        (BLOCK, 8, "h", &[(796, 4.)]),
+        (BLOCK, 9, "i", &[(796, 8.)]),
+    ];
+    let source = Raw(vec![batch(&rows, false)]);
+    let physical = plan(&source, "{pod=~\".*\"}", &RangeQuery::new(600, 800, 1)).await;
+    let limit = 1_000_000;
+    let ctx = limited_context(limit);
+    let mut stream = private_stream(lower(&physical), &ctx, 8);
+    let feed = |stream: &mut SeriesStream, row: usize| {
+        let input = batch(&rows[row..=row], false);
+        stream.input_bytes = input.get_array_memory_size();
+        stream.update(&input, 0)
+    };
+    for row in 0..8 {
+        assert_eq!(feed(&mut stream, row).unwrap(), 1);
+    }
+    assert_charged(&stream);
+    let output = stream.output.as_ref().unwrap();
+    assert_eq!(
+        (output.samples.sample_capacity(), output.sample_count()),
+        (1352, 1352)
+    );
+    // One step is answered so far, and four more are at the close.
+    let handed = held(&stream).expect("the vectors the seventh series left");
+    assert_eq!((handed.2, handed.3), (1, 256));
+
+    // The pool has room for what the stream holds and no more.
+    let (before, peak) = (stream.reservation.size(), stream.peak_memory.value());
+    let other = MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
+    other.try_resize(limit - before).unwrap();
+    assert_eq!(feed(&mut stream, 8).unwrap(), 0);
+    assert!(stream.output_ready && stream.current.is_none());
+    assert_charged(&stream);
+    let output = stream.output.as_ref().unwrap();
+    assert_eq!(
+        (output.samples.sample_capacity(), output.tail().len()),
+        (1357, 0)
+    );
+    assert_eq!(output.sample_count(), 1357);
+    assert_eq!(stream.peak_memory.value(), peak);
+    stream.release();
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), other.size());
+    drop(other);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// A batch that goes out with rows in its tail, while a series is under
+/// way and the input is pending, is charged once they are in buffers of
+/// exactly its samples. A pool with room for that sends it, and one with a
+/// byte less fails the stream, which then holds nothing.
+#[tokio::test]
+async fn a_batch_with_rows_in_its_tail_must_fit_as_it_goes_out() {
+    let rows = rows_that_wait();
+    let range = RangeQuery::new(600, 800, 50);
+    let pending = |stream: &mut SeriesStream| {
+        stream.input = Some(Box::pin(RecordBatchStreamAdapter::new(
+            batch(&rows, false).schema(),
+            futures::stream::pending(),
+        )));
+    };
+    // With no limit: the most the stream is charged as the batch goes out,
+    // which is more than it holds while the batch waits.
+    let need = {
+        let ctx = SessionContext::new();
+        let mut stream = stream_at_ending(&rows, &range, false, Ending::UnderWay, &ctx).await;
+        // Every input batch was used up, so none is charged.
+        assert_eq!(stream.input_bytes, 0);
+        // The peak so far is of a row being read, with its input batch
+        // charged, so the gauge starts again from what the stream holds.
+        let waiting = stream.reservation.size();
+        stream.peak_memory.set(waiting);
+        pending(&mut stream);
+        let sent = stream.next().await.unwrap().unwrap();
+        assert_eq!(sent.num_rows(), 7);
+        let need = stream.peak_memory.value();
+        assert!(need > waiting);
+        // That is the stream with its series under way, the emptied output
+        // and the batch's arrays, and nothing for the tail.
+        let arrays: usize = sent
+            .columns()
+            .iter()
+            .map(|column| column.get_array_memory_size())
+            .sum();
+        let emptied = std::mem::size_of::<i32>() + std::mem::size_of::<StringViewBuilder>();
+        assert_eq!(need, stream.reservation.size() + emptied + arrays);
+        drop(stream);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+        need
+    };
+    for fits in [false, true] {
+        let limit = 1_000_000;
+        let ctx = limited_context(limit);
+        let mut stream = stream_at_ending(&rows, &range, false, Ending::UnderWay, &ctx).await;
+        let output = stream.output.as_ref().unwrap();
+        assert_eq!(
+            (output.samples.sample_capacity(), output.tail().len()),
+            (32, 8)
+        );
+        assert_eq!((output.sample_count(), tail_samples(output)), (34, 2));
+        let other =
+            MemoryConsumer::new("concurrent query").register(&ctx.runtime_env().memory_pool);
+        other
+            .try_resize(limit - if fits { need } else { need - 1 })
+            .unwrap();
+        pending(&mut stream);
+        let sent = stream.next().await.unwrap();
+        if fits {
+            let sent = sent.unwrap();
+            assert_eq!(sent.num_rows(), 7);
+            let samples = sent.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            for child in samples.values().as_struct().columns() {
+                assert_eq!(child.to_data().buffers()[0].capacity(), 34 * 8);
+            }
+            // The eighth series is still under way.
+            assert!(stream.output.is_none() && stream.current.is_some());
+            assert_charged(&stream);
+            assert!(matches!(futures::poll!(stream.next()), Poll::Pending));
+            stream.release();
+        } else {
+            assert!(sent
+                .unwrap_err()
+                .to_string()
+                .contains("Resources exhausted"));
+            assert!(stream.output.is_none() && stream.current.is_none());
+            assert_eq!(stream.reservation.size(), 0);
+            assert!(stream.next().await.is_none());
+        }
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), other.size());
+        drop(other);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }

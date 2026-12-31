@@ -192,15 +192,37 @@ and larger results use compact timestamp/value vectors without list offsets.
 Ordinary output builders bulk-append them and finish one row per identity per
 block. There is no per-fold Arrow result array.
 
-Within an output batch a finished identity hands its result vectors and owned
-label strings, emptied, to the identity that follows it, which fills them in
-place: only a result or label value longer than any before it in the batch
-allocates. The stream holds nothing between identities, and an identity closed
-at a block edge or at the end of the input is freed and uncharged at once.
-Before a batch's arrays are charged, the identity under way, sealed or still
-being filled, keeps at most twice the samples it holds, none or one going back
-inline, and a label string at most twice its value, so one long identity does
-not leave its capacity with the batches after it.
+Within an output batch a finished identity hands its owned label strings and,
+where the output has room for them, its result vectors, emptied, to the
+identity that follows it, which fills them in place. Neither adds to what the
+stream holds without them. The room of the output's sample vectors rises as it
+would by appending alone, to twice itself or to what a row needs, and the
+vectors keep less than that room by the capacity of the vectors handed on, so
+output and vectors together hold no more than the output alone would. An
+identity whose vectors do not fit in the room its row leaves hands on only its
+label strings.
+A row that needs room the output lent, with another identity of its batch
+still to come, goes, past what the output's vectors hold, into a tail that
+takes all of that room until they are next sized: as their room rises, for a
+row that no identity follows, or as the batch goes out. So they grow once a
+doubling, and are otherwise resized only to give up room they lend, to hold a
+row that no identity follows, and, as a batch goes out, to take what waits in
+the tail or to hold just its samples where they have room for more than twice
+as many. No vectors are handed on from a row that waits there. The tail is
+allocated only while rows wait in it, and holds with the output's vectors what
+they alone would. The identity that fills a batch, or is the last of its block
+or of the input, has none to hand its vectors to: the output gives up no room
+for them, and a row of it that the output's vectors have no room for is
+appended to them sized for exactly the batch's samples, the rows of a tail
+with it. A label string is resized to exactly the next value's length before
+that value is written over it, in place where the allocator can. The stream
+keeps nothing between identities: what is handed on goes at once to the
+identity that opens next, vectors that are not handed on are freed and
+uncharged at once, and so is the whole of an identity closed as a batch fills,
+at a block edge or at the end of the input. Before a batch's arrays are
+charged, the identity under way, sealed or still being filled, gives back what
+it was handed and would not have grown itself: none or one sample goes back
+inline, and more keep the next power of two.
 
 Only one identity's numerical history is retained per source partition,
 independent of selection cardinality. History and sweep capacity are

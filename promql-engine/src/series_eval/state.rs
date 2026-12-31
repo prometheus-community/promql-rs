@@ -35,9 +35,10 @@ pub(crate) struct SeriesFold {
 }
 
 /// The sample vectors of a finished series, emptied, for the next series to
-/// fill rather than grow its own from nothing. They keep the longest capacity
-/// of the current batch, and are dropped when the batch fills, at a block
-/// edge, and at the end of the input.
+/// fill rather than grow its own from nothing. The batch's output is kept
+/// smaller by their capacity for as long as a series holds them, and they
+/// are dropped where it has no room for that, when the batch fills, at a
+/// block edge, and at the end of the input.
 #[derive(Default)]
 pub(crate) struct SpareSamples {
     timestamps: Vec<i64>,
@@ -78,12 +79,19 @@ impl SingleSeriesSamples {
         }
     }
 
-    /// Ahead of a batch's charge the series, sealed or still being filled,
-    /// keeps at most twice the samples it holds, as
-    /// [`SamplesBuilder::take_first`] does, and none or one goes back
-    /// inline. It regrows from there at most once: `poll_inner` sends a
-    /// batch only once it has a row, and a batch gets its rows from series
-    /// that close, so no second batch goes out while this series is filled.
+    /// The samples each vector has room for; an inline series has no vectors.
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Inline(_) => 0,
+            Self::Heap { timestamps, values } => timestamps.capacity().max(values.capacity()),
+        }
+    }
+
+    /// Gives back what the series was handed and would not hold had it
+    /// grown its own vectors: none or one sample goes back inline, and more
+    /// keep the next power of two, where [`Self::push`] would have brought
+    /// them from nothing. A series that grew alone is left as it is, so
+    /// trimming it again costs nothing.
     pub(crate) fn trim(&mut self) {
         let Self::Heap { timestamps, values } = self else {
             return;
@@ -92,12 +100,9 @@ impl SingleSeriesSamples {
             0 => *self = Self::Inline(None),
             1 => *self = Self::Inline(Some((timestamps[0], values[0]))),
             len => {
-                if timestamps.capacity() > len.saturating_mul(2) {
-                    timestamps.shrink_to_fit();
-                }
-                if values.capacity() > len.saturating_mul(2) {
-                    values.shrink_to_fit();
-                }
+                let own = len.next_power_of_two();
+                timestamps.shrink_to(own);
+                values.shrink_to(own);
             }
         }
     }
@@ -135,6 +140,16 @@ impl SingleSeriesSamples {
         }
     }
 
+    pub(crate) fn slices(&self) -> (&[i64], &[f64]) {
+        match self {
+            Self::Inline(None) => (&[], &[]),
+            Self::Inline(Some((timestamp, value))) => {
+                (std::slice::from_ref(timestamp), std::slice::from_ref(value))
+            }
+            Self::Heap { timestamps, values } => (timestamps, values),
+        }
+    }
+
     pub(crate) fn append_to(&self, output: &mut SamplesBuilder) {
         match self {
             Self::Inline(None) => {}
@@ -151,11 +166,11 @@ pub(crate) fn copy_label_values(labels: &StructArray, row: usize) -> Vec<String>
     values
 }
 
-/// `row`'s label values written over `values`, the strings a finished
-/// series left behind. Each string keeps its allocation, so a series whose
-/// values are no longer than the ones before it allocates nothing here.
-/// What was left empty is allocated to fit, so a stream's first series
-/// holds what an owned copy of its values would.
+/// `row`'s label values written into `values`, the strings a finished
+/// series left behind. A string is first resized to exactly the new value's
+/// length, which an allocator does in place where it can. So the strings
+/// hold what an owned copy of the values would, and a series whose values
+/// are as long as the ones before it calls no allocator here.
 pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &mut Vec<String>) {
     let columns = labels.columns();
     if values.capacity() == 0 {
@@ -165,20 +180,12 @@ pub(crate) fn copy_label_values_into(labels: &StructArray, row: usize, values: &
     for (value, column) in values.iter_mut().zip(columns) {
         let label = column.as_string_view().value(row);
         value.clear();
-        if value.capacity() == 0 {
+        if value.capacity() < label.len() {
             value.reserve_exact(label.len());
+        } else {
+            value.shrink_to(label.len());
         }
         value.push_str(label);
-    }
-}
-
-/// Ahead of a batch's charge: a string keeps at most twice its value, so
-/// one long value does not stay with every series after it.
-pub(crate) fn trim_label_values(values: &mut [String]) {
-    for value in values {
-        if value.capacity() > value.len().saturating_mul(2) {
-            value.shrink_to_fit();
-        }
     }
 }
 

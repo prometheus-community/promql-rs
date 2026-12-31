@@ -927,6 +927,17 @@ pub(crate) fn sample_slices(s: &StructArray) -> (&[i64], &[f64]) {
     (ts, vs)
 }
 
+/// Room for exactly `capacity` elements, which is no less than `vector`
+/// holds.
+fn set_capacity<T>(vector: &mut Vec<T>, capacity: usize) {
+    debug_assert!(capacity >= vector.len());
+    if capacity > vector.capacity() {
+        vector.reserve_exact(capacity - vector.len());
+    } else {
+        vector.shrink_to(capacity);
+    }
+}
+
 /// Rows of a samples column under construction. Arrow in, Arrow out: the
 /// batch owner hands these buffers to the canonical column without a copy.
 /// Numerical scratch can append samples, but does not own row boundaries.
@@ -952,6 +963,11 @@ impl Default for SamplesBuilder {
 
 impl SamplesBuilder {
     pub(crate) fn push(&mut self, t: i64, v: f64) {
+        debug_assert_eq!(
+            self.samples_past(),
+            0,
+            "a sample among those kept elsewhere"
+        );
         self.ts.push(t);
         self.vs.push(v);
     }
@@ -960,20 +976,90 @@ impl SamplesBuilder {
     /// Keep ordinary Vec growth for callers whose final size is unknown.
     pub(crate) fn append_samples(&mut self, ts: &[i64], vs: &[f64]) {
         debug_assert_eq!(ts.len(), vs.len());
+        debug_assert!(
+            ts.is_empty() || self.samples_past() == 0,
+            "samples among those kept elsewhere"
+        );
         self.ts.extend_from_slice(ts);
         self.vs.extend_from_slice(vs);
     }
 
+    /// Appends samples that the owner of finished rows kept elsewhere
+    /// ([`Self::finish_row_past`]): no more than it kept, and all of them
+    /// before any other sample.
+    pub(crate) fn append_pairs(&mut self, samples: &[(i64, f64)]) {
+        debug_assert!(
+            samples.len() <= self.samples_past(),
+            "more samples than were kept elsewhere"
+        );
+        self.ts.extend(samples.iter().map(|sample| sample.0));
+        self.vs.extend(samples.iter().map(|sample| sample.1));
+    }
+
     /// Past `i32::MAX` samples the offsets cannot say where a row ends, and
     /// a wrapped offset would hand DataFusion a corrupt list.
+    ///
+    /// While samples of a finished row are still kept elsewhere, the vectors
+    /// end before that row does, so a row ends with
+    /// [`Self::finish_row_past`] until they are appended.
     pub(crate) fn finish_row(&mut self) {
+        debug_assert_eq!(self.samples_past(), 0, "a row ends short of the last one");
         let end = i32::try_from(self.ts.len()).expect("more than i32::MAX samples in one column");
+        self.offsets.push(end);
+    }
+
+    /// Ends a row `beyond` samples past the ones held: those its owner
+    /// keeps elsewhere, and appends with [`Self::append_pairs`] before any
+    /// row is taken. `beyond` counts all it keeps, the ones of earlier rows
+    /// too, so no row ends before the one before it. Until they are
+    /// appended no other sample is: the vectors could not tell it from one
+    /// of them.
+    pub(crate) fn finish_row_past(&mut self, beyond: usize) {
+        let end = self
+            .ts
+            .len()
+            .checked_add(beyond)
+            .and_then(|end| i32::try_from(end).ok())
+            .expect("more than i32::MAX samples in one column");
+        debug_assert!(
+            end >= self.offsets[self.rows()],
+            "a row ends before the last one"
+        );
         self.offsets.push(end);
     }
 
     /// Rows finished and not yet taken.
     pub(crate) fn rows(&self) -> usize {
         self.offsets.len() - 1
+    }
+
+    /// The samples of those rows.
+    pub(crate) fn row_samples(&self) -> usize {
+        self.offsets[self.rows()] as usize
+    }
+
+    /// The samples of those rows that the sample vectors do not hold: the
+    /// ones [`Self::finish_row_past`] counted and their owner still keeps.
+    pub(crate) fn samples_past(&self) -> usize {
+        self.row_samples().saturating_sub(self.ts.len())
+    }
+
+    /// The samples each sample vector has room for.
+    pub(crate) fn sample_capacity(&self) -> usize {
+        self.ts.capacity().min(self.vs.capacity())
+    }
+
+    /// The samples that fit before a sample vector grows.
+    pub(crate) fn sample_room(&self) -> usize {
+        self.sample_capacity() - self.ts.len()
+    }
+
+    /// Room for exactly `capacity` samples in each sample vector, for an
+    /// owner that sizes them itself rather than leave it to `Vec`'s growth.
+    /// `capacity` is no less than the samples held.
+    pub(crate) fn set_sample_capacity(&mut self, capacity: usize) {
+        set_capacity(&mut self.ts, capacity);
+        set_capacity(&mut self.vs, capacity);
     }
 
     /// Splits the first n finished rows off as the canonical samples ListArray.
@@ -987,6 +1073,7 @@ impl SamplesBuilder {
     /// slack, so a head holding most of the samples avoids a whole-buffer
     /// copy for a small capacity remainder.
     pub(crate) fn take_first(&mut self, n: usize) -> ListArray {
+        debug_assert_eq!(self.samples_past(), 0, "samples of a row kept elsewhere");
         let end = self.offsets[n];
         let ts = self.ts.split_off(end as usize);
         let vs = self.vs.split_off(end as usize);
@@ -1890,5 +1977,142 @@ mod tests {
             ts.len(),
             first.get_array_memory_size()
         );
+    }
+
+    /// An owner that sizes the sample vectors itself gets room for exactly
+    /// the samples it names, up or down, and the samples stay as they were.
+    #[test]
+    fn set_sample_capacity_gives_exactly_the_room_named() {
+        let mut b = SamplesBuilder::default();
+        assert_eq!((b.sample_capacity(), b.sample_room()), (0, 0));
+        b.set_sample_capacity(7);
+        assert_eq!((b.ts.capacity(), b.vs.capacity()), (7, 7));
+        assert_eq!((b.sample_capacity(), b.sample_room()), (7, 7));
+        b.append_samples(&[10, 20, 30], &[1.0, 2.0, 3.0]);
+        b.finish_row();
+        assert_eq!((b.sample_capacity(), b.sample_room()), (7, 4));
+        b.set_sample_capacity(100);
+        assert_eq!((b.ts.capacity(), b.vs.capacity()), (100, 100));
+        assert_eq!(b.sample_room(), 97);
+        // Down to exactly the samples held.
+        b.set_sample_capacity(3);
+        assert_eq!((b.ts.capacity(), b.vs.capacity()), (3, 3));
+        assert_eq!(b.sample_room(), 0);
+        // The smaller of the two vectors says what fits.
+        b.vs.reserve_exact(5);
+        assert_eq!((b.sample_capacity(), b.sample_room()), (3, 0));
+        assert_eq!(
+            builder_rows(&b.take_all()),
+            vec![vec![(10, 1.0), (20, 2.0), (30, 3.0)]]
+        );
+    }
+
+    /// Rows can end past the samples the vectors hold while their owner
+    /// keeps the rest elsewhere. Once those are appended, the rows are the
+    /// ones plain appending would have built.
+    #[test]
+    fn rows_ending_past_the_vectors_are_whole_once_their_samples_are_appended() {
+        let mut b = SamplesBuilder::default();
+        b.append_samples(&[10, 20], &[1.0, 2.0]);
+        b.finish_row();
+        assert_eq!((b.row_samples(), b.samples_past()), (2, 0));
+        // The second row has one sample here and two elsewhere, the third
+        // none here and three elsewhere, and the fourth is empty.
+        b.push(30, 3.0);
+        b.finish_row_past(2);
+        assert_eq!((b.rows(), b.row_samples(), b.samples_past()), (2, 5, 2));
+        b.finish_row_past(5);
+        b.finish_row_past(5);
+        assert_eq!((b.rows(), b.row_samples(), b.samples_past()), (4, 8, 5));
+        assert_eq!(b.ts.len(), 3);
+
+        // Appending only some of them leaves the rest counted as elsewhere.
+        b.append_pairs(&[(40, 4.0), (50, 5.0)]);
+        assert_eq!((b.row_samples(), b.samples_past()), (8, 3));
+        b.append_pairs(&[(60, 6.0), (70, 7.0), (80, 8.0)]);
+        assert_eq!((b.row_samples(), b.samples_past()), (8, 0));
+
+        // Rows end at the vectors' length again from here.
+        b.push(90, 9.0);
+        b.finish_row();
+        assert_eq!(
+            builder_rows(&b.take_all()),
+            vec![
+                vec![(10, 1.0), (20, 2.0)],
+                vec![(30, 3.0), (40, 4.0), (50, 5.0)],
+                vec![(60, 6.0), (70, 7.0), (80, 8.0)],
+                vec![],
+                vec![(90, 9.0)],
+            ]
+        );
+    }
+
+    /// A row that ended at the vectors' length while an earlier row's
+    /// samples are elsewhere would end before that row.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a row ends short of the last one")]
+    fn a_row_cannot_end_at_the_vectors_while_samples_are_elsewhere() {
+        let mut b = SamplesBuilder::default();
+        b.push(10, 1.0);
+        b.finish_row_past(2);
+        b.finish_row();
+    }
+
+    /// The samples elsewhere are counted for all rows together, so the
+    /// count cannot fall.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a row ends before the last one")]
+    fn a_row_cannot_end_before_the_one_it_follows() {
+        let mut b = SamplesBuilder::default();
+        b.finish_row_past(3);
+        b.finish_row_past(2);
+    }
+
+    /// A sample of the open row pushed while a finished row's samples are
+    /// elsewhere would be taken for one of them.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a sample among those kept elsewhere")]
+    fn no_sample_is_pushed_while_samples_are_elsewhere() {
+        let mut b = SamplesBuilder::default();
+        b.finish_row_past(2);
+        b.push(10, 1.0);
+    }
+
+    /// So would samples appended in bulk. An empty row appends none.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "samples among those kept elsewhere")]
+    fn no_samples_are_appended_while_samples_are_elsewhere() {
+        let mut b = SamplesBuilder::default();
+        b.finish_row_past(2);
+        b.append_samples(&[], &[]);
+        b.append_samples(&[10], &[1.0]);
+    }
+
+    /// The samples kept elsewhere come in alone: one more than were kept
+    /// would be a sample of the open row among them.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "more samples than were kept elsewhere")]
+    fn no_more_samples_come_in_than_were_kept_elsewhere() {
+        let mut b = SamplesBuilder::default();
+        b.finish_row_past(2);
+        b.append_pairs(&[(10, 1.0)]);
+        b.append_pairs(&[(20, 2.0), (30, 3.0)]);
+    }
+
+    /// A row whose samples are elsewhere is not in the vectors to be taken.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "samples of a row kept elsewhere")]
+    fn no_row_is_taken_while_samples_are_elsewhere() {
+        let mut b = SamplesBuilder::default();
+        b.push(10, 1.0);
+        b.finish_row();
+        b.finish_row_past(1);
+        b.take_first(1);
     }
 }
