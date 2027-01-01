@@ -20,8 +20,11 @@ The benchmark targets measure different parts of query evaluation:
   and `--series 10,100k,2M`, `--range` and `--step` to change the size. Each
   series count has a `source=drain` case that pulls the batches of a `[5m]`
   select without a query, so the generator's share of a query's time reads off
-  directly; it should stay near one percent. `MB/s` counts 16 bytes per sample
-  the query's selects hand over, and a `# … peak pool` line just above each
+  directly; it should stay near one percent. `mise run bench-engine native_rate`
+  measures `histogram_count(rate(http_request_duration_seconds[5m]))` with
+  the same series, range, step and CPU controls. `MB/s` counts 16 bytes per
+  float or 205 bytes per 20-bucket native histogram, excluding spans and
+  list offsets. A `# … peak pool` line just above each
   query case's result gives the DataFusion memory pool's high water. A
   duration `-benchtime` prints extra peak lines during calibration.
   `--cpu` sets source partitions, runtime workers and DataFusion partitions
@@ -31,6 +34,27 @@ The benchmark targets measure different parts of query evaluation:
   that `tests/bench_queries.rs` checks it reaches.
 - [`memory.rs`](memory.rs) measures heap use for individual queries, not
   execution time.
+
+`EngineHistogram` in `engine.rs` runs native histogram queries end to end over
+1000 series of 300 histograms with 20 buckets each. `EngineHistogramFloats`
+runs float queries twice, over a store of floats and over one where one more
+series of the metric is a histogram, so that the selection has a `histograms`
+column: compare the two `store=` values of one query to see what a float
+series pays for sharing a selection with histograms.
+
+The selector and `quantile` cases isolate selection and borrowed bucket reads
+from `rate_5m`. `fraction`, `stddev`, `resets_5m` and `sum_by_route` exercise
+other readers on the same fixture. Each timing case checks its result type
+and sample count before timing. The heap cases use the same input and range:
+the last hour at a 30-second step, with 121 evaluations per output series.
+
+```sh
+mise run bench -p promql-engine --bench engine -- -- \
+  -bench '^BenchmarkEngineHistogram/query=' -benchtime 1s -count 6 -cpu 4 -benchmem
+mise run bench -p promql-engine --bench memory -- -- native_histogram
+mise run bench -p promql-histogram --bench histogram -- -- \
+  -bench '^BenchmarkHistogram' -benchtime 1s -count 6 -cpu 2 -benchmem
+```
 
 The source files define benchmark IDs, fixture sizes, query grids, and setup.
 Their module comments describe the measurement boundaries.
@@ -64,7 +88,8 @@ reservation.
 
 ### Logical payload
 
-Logical payload counts visible sample pairs and UTF-8 label value bytes.
+Logical payload counts visible float pairs, native histogram scalars, spans,
+buckets, custom bounds and UTF-8 label value bytes.
 A label repeated on separate rows counts once per occurrence. Offsets, views,
 block columns, spare capacity, and headers are excluded.
 

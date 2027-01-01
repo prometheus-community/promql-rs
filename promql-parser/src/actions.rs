@@ -34,6 +34,7 @@ use crate::ast::{
 use crate::context::ParserCtx;
 use crate::posrange::{Pos, PositionRange};
 use crate::token::ItemType;
+use promql_histogram::{CounterResetHint, FloatHistogram};
 
 /// Two-lifetime trait-object alias for the lexer trait grmtools passes
 /// into every action. `'l` is the borrow lifetime (the `&'l dyn …`),
@@ -229,6 +230,8 @@ fn op_item_type_from_lex<'l, 'i: 'l>(lexer: &'l L<'l, 'i>, lx: Lx) -> Result<Ite
         "<=" => ItemType::Lte,
         ">" => ItemType::Gtr,
         ">=" => ItemType::Gte,
+        "</" => ItemType::TrimUpper,
+        ">/" => ItemType::TrimLower,
         // Word operators are recovered from the source text, so they
         // have to fold case the way the lexer does.
         w if w.eq_ignore_ascii_case("and") => ItemType::Land,
@@ -1076,6 +1079,11 @@ pub fn extend_values(
     if acc.len() + item.len() > MAX_DESCRIPTION_VALUES {
         return Err(());
     }
+    // The first run already owns its backing storage. In particular,
+    // avoid allocating and moving a whole `0+1x1000` line a second time.
+    if acc.is_empty() {
+        return Ok(item);
+    }
     acc.extend(item);
     Ok(acc)
 }
@@ -1119,6 +1127,156 @@ pub fn stale_value<'l, 'i: 'l>(lexer: &'l L<'l, 'i>, lx: Result<Lx, Lx>) -> Resu
         return Err(());
     }
     Ok(f64::from_bits(STALE_NAN))
+}
+
+/// The keys of one `{{...}}` descriptor, upstream's `map[string]any`
+/// typed. A key given twice is a parse error there
+/// (`mergeMaps`), and here.
+#[derive(Debug, Default)]
+pub struct HistogramDesc {
+    pub schema: Option<i64>,
+    pub sum: Option<f64>,
+    pub count: Option<f64>,
+    pub zero_count: Option<f64>,
+    pub zero_threshold: Option<f64>,
+    pub custom_values: Option<Vec<f64>>,
+    pub buckets: Option<Vec<f64>>,
+    pub offset: Option<i64>,
+    pub negative_buckets: Option<Vec<f64>>,
+    pub negative_offset: Option<i64>,
+    pub counter_reset_hint: Option<CounterResetHint>,
+}
+
+/// A built histogram and upstream's `lastHistogramCounterResetHintSet`.
+/// Box large grammar values: the generated LR stack reserves the size of
+/// its largest variant for every entry, even outside series descriptions.
+#[derive(Debug, Clone)]
+pub struct DescribedHistogram {
+    pub histogram: Box<FloatHistogram>,
+    pub counter_reset_hint_set: bool,
+}
+
+/// Upstream `mergeMaps`.
+pub fn merge_histogram_desc(
+    mut left: Box<HistogramDesc>,
+    right: HistogramDesc,
+) -> Result<Box<HistogramDesc>, ()> {
+    macro_rules! merge {
+        ($($field:ident),*) => {$(
+            if right.$field.is_some() {
+                if left.$field.is_some() {
+                    return Err(());
+                }
+                left.$field = right.$field;
+            }
+        )*};
+    }
+    merge!(
+        schema,
+        sum,
+        count,
+        zero_count,
+        zero_threshold,
+        custom_values,
+        buckets,
+        offset,
+        negative_buckets,
+        negative_offset,
+        counter_reset_hint
+    );
+    Ok(left)
+}
+
+/// Upstream `buildHistogramFromMap` and `buildHistogramBucketsAndSpans`:
+/// each side's buckets are one span starting at its offset.
+pub fn build_histogram(desc: HistogramDesc) -> DescribedHistogram {
+    fn side(
+        buckets: Option<Vec<f64>>,
+        offset: Option<i64>,
+    ) -> (Vec<f64>, Vec<promql_histogram::Span>) {
+        let buckets = buckets.unwrap_or_default();
+        let spans = if buckets.is_empty() {
+            Vec::new()
+        } else {
+            vec![promql_histogram::Span {
+                // Go's `int32(val)` conversion wraps the same way.
+                offset: offset.unwrap_or(0) as i32,
+                length: buckets.len() as u32,
+            }]
+        };
+        (buckets, spans)
+    }
+    let (positive_buckets, positive_spans) = side(desc.buckets, desc.offset);
+    let (negative_buckets, negative_spans) = side(desc.negative_buckets, desc.negative_offset);
+    DescribedHistogram {
+        counter_reset_hint_set: desc.counter_reset_hint.is_some(),
+        histogram: Box::new(FloatHistogram {
+            counter_reset_hint: desc.counter_reset_hint.unwrap_or_default(),
+            schema: desc.schema.unwrap_or(0) as i32,
+            count: desc.count.unwrap_or(0.0),
+            sum: desc.sum.unwrap_or(0.0),
+            zero_threshold: desc.zero_threshold.unwrap_or(0.0),
+            zero_count: desc.zero_count.unwrap_or(0.0),
+            negative_spans,
+            negative_buckets,
+            positive_spans,
+            positive_buckets,
+            custom_values: desc.custom_values.unwrap_or_default(),
+        }),
+    }
+}
+
+/// Upstream `newHistogramSequenceValue`.
+pub fn histogram_value(h: DescribedHistogram) -> SequenceValue {
+    SequenceValue {
+        histogram: Some(h.histogram),
+        counter_reset_hint_set: h.counter_reset_hint_set,
+        ..SequenceValue::default()
+    }
+}
+
+/// `{{...}}x<count>`: `count + 1` copies, as [`series_repeat`].
+pub fn histogram_repeat(h: DescribedHistogram, count: u64) -> Vec<SequenceValue> {
+    vec![histogram_value(h); count as usize + 1]
+}
+
+/// `{{...}}+{{...}}x<count>` and its `-` form: upstream
+/// `histogramsIncreaseSeries` / `histogramsDecreaseSeries`. The hint
+/// flag is the increment's, the last histogram built, as upstream reads
+/// it off the parser after both.
+pub fn histogram_series(
+    base: DescribedHistogram,
+    inc: DescribedHistogram,
+    count: u64,
+    decrease: bool,
+) -> Result<Vec<SequenceValue>, ()> {
+    let hint_set = inc.counter_reset_hint_set;
+    let mut out = Vec::with_capacity(count as usize + 1);
+    let mut cur = *base.histogram;
+    out.push(SequenceValue::histogram(cur.clone(), hint_set));
+    for _ in 0..count {
+        if cur.schema > inc.histogram.schema {
+            return Err(());
+        }
+        if decrease {
+            cur.sub(&inc.histogram).map_err(|_| ())?;
+        } else {
+            cur.add(&inc.histogram).map_err(|_| ())?;
+        }
+        out.push(SequenceValue::histogram(cur.clone(), hint_set));
+    }
+    Ok(out)
+}
+
+/// `bucket_set_list : bucket_set_list SPACE signed_or_unsigned_number`.
+pub fn push_bucket(mut list: Vec<f64>, value: f64) -> Result<Vec<f64>, ()> {
+    list.push(value);
+    Ok(list)
+}
+
+/// `int : SUB uint`.
+pub fn negative_int(value: u64) -> Result<i64, ()> {
+    Ok(-(value as i64))
 }
 
 /// Upper bound on an `x<count>` repetition.
@@ -1215,8 +1373,16 @@ fn go_parse_int_base0(s: &str) -> Option<i64> {
     }
 }
 
-/// `strconv.ParseFloat(s, 64)` over what the lexers can hand it.
-fn go_parse_float(s: &str) -> Option<f64> {
+/// `strconv.ParseFloat(s, 64)` for numeric strings, including classic
+/// histogram bounds. Unlike a PromQL literal, `010` is always decimal.
+pub fn go_parse_float(s: &str) -> Option<f64> {
+    // Most bucket bounds are ordinary decimals. Avoid allocating a copy
+    // to fold case or strip separators when neither is needed.
+    if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() {
+            return Some(v);
+        }
+    }
     let (negative, body) = split_sign(s);
     let signed = |v: f64| if negative { -v } else { v };
     let lower = body.to_ascii_lowercase();
@@ -1228,9 +1394,13 @@ fn go_parse_float(s: &str) -> Option<f64> {
     if lower == "nan" {
         return (body.len() == s.len()).then_some(f64::NAN);
     }
-    // A hex float needs a `p` exponent, which neither lexer produces;
-    // plain hex has already gone through `ParseInt`.
-    if lower.starts_with("0x") || body.starts_with(['+', '-']) {
+    if let Some(hex) = lower.strip_prefix("0x") {
+        if !go_underscore_ok(s) {
+            return None;
+        }
+        return parse_hex_float(&hex.replace('_', "")).map(signed);
+    }
+    if body.starts_with(['+', '-']) {
         return None;
     }
     if !body
@@ -1246,6 +1416,56 @@ fn go_parse_float(s: &str) -> Option<f64> {
     // Go reports overflow as `ErrRange` where Rust saturates to infinity;
     // underflow to zero is not an error in either.
     v.is_finite().then(|| signed(v))
+}
+
+/// `strconv.readFloat` / `atofHex` for a signless hex float. Keep the
+/// first 16 significant hex digits and a sticky bit. Converting the
+/// mantissa to f64 before scaling would round subnormals twice.
+fn parse_hex_float(hex: &str) -> Option<f64> {
+    let (digits, exponent) = hex.split_once('p')?;
+    let (negative, exponent) = split_sign(exponent);
+    if exponent.is_empty() || !exponent.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut exp = exponent.parse::<i64>().unwrap_or(i64::MAX);
+    if negative {
+        exp = -exp;
+    }
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    exp = exp.saturating_sub(4 * fraction.len() as i64);
+    let mut mantissa = 0u64;
+    for digit in whole.chars().chain(fraction.chars()) {
+        let d = u64::from(digit.to_digit(16)?);
+        if mantissa < 1 << 60 {
+            mantissa = (mantissa << 4) | d;
+        } else {
+            mantissa |= u64::from(d != 0);
+            exp = exp.saturating_add(4);
+        }
+    }
+    if mantissa == 0 {
+        return Some(0.0);
+    }
+    let leading = mantissa.leading_zeros();
+    exp = exp.saturating_add(i64::from(63 - leading));
+    if exp < -1075 {
+        return Some(0.0);
+    }
+    if exp > 1023 {
+        return None;
+    }
+    // Round to nearest even, including the tie halfway to the smallest
+    // subnormal. The implicit leading bit supplies one exponent unit.
+    let bits = u128::from(mantissa << leading);
+    let shift = 11 + (-1022 - exp).max(0);
+    let half = 1u128 << (shift - 1);
+    let rounded = (bits + half - 1 + ((bits >> shift) & 1)) >> shift;
+    let biased = (exp + 1022).max(0) as u64;
+    let value = f64::from_bits((biased << 52) + rounded as u64);
+    value.is_finite().then_some(value)
 }
 
 /// Go's `strconv.underscoreOK`: `_` only between digits, or between a
@@ -1463,6 +1683,32 @@ mod tests {
     #[test]
     fn duration_literal_rejects_sub_millisecond_unit() {
         assert!(parse_duration_seconds("5us").is_err());
+    }
+
+    #[test]
+    fn parse_float_accepts_hex_bounds_and_rounds_once() {
+        for (s, expected) in [
+            ("010", 10.),
+            ("-0X_1.8P+1", -3.),
+            ("0x.8p-2", 0.125),
+            ("0x1.00000000000008p0", 1.),
+            ("0x1.000000000000080001p0", 1.0 + f64::EPSILON),
+            ("0x1.fffffffffffffp1023", f64::MAX),
+            ("0x1p-1074", f64::from_bits(1)),
+            ("-0x1p-1075", -0.),
+            ("0x1.00000000000001p-1075", f64::from_bits(1)),
+        ] {
+            assert_eq!(
+                go_parse_float(s).unwrap().to_bits(),
+                expected.to_bits(),
+                "{s}"
+            );
+        }
+        for s in [
+            "0x1", "0x.p1", "0x1.p", "0x1p+", "0x1__2p0", "0x1p1024", "0x1p1e2", "+NaN",
+        ] {
+            assert_eq!(go_parse_float(s), None, "{s}");
+        }
     }
 
     /// Upstream `number()` on the shapes its two `strconv` calls treat

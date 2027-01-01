@@ -3046,6 +3046,7 @@ version = "0.1.0"
 dependencies = [
  "libtest-mimic",
  "promql-engine",
+ "promql-histogram",
  "promql-parser",
  "regex",
  "serde",
@@ -3065,6 +3066,7 @@ dependencies = [
  "insta",
  "jemalloc_pprof",
  "promql-common",
+ "promql-histogram",
  "promql-parser",
  "regex",
  "regex-syntax",
@@ -3077,6 +3079,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "promql-histogram"
+version = "0.1.0"
+dependencies = [
+ "benchfmt",
+ "thiserror",
+]
+
+[[package]]
 name = "promql-parser"
 version = "0.1.0"
 dependencies = [
@@ -3086,6 +3096,7 @@ dependencies = [
  "lrlex",
  "lrpar",
  "promql-common",
+ "promql-histogram",
  "regex",
  "serde",
  "serde_json",

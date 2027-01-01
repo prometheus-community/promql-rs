@@ -6,13 +6,13 @@ use std::collections::HashMap;
 
 use datafusion::arrow::array::{ArrayData, AsArray, RecordBatch};
 use datafusion::arrow::buffer::Buffer;
-use promql_engine::series::{LABELS, SAMPLES};
+use promql_engine::series::{FLOATS, LABELS};
 
-/// Logical payload: visible sample pairs (16 bytes each) plus UTF-8 label
-/// value bytes. Excludes offsets, views, block columns, capacities and headers.
+/// Logical payload: visible floats, native histograms and UTF-8 label
+/// values. Excludes list offsets, views, block columns, capacities and headers.
 /// A repeated label value counts once per logical occurrence, not per owner.
 pub fn logical_bytes(batch: &RecordBatch) -> usize {
-    let samples = batch.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+    let samples = batch.column_by_name(FLOATS).unwrap().as_list::<i32>();
     let points = samples.offsets()[batch.num_rows()] - samples.offsets()[0];
     let labels = batch.column_by_name(LABELS).unwrap().as_struct();
     let label_bytes: usize = labels
@@ -27,7 +27,25 @@ pub fn logical_bytes(batch: &RecordBatch) -> usize {
                 .sum::<usize>()
         })
         .sum();
-    points as usize * 16 + label_bytes
+    let histogram_bytes = batch
+        .column_by_name(promql_engine::histogram::HISTOGRAMS)
+        .map_or(0, |column| {
+            let list = column.as_list::<i32>();
+            let from = list.value_offsets()[0] as usize;
+            let to = list.value_offsets()[batch.num_rows()] as usize;
+            // Timestamp, hint, schema and four floats. Each nested item is
+            // either a pair of 32-bit span fields or a 64-bit count/bound.
+            let entries = list.values().as_struct();
+            let nested = entries.columns()[7..]
+                .iter()
+                .map(|child| {
+                    let offsets = child.as_list::<i32>().value_offsets();
+                    (offsets[to] - offsets[from]) as usize
+                })
+                .sum::<usize>();
+            (to - from) * 45 + nested * 8
+        });
+    points as usize * 16 + histogram_bytes + label_bytes
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

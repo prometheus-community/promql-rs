@@ -6,7 +6,8 @@
 //! series templates is a full timeline: 15s scrapes with a per-template phase
 //! and per-sample jitter, a counter that resets, and for a quarter of the
 //! jobs' templates a scrape gap longer than the 5m window. A series takes the
-//! template chosen by a hash of its ID.
+//! template chosen by a hash of its ID. Native counters reuse one gap-free
+//! scrape timeline across jobs, varying bucket populations within each slab.
 //!
 //! A batch's `samples` column must be zero-copy, but Arrow list offsets only
 //! ascend, so rows of several series cannot all point into one copy of their
@@ -42,11 +43,20 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
-use promql_engine::series::{labels_type, sample_fields, sample_item, schema, Block, SERIES_ID};
+use promql_engine::histogram::{encode_row, histogram_item};
+use promql_engine::series::{
+    labels_type, sample_fields, sample_item, schema, schema_with_histograms, Block, SERIES_ID,
+};
 use promql_engine::{SelectHints, SeriesSource};
 use promql_parser::ast::{LabelMatcher, MatchOp};
 
+#[path = "native.rs"]
+pub mod native;
+
 pub const METRIC: &str = "http_requests_total";
+pub const NATIVE_METRIC: &str = "http_request_duration_seconds";
+// Scalars and bucket counts, excluding spans and list offsets.
+pub const HISTOGRAM_BYTES: u64 = 45 + 8 * native::BUCKETS as u64;
 pub const TEMPLATES: usize = 64;
 /// `job` is the template modulo this, so every job mixes four templates.
 pub const JOBS: usize = 16;
@@ -57,7 +67,7 @@ const NAMES: [&str; 3] = ["__name__", "instance", "job"];
 
 /// One select's span: the query planner widens a range query's start by the
 /// window, so `start_ms` is the first step minus it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Grid {
     pub start_ms: i64,
     pub end_ms: i64,
@@ -149,7 +159,7 @@ struct Slab {
 }
 
 impl Slab {
-    fn new(ts: &[i64], vs: &[f64], first: usize, group: usize) -> Self {
+    fn new(ts: &[i64], vs: &[f64], first: usize, group: usize, native: bool) -> Self {
         let n = ts.len();
         let mut bounds = vec![0];
         let mut at = (first / CHUNK + 1) * CHUNK - first;
@@ -164,14 +174,26 @@ impl Slab {
         for copy in 0..group {
             offsets.extend(bounds[1..=chunks].iter().map(|b| (copy * n + b) as i32));
         }
-        let entries = StructArray::new(
-            sample_fields(),
-            vec![
-                Arc::new(TimestampMillisecondArray::from(ts.repeat(group))),
-                Arc::new(Float64Array::from(vs.repeat(group))),
-            ],
-            None,
-        );
+        let entries = if native {
+            let mut samples = Vec::with_capacity(group * n);
+            for i in 0..group {
+                samples.extend(
+                    ts.iter()
+                        .enumerate()
+                        .map(|(j, &t)| (t, native::histogram_at(i, first + j))),
+                );
+            }
+            encode_row(&samples)
+        } else {
+            StructArray::new(
+                sample_fields(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(ts.repeat(group))),
+                    Arc::new(Float64Array::from(vs.repeat(group))),
+                ],
+                None,
+            )
+        };
         Self {
             entries: Arc::new(entries),
             offsets: OffsetBuffer::new(offsets.into()),
@@ -190,6 +212,7 @@ pub struct Templates {
     schema: SchemaRef,
     label_fields: Fields,
     item: FieldRef,
+    empty_floats: Option<ListArray>,
     blocks: Vec<Block>,
     /// `[template][block]`.
     slabs: Vec<Vec<Slab>>,
@@ -201,9 +224,13 @@ pub struct Templates {
 }
 
 impl Templates {
-    pub fn new(grid: Grid, group: usize) -> Arc<Self> {
+    fn new(grid: Grid, group: usize, native: bool) -> Arc<Self> {
         let names: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
-        let base = schema(&names);
+        let base = if native {
+            schema_with_histograms(&names)
+        } else {
+            schema(&names)
+        };
         let mut fields = base.fields().to_vec();
         fields.push(Arc::new(Field::new(SERIES_ID, DataType::UInt64, false)));
         let schema = Arc::new(Schema::new_with_metadata(fields, base.metadata().clone()));
@@ -212,9 +239,13 @@ impl Templates {
         };
 
         let blocks = blocks(&grid);
-        let slabs: Vec<Vec<Slab>> = (0..TEMPLATES)
+        // A histogram slab carries 20 bucket counts per sample. Share one
+        // gap-free timeline across jobs instead of allocating 64 copies
+        // of that payload for each query duration.
+        let templates = if native { 1 } else { TEMPLATES };
+        let slabs: Vec<Vec<Slab>> = (0..templates)
             .map(|t| {
-                let (ts, vs) = timeline(t, &grid);
+                let (ts, vs) = timeline(if native { JOBS } else { t }, &grid);
                 blocks
                     .iter()
                     .map(|block| {
@@ -222,14 +253,23 @@ impl Templates {
                         let hi = (block.end_ms - 1).min(grid.end_ms);
                         let a = ts.partition_point(|&x| x < lo);
                         let b = ts.partition_point(|&x| x <= hi);
-                        Slab::new(&ts[a..b], &vs[a..b], a, group)
+                        Slab::new(&ts[a..b], &vs[a..b], a, group, native)
                     })
                     .collect()
             })
             .collect();
 
         let max_rows = group * slabs.iter().flatten().map(|s| s.chunks).max().unwrap_or(0);
-        let names_column = StringViewArray::from(vec![METRIC; max_rows]);
+        let metric = if native { NATIVE_METRIC } else { METRIC };
+        let names_column = StringViewArray::from(vec![metric; max_rows]);
+        let empty_floats = native.then(|| {
+            ListArray::new(
+                sample_item(),
+                OffsetBuffer::new_zeroed(max_rows),
+                datafusion::arrow::array::new_empty_array(sample_item().data_type()),
+                None,
+            )
+        });
         let jobs = (0..JOBS)
             .map(|j| StringViewArray::from(vec![job_of(j); max_rows]))
             .collect();
@@ -239,7 +279,12 @@ impl Templates {
             group,
             schema,
             label_fields,
-            item: sample_item(),
+            item: if native {
+                histogram_item()
+            } else {
+                sample_item()
+            },
+            empty_floats,
             blocks,
             slabs,
             names: names_column,
@@ -258,7 +303,7 @@ impl Templates {
 pub struct Library {
     group: usize,
     block_ms: i64,
-    grids: Mutex<HashMap<(i64, i64, i64), Arc<Templates>>>,
+    grids: Mutex<HashMap<(Grid, bool), Arc<Templates>>>,
 }
 
 impl Library {
@@ -281,12 +326,12 @@ impl Library {
 
     /// Built under the lock, so a binary query's two selects wait for one
     /// build instead of racing two.
-    pub fn templates(&self, hints: &SelectHints) -> Arc<Templates> {
-        let key = (hints.start_ms, hints.end_ms, hints.window_ms);
+    fn templates(&self, hints: &SelectHints, native: bool) -> Arc<Templates> {
+        let key = (self.grid(hints), native);
         let mut grids = self.grids.lock().unwrap();
         grids
             .entry(key)
-            .or_insert_with(|| Templates::new(self.grid(hints), self.group))
+            .or_insert_with(|| Templates::new(key.0, self.group, native))
             .clone()
     }
 }
@@ -298,9 +343,8 @@ struct Pool {
     ids: Vec<Vec<Vec<u64>>>,
     /// Indexed by ID; every instance value fits a 12-byte inline view.
     instance_views: Vec<u128>,
-    /// Samples handed out so far, reach-back repeats included: what the
-    /// engine ingested, whatever the query's selects were.
-    emitted: AtomicU64,
+    /// Logical bytes ingested, including reach-back and repeated selects.
+    emitted_bytes: AtomicU64,
 }
 
 /// The production-scale source. Construction builds the per-series IDs and
@@ -326,13 +370,13 @@ impl Scale {
             library: library.clone(),
             ids,
             instance_views,
-            emitted: AtomicU64::new(0),
+            emitted_bytes: AtomicU64::new(0),
         }))
     }
 
     /// Rows and samples one full select with these hints emits.
     pub fn totals(&self, hints: &SelectHints) -> (u64, u64) {
-        let templates = self.0.library.templates(hints);
+        let templates = self.0.library.templates(hints, false);
         let (mut rows, mut samples) = (0u64, 0u64);
         for (t, per_block) in templates.slabs.iter().enumerate() {
             let count: u64 = self.0.ids.iter().map(|p| p[t].len() as u64).sum();
@@ -342,29 +386,29 @@ impl Scale {
         (rows, samples)
     }
 
-    /// Samples emitted since construction, over every select.
-    pub fn emitted(&self) -> u64 {
-        self.0.emitted.load(Ordering::Relaxed)
+    pub fn emitted_bytes(&self) -> u64 {
+        self.0.emitted_bytes.load(Ordering::Relaxed)
     }
 }
 
 #[async_trait]
 impl SeriesSource for Scale {
-    /// Every series matches [`METRIC`], the only selector this source
-    /// answers; anything else would silently get the wrong data.
+    /// Only the two unfiltered benchmark metrics have backing slabs.
     async fn select(
         &self,
         _state: &dyn Session,
         matchers: &[LabelMatcher],
         hints: SelectHints,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let metric = matchers.first().map_or(METRIC, |m| m.value.as_str());
         assert!(
-            matchers
-                .iter()
-                .all(|m| m.name == "__name__" && m.op == MatchOp::Equal && m.value == METRIC),
-            "this source only answers {METRIC} without label matchers, got {matchers:?}"
+            matches!(metric, METRIC | NATIVE_METRIC)
+                && matchers
+                    .iter()
+                    .all(|m| m.name == "__name__" && m.op == MatchOp::Equal && m.value == metric),
+            "unsupported benchmark selector: {matchers:?}"
         );
-        let t = self.0.library.templates(&hints);
+        let t = self.0.library.templates(&hints, metric == NATIVE_METRIC);
         let parts = (0..self.0.ids.len())
             .map(|p| {
                 Arc::new(Partition {
@@ -407,7 +451,7 @@ impl PartitionStream for Partition {
             let (pool, t) = (pool.clone(), t.clone());
             (0..TEMPLATES).flat_map(move |k| {
                 let (pool, t) = (pool.clone(), t.clone());
-                let groups = if t.slabs[k][b].chunks == 0 {
+                let groups = if t.slabs[k % t.slabs.len()][b].chunks == 0 {
                     0
                 } else {
                     pool.ids[p][k].len().div_ceil(group)
@@ -427,22 +471,30 @@ impl PartitionStream for Partition {
 
 impl Pool {
     fn batch(&self, tm: &Templates, b: usize, t: usize, ids: &[u64]) -> Result<RecordBatch> {
-        let slab = &tm.slabs[t][b];
+        let slab = &tm.slabs[t % tm.slabs.len()][b];
         let rows = ids.len() * slab.chunks;
-        self.emitted
-            .fetch_add((ids.len() * slab.samples) as u64, Ordering::Relaxed);
+        let bytes = if tm.empty_floats.is_some() {
+            HISTOGRAM_BYTES
+        } else {
+            16
+        };
+        self.emitted_bytes
+            .fetch_add((ids.len() * slab.samples) as u64 * bytes, Ordering::Relaxed);
         let samples = ListArray::try_new(
             tm.item.clone(),
             slab.offsets.slice(0, rows),
             slab.entries.clone(),
             None,
         )?;
+        // Keep IDs unique across the two metrics even when both are
+        // selected by one expression with identical instance labels.
+        let metric_bit = u64::from(tm.empty_floats.is_some()) << 63;
         let mut views = Vec::with_capacity(rows);
         let mut series = Vec::with_capacity(rows);
         for &id in ids {
             for _ in 0..slab.chunks {
                 views.push(self.instance_views[id as usize]);
-                series.push(id);
+                series.push(id | metric_bit);
             }
         }
         let instance =
@@ -457,15 +509,20 @@ impl Pool {
             None,
         )?;
         let [start, end] = &tm.block_columns[b];
-        Ok(RecordBatch::try_new(
-            tm.schema.clone(),
-            vec![
-                Arc::new(labels),
-                Arc::new(samples),
-                start.slice(0, rows),
-                end.slice(0, rows),
-                Arc::new(UInt64Array::from(series)),
-            ],
-        )?)
+        let samples: ArrayRef = Arc::new(samples);
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(tm.schema.fields().len());
+        columns.push(Arc::new(labels));
+        let histograms = if let Some(empty) = &tm.empty_floats {
+            columns.push(Arc::new(empty.slice(0, rows)));
+            Some(samples)
+        } else {
+            columns.push(samples);
+            None
+        };
+        columns.push(start.slice(0, rows));
+        columns.push(end.slice(0, rows));
+        columns.extend(histograms);
+        columns.push(Arc::new(UInt64Array::from(series)));
+        Ok(RecordBatch::try_new(tm.schema.clone(), columns)?)
     }
 }

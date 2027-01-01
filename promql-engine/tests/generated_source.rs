@@ -106,6 +106,44 @@ async fn streamed_and_resident_benchmark_sources_keep_ids_and_chronology_across_
 #[path = "../benches/support/scale.rs"]
 mod scale;
 
+#[tokio::test]
+async fn native_scale_rate_covers_every_step_across_blocks() {
+    let library = scale::Library::new(4, 3_600_000);
+    let source = scale::Scale::new(&library, 40, 2);
+    let range = RangeQuery::new(300_000, 7_200_000, 300_000);
+    let batches = Engine::new()
+        .range_query_async(
+            &source,
+            "histogram_count(rate(http_request_duration_seconds[5m]))",
+            &range,
+        )
+        .await
+        .unwrap();
+    let rows = series::coalesce(series::decode(&batches).unwrap()).unwrap();
+    assert_eq!(rows.len(), 40);
+    for row in rows {
+        assert_eq!(row.values().len(), 24);
+        assert!(row.values().iter().all(|v| v.is_finite() && *v > 0.));
+    }
+    let hints = SelectHints::range(0, range.end_ms).with_window_ms(range.step_ms);
+    let grid = library.grid(&hints);
+    let (times, _) = scale::timeline(scale::JOBS, &grid);
+    let samples: usize = scale::blocks(&grid)
+        .iter()
+        .map(|block| {
+            let start = block.start_ms - grid.window_ms;
+            times
+                .iter()
+                .filter(|&&t| start <= t && t < block.end_ms)
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        source.emitted_bytes(),
+        40 * samples as u64 * scale::HISTOGRAM_BYTES
+    );
+}
+
 /// The scale source hands over exactly what `MemorySeriesSource`, cut into
 /// the same blocks, does for the same timelines, in contract order, while
 /// sharing its sample buffers instead of building them per batch.
@@ -116,7 +154,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
 
     use datafusion::arrow::array::{Array, AsArray, RecordBatch};
     use datafusion::physical_plan::collect_partitioned;
-    use promql_engine::series::{block_of, SAMPLES};
+    use promql_engine::series::{block_of, FLOATS};
     use promql_engine::{MemorySeriesSource, Series};
 
     const SERIES: u64 = 300;
@@ -198,7 +236,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         for batch in part {
             let ids = batch.column_by_name(SERIES_ID).unwrap();
             let ids = ids.as_any().downcast_ref::<UInt64Array>().unwrap();
-            let list = batch.column_by_name(SAMPLES).unwrap().as_list::<i32>();
+            let list = batch.column_by_name(FLOATS).unwrap().as_list::<i32>();
             entries.insert(list.values().to_data().child_data()[0].buffers()[0].as_ptr());
             for row in 0..batch.num_rows() {
                 let start = block_of(batch, row).start_ms;
@@ -234,7 +272,7 @@ async fn scale_source_matches_the_memory_source_and_shares_its_samples() {
         gather(part, &mut got);
     }
     assert_eq!((rows, samples), source.totals(&hints));
-    assert_eq!(source.emitted(), samples);
+    assert_eq!(source.emitted_bytes(), samples * 16);
     // One sample buffer per template and block, however many batches.
     let blocks = scale::blocks(&grid).len();
     assert!(
