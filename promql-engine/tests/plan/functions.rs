@@ -261,6 +261,21 @@ fn scalar_of_a_vector() {
     assert_snapshot!("scalar_of_a_vector", case.plan(query), query);
 }
 
+/// A `scalar(v)` as one side of a scalar×scalar operator plans as data —
+/// the `scalar_of_a_vector` aggregate over the whole range — with the
+/// folded side bound into the elementwise binary above it, instead of
+/// the scalar table the fold path builds.
+#[test]
+fn scalar_operand_in_a_binary_expression() {
+    let case = Case::new(RANGE, &[r#"temperature{city="oslo"} 0"#]);
+    let query = r#"scalar(temperature{city="oslo"}) + 1"#;
+    assert_snapshot!(
+        "scalar_operand_in_a_binary_expression",
+        case.plan(query),
+        query
+    );
+}
+
 /// label_replace rebuilds the labels struct with its kernel in the
 /// destination's slot. The store hears `func=label_replace` and no `by`:
 /// the `by (region)` above names a label only the call creates.

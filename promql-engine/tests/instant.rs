@@ -352,6 +352,131 @@ fn scalar_has_a_sample_at_every_step_of_a_range_query() {
     assert!(vs.iter().all(|v| v.is_nan()), "{vs:?}");
 }
 
+/// A `scalar(v)` operand inside a scalar×scalar or unary operator reads
+/// data at execution time, not a plan-time fold: it plans like a whole
+/// query `scalar(v)` — one unlabelled series, a sample at every step,
+/// NaN where the vector held none or several — and the operator then
+/// runs over that series. The other operand still folds to one
+/// step-invariant value, so a `time()` partner works on a one-step
+/// grid and is named as changing between steps on a range grid, as
+/// it is for a vector partner.
+#[test]
+fn scalar_as_an_operand() {
+    let source = source();
+    assert_eq!(
+        scalar_over(&source, r#"scalar(temperature{city="oslo"}) + 1"#, 60_000),
+        4.0
+    );
+    assert_eq!(
+        scalar_over(&source, r#"1 + scalar(temperature{city="oslo"})"#, 60_000),
+        4.0
+    );
+    // A swapped non-commutative operator keeps its written order:
+    // oslo is 3 at 60s, so these are 1 - 3, 10 / 3, and 2 > 3.
+    assert_eq!(
+        scalar_over(&source, r#"1 - scalar(temperature{city="oslo"})"#, 60_000),
+        -2.0
+    );
+    assert_eq!(
+        scalar_over(&source, r#"10 / scalar(temperature{city="oslo"})"#, 60_000),
+        10.0 / 3.0
+    );
+    assert_eq!(
+        scalar_over(
+            &source,
+            r#"2 > bool scalar(temperature{city="oslo"})"#,
+            60_000
+        ),
+        0.0
+    );
+    assert_eq!(
+        scalar_over(&source, r#"-scalar(temperature{city="oslo"})"#, 60_000),
+        -3.0
+    );
+    assert_eq!(
+        scalar_over(&source, r#"+scalar(temperature{city="oslo"})"#, 60_000),
+        3.0
+    );
+    assert_eq!(
+        scalar_over(
+            &source,
+            r#"scalar(temperature{city="oslo"}) > bool 2"#,
+            60_000
+        ),
+        1.0
+    );
+    // A planned scalar operand can itself be an operand.
+    assert_eq!(
+        scalar_over(
+            &source,
+            r#"(scalar(temperature{city="oslo"}) + 1) * 2"#,
+            60_000
+        ),
+        8.0
+    );
+    assert_eq!(
+        scalar_over(
+            &source,
+            r#"-(scalar(temperature{city="oslo"}) + 1)"#,
+            60_000
+        ),
+        -4.0
+    );
+    assert!(scalar_over(&source, "scalar(temperature) + 1", 60_000).is_nan());
+    assert!(scalar_over(&source, "scalar(nonexistent) * 2", 60_000).is_nan());
+    // Two data-reading sides keep the fold's named unsupported error.
+    let err = Engine::blocking()
+        .unwrap()
+        .instant_query(
+            source.as_ref(),
+            r#"scalar(temperature{city="oslo"}) + scalar(temperature{city="lima"})"#,
+            60_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),
+        "{err}"
+    );
+    // `time()` at the one step is 60, so the folded partner is 60.
+    assert_eq!(
+        scalar_over(
+            &source,
+            r#"scalar(temperature{city="oslo"}) + time()"#,
+            60_000
+        ),
+        63.0
+    );
+
+    let engine = Engine::blocking().unwrap();
+    let range = RangeQuery::new(0, 120_000, 60_000);
+    let batches = engine
+        .range_query(
+            source.as_ref(),
+            r#"scalar(temperature{city="oslo"}) + 1"#,
+            &range,
+        )
+        .unwrap();
+    let decoded = series::decode(&batches).unwrap();
+    assert_eq!(decoded.len(), 1, "one unlabelled series");
+    assert_eq!(decoded[0].timestamps().to_vec(), [0, 60_000, 120_000]);
+    assert_eq!(decoded[0].values().to_vec(), [2.0, 4.0, 6.0]);
+
+    // The same expression with a `time()` partner names the moving
+    // partner on a range grid, as `vector + time()` does.
+    let err = engine
+        .range_query(
+            source.as_ref(),
+            r#"scalar(temperature{city="oslo"}) + time()"#,
+            &range,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Unsupported(f)
+            if f == "the + operator with a scalar argument that changes between steps"),
+        "{err}"
+    );
+}
+
 /// A source with a sliced samples child, nested metadata, opaque IDs and
 /// noncanonical column order. The extra column and ID must not escape a
 /// matrix projection, while scalar(v) must accept the native evaluator's

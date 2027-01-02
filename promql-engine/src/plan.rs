@@ -827,8 +827,11 @@ impl Planner<'_> {
     /// answers when `arg` reached no rows at all, and the row is stamped
     /// with the whole grid as a scalar's is. The store is not told a `by`:
     /// `scalar` reads which series exist and what they say, not their
-    /// labels. What comes out still cannot be an operand of another
-    /// operator, since those fold their scalars while planning.
+    /// labels. What comes out is an ordinary one-series whole-grid input:
+    /// a scalar×scalar operator or a unary sign over it plans over it
+    /// through [`Planner::vector_scalar_planned`] or [`Planner::negate`],
+    /// while a vector's scalar partner still folds its scalar while
+    /// planning, so it cannot take a data-reading scalar there.
     async fn scalar_of(&mut self, arg: &Expr) -> Result<Planned, EngineError> {
         let input = self
             .expr(
@@ -1105,9 +1108,10 @@ impl Planner<'_> {
     /// (`promql/engine.go`). Minus negates every sample and drops the
     /// metric name; plus returns its operand untouched, name included,
     /// because upstream's loop only runs for `SUB`. A scalar operand is a
-    /// value per step and folds like any other scalar. `above` passes
-    /// through: the sign changes no sample's selection, so the store is
-    /// told what sits over the operator.
+    /// value per step and folds like any other scalar — unless it reads a
+    /// vector through `scalar(v)`, which plans as data and negates like
+    /// the vector case below. `above` passes through: the sign changes no
+    /// sample's selection, so the store is told what sits over the operator.
     async fn unary(
         &mut self,
         expr: &Expr,
@@ -1115,6 +1119,14 @@ impl Planner<'_> {
         above: Above<'_>,
     ) -> Result<Planned, EngineError> {
         if value_type(&u.expr) == ValueType::Scalar {
+            if contains_scalar_call(&u.expr) && matches!(u.op, ItemType::Add | ItemType::Sub) {
+                let input = self.expr(&u.expr, above).await?;
+                return if u.op == ItemType::Sub {
+                    self.negate(input, above.reads)
+                } else {
+                    Ok(input)
+                };
+            }
             return Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1179,7 +1191,27 @@ impl Planner<'_> {
                     .await
             }
             // Two scalars are a value per step and nothing else, which
-            // is the table [`Planner::scalar_series`] already builds.
+            // is the table [`Planner::scalar_series`] already builds —
+            // unless one side reads a vector through `scalar(v)`. That
+            // side is data, not a plan-time constant, so it plans through
+            // `scalar_of` and meets the other side, folded to its one
+            // step-invariant value, in `vector_scalar_planned`. Both
+            // sides reading data, and set operators, keep the fold path,
+            // which names `scalar(v)` unsupported as it always has. A
+            // partner that moves with the step, `time()` say, fails here
+            // on a range grid with that reason named — as it does for a
+            // vector partner — and folds to its one step's value when
+            // the grid has one step.
+            _ if !op.is_set() && contains_scalar_call(&b.lhs) != contains_scalar_call(&b.rhs) => {
+                let (operand, other, swap) = if contains_scalar_call(&b.lhs) {
+                    (&b.lhs, &b.rhs, false)
+                } else {
+                    (&b.rhs, &b.lhs, true)
+                };
+                let value = self.constant(other, &format!("the {} operator", op.as_str()))?;
+                let input = self.expr(operand, Above::default()).await?;
+                self.vector_scalar_planned(input, value, op, return_bool, swap, reads)
+            }
             _ => Ok(Planned {
                 plan: self.scalar_series(|ts| scalar::fold(expr, ts))?,
                 label_names: Vec::new(),
@@ -1209,6 +1241,23 @@ impl Planner<'_> {
             ..Above::default()
         };
         let input = self.expr(vector, above).await?;
+        self.vector_scalar_planned(input, value, op, return_bool, swap, reads)
+    }
+
+    /// [`Planner::vector_scalar`] over an input that is already planned, with
+    /// the scalar side already folded to its one step-invariant value. The
+    /// scalar×scalar branch plans a `scalar(v)` operand this way: `scalar_of`
+    /// answers it as a one-series whole-grid input, which this projection
+    /// then treats exactly as a vector against a folded scalar.
+    fn vector_scalar_planned(
+        &mut self,
+        input: Planned,
+        value: f64,
+        op: binary::Op,
+        return_bool: bool,
+        swap: bool,
+        reads: Option<Reads>,
+    ) -> Result<Planned, EngineError> {
         // Rebuilt even when every label survives. Passing `col(LABELS)`
         // through keeps the input's own qualifier on the output field,
         // so the stage answers with `binary_0.labels` where every other
@@ -1929,6 +1978,26 @@ fn reject_unsupported_modifiers(vs: &VectorSelector) -> Result<(), EngineError> 
     Ok(())
 }
 
+/// Whether `expr` reads a vector through `scalar(v)` anywhere inside it.
+/// Such an operand is data at execution time, not a value the plan-time
+/// folds in [`crate::scalar`] can take, so the binary and unary planners
+/// route it through `scalar_of` instead of folding it.
+fn contains_scalar_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => c.func.name == "scalar" || c.args.iter().any(contains_scalar_call),
+        Expr::Binary(b) => contains_scalar_call(&b.lhs) || contains_scalar_call(&b.rhs),
+        Expr::Unary(u) => contains_scalar_call(&u.expr),
+        Expr::Aggregate(a) => {
+            contains_scalar_call(&a.expr) || a.param.as_deref().is_some_and(contains_scalar_call)
+        }
+        Expr::MatrixSelector(ms) => contains_scalar_call(&ms.vector_selector),
+        Expr::Subquery(sq) => contains_scalar_call(&sq.expr),
+        Expr::Paren(p) => contains_scalar_call(&p.expr),
+        Expr::StepInvariant(e) => contains_scalar_call(e),
+        _ => false,
+    }
+}
+
 /// What upstream's `evalCall` does to every argument before it reads it:
 /// `unwrapParenExpr`, then `unwrapStepInvariantExpr`. `rate((x[5m]))` is
 /// `rate(x[5m])`, and `timestamp((x))` reads a bare selector.
@@ -2298,8 +2367,9 @@ mod tests {
     /// evaluation time comes from the grid the planner already holds.
     /// `time()` at the top of a query is the scalar table and nothing
     /// else. `scalar(up)` is typed the same but reads a series, so the
-    /// store is asked, and an operand that needs the data is not a
-    /// constant the folds can take, which is still the gap it was.
+    /// store is asked. As a scalar×scalar operand it plans as data
+    /// through `scalar_of`; as a vector's scalar partner it still
+    /// reaches the folds, which cannot take it.
     #[tokio::test]
     async fn a_scalar_returning_call_is_the_scalar_table() {
         let range = RangeQuery::new(0, 60_000, 30_000);
@@ -2309,11 +2379,39 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].func.as_deref(), Some("scalar"));
         assert_eq!(hints[0].grouping, None);
-        for query in ["scalar(up) + 1", "abs(x) + scalar(up)"] {
-            let err = plan_of(query, range).await.unwrap_err();
+        for query in ["scalar(up) + 1", "1 + scalar(up)", "-scalar(up)"] {
+            let hints = hints_of(query, range).await;
+            assert_eq!(hints.len(), 1, "{query}");
+            assert_eq!(hints[0].func.as_deref(), Some("scalar"), "{query}");
+            assert_eq!(hints[0].grouping, None, "{query}");
+        }
+        let err = plan_of("abs(x) + scalar(up)", range).await.unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),
+            "{err}"
+        );
+    }
+
+    /// The constant side of a scalar×scalar expression with `scalar(v)` is
+    /// validated and folded before planning `scalar(v)`, matching
+    /// `vector_scalar`, so a step-varying or invalid partner never asks
+    /// the store.
+    #[tokio::test]
+    async fn scalar_operand_folds_constant_before_selecting() {
+        let range = RangeQuery::new(0, 60_000, 30_000);
+        for query in ["scalar(up) + time()", "scalar(up) + time(1)"] {
+            let ctx = SessionContext::new();
+            let source = Recorder::default();
+            let expr = promql_parser::parse_expr(query).expect("query parses");
             assert!(
-                matches!(&err, EngineError::Unsupported(f) if f == "the scalar function"),
-                "{query}: {err}"
+                plan(&ctx.state(), &source, &expr, &range, true)
+                    .await
+                    .is_err(),
+                "{query}"
+            );
+            assert!(
+                source.seen.into_inner().unwrap().is_empty(),
+                "{query} should not hit the store"
             );
         }
     }
