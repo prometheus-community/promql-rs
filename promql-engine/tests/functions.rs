@@ -349,8 +349,10 @@ fn a_call_prometheus_would_not_parse_is_a_query_error() {
 }
 
 /// What the elementwise operator cannot express is still named as the
-/// feature it is, not as a bad query: a `scalar(v)` operand reads data,
-/// and the operators fold their scalars while planning.
+/// feature it is, not as a bad query: a `scalar(v)` as a vector's scalar
+/// partner reads data per step, and that partner is folded to one
+/// literal while planning. (As a scalar×scalar operand it plans as
+/// data instead; see `scalar_as_an_operand` in `instant.rs`.)
 #[test]
 fn the_functions_that_are_not_elementwise_are_still_unsupported() {
     let err = error("temperature + scalar(temperature)");
